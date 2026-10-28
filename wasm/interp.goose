@@ -83,7 +83,39 @@ fn skip_op_immediates(code: const u8[:], cursor: i64&, op: u8) {
     } else if op == OP_F64_CONST {
         cursor += 8;
     } else if op == OP_PREFIX_FC {
-        let _, _ = decode_u32_leb(code, cursor);
+        let sub_op, ok_so = decode_u32_leb(code, cursor);
+        if ok_so {
+            if sub_op == OP_FC_MEMORY_INIT {
+                let _, _ = decode_u32_leb(code, cursor);
+                cursor += 1;
+            } else if sub_op == OP_FC_DATA_DROP {
+                let _, _ = decode_u32_leb(code, cursor);
+            } else if sub_op == OP_FC_MEMORY_COPY {
+                cursor += 2;
+            } else if sub_op == OP_FC_MEMORY_FILL {
+                cursor += 1;
+            } else if sub_op == OP_FC_TABLE_INIT {
+                let _, _ = decode_u32_leb(code, cursor);
+                let _, _ = decode_u32_leb(code, cursor);
+            } else if sub_op == OP_FC_ELEM_DROP {
+                let _, _ = decode_u32_leb(code, cursor);
+            } else if sub_op == OP_FC_TABLE_COPY {
+                let _, _ = decode_u32_leb(code, cursor);
+                let _, _ = decode_u32_leb(code, cursor);
+            } else if sub_op >= OP_FC_TABLE_GROW && sub_op <= OP_FC_TABLE_FILL {
+                let _, _ = decode_u32_leb(code, cursor);
+            }
+        }
+    } else if op == OP_PREFIX_FD {
+        let sub_op, ok_so = decode_u32_leb(code, cursor);
+        if ok_so {
+            if sub_op == OP_SIMD_V128_LOAD || sub_op == OP_SIMD_V128_STORE {
+                let _, _ = decode_u32_leb(code, cursor);
+                let _, _ = decode_u32_leb(code, cursor);
+            } else if sub_op == OP_SIMD_V128_CONST {
+                cursor += 16;
+            }
+        }
     }
 }
 
@@ -124,6 +156,13 @@ fn new_vm(mod: Module) -> VM {
     };
     for i in mod.globals.len {
         vm.globals[i] = mod.globals[i].init_val;
+    }
+    // Initialize active data segments into linear memory (W3C WebAssembly Core Spec Section 4.5.3)
+    for i in mod.data_segments.len {
+        let seg = mod.data_segments[i];
+        if !seg.is_passive && !seg.is_dropped && seg.bytes.len > 0 {
+            gosling_mem_init(vm.mem.bytes[..], seg.offset, seg.bytes, seg.bytes.len);
+        }
     }
     return vm;
 }
@@ -170,20 +209,152 @@ fn dispatch_import_call(vm: VM&, imp_idx: u32) -> TrapCode {
             let argc_ptr, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
             let ret_code = wasi_args_sizes_get(vm.mem, as_i32(argc_ptr), as_i32(buf_size_ptr));
             return push(vm.vs, val_i32(ret_code));
+        } else if imp.field_name[..] == "fd_fdstat_get" {
+            let stat_ptr, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+            let fd, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+            let ret = wasi_fd_fdstat_get(vm.mem, as_i32(fd), as_i32(stat_ptr));
+            return push(vm.vs, val_i32(ret));
+        } else if imp.field_name[..] == "fd_read" {
+            let nread_ptr, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+            let iovs_len, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+            let iovs_ptr, t3 = pop(vm.vs); guard t3 == TrapCode.None else { return t3; }
+            let fd, t4 = pop(vm.vs); guard t4 == TrapCode.None else { return t4; }
+            let ret = wasi_fd_read(vm.wasi_ctx, vm.mem, as_i32(fd), as_i32(iovs_ptr), as_i32(iovs_len), as_i32(nread_ptr));
+            return push(vm.vs, val_i32(ret));
+        } else if imp.field_name[..] == "fd_close" {
+            let fd, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+            let ret = wasi_fd_close(as_i32(fd));
+            return push(vm.vs, val_i32(ret));
+        } else if imp.field_name[..] == "fd_seek" {
+            let newoffset_ptr, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+            let whence, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+            let offset, t3 = pop(vm.vs); guard t3 == TrapCode.None else { return t3; }
+            let fd, t4 = pop(vm.vs); guard t4 == TrapCode.None else { return t4; }
+            let ret = wasi_fd_seek(vm.mem, as_i32(fd), as_i64(offset), as_i32(whence), as_i32(newoffset_ptr));
+            return push(vm.vs, val_i32(ret));
+        } else if imp.field_name[..] == "poll_oneoff" {
+            let nevents_ptr, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+            let nsubscriptions, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+            let out_ptr, t3 = pop(vm.vs); guard t3 == TrapCode.None else { return t3; }
+            let in_ptr, t4 = pop(vm.vs); guard t4 == TrapCode.None else { return t4; }
+            let ret = wasi_poll_oneoff(vm.mem, as_i32(in_ptr), as_i32(out_ptr), as_i32(nsubscriptions), as_i32(nevents_ptr));
+            return push(vm.vs, val_i32(ret));
+        } else if imp.field_name[..] == "environ_get" {
+            let environ_buf, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+            let environ_ptrs, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+            let ret = wasi_environ_get(vm.mem, as_i32(environ_ptrs), as_i32(environ_buf));
+            return push(vm.vs, val_i32(ret));
+        } else if imp.field_name[..] == "args_get" {
+            let argv_buf, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+            let argv_ptrs, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+            let ret = wasi_args_get(vm.mem, as_i32(argv_ptrs), as_i32(argv_buf));
+            return push(vm.vs, val_i32(ret));
+        } else if imp.field_name[..] == "sock_recv" {
+            let ro_flags_ptr, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+            let ro_datalen_ptr, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+            let ri_flags, t3 = pop(vm.vs); guard t3 == TrapCode.None else { return t3; }
+            let ri_data_len, t4 = pop(vm.vs); guard t4 == TrapCode.None else { return t4; }
+            let ri_data_ptr, t5 = pop(vm.vs); guard t5 == TrapCode.None else { return t5; }
+            let fd, t6 = pop(vm.vs); guard t6 == TrapCode.None else { return t6; }
+            let ret = wasi_sock_recv(vm.wasi_ctx, vm.mem, as_i32(fd), as_i32(ri_data_ptr), as_i32(ri_data_len), as_i32(ri_flags), as_i32(ro_datalen_ptr), as_i32(ro_flags_ptr));
+            return push(vm.vs, val_i32(ret));
+        } else if imp.field_name[..] == "sock_send" {
+            let so_datalen_ptr, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+            let si_flags, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+            let si_data_len, t3 = pop(vm.vs); guard t3 == TrapCode.None else { return t3; }
+            let si_data_ptr, t4 = pop(vm.vs); guard t4 == TrapCode.None else { return t4; }
+            let fd, t5 = pop(vm.vs); guard t5 == TrapCode.None else { return t5; }
+            let ret = wasi_sock_send(vm.wasi_ctx, vm.mem, as_i32(fd), as_i32(si_data_ptr), as_i32(si_data_len), as_i32(si_flags), as_i32(so_datalen_ptr));
+            return push(vm.vs, val_i32(ret));
+        } else if imp.field_name[..] == "sock_shutdown" {
+            let how, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+            let fd, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+            let ret = wasi_sock_shutdown(as_i32(fd), as_i32(how));
+            return push(vm.vs, val_i32(ret));
+        }
+    } else if imp.module_name[..] == "env" {
+        if imp.field_name[..] == "wing_tcp_listen" {
+            let port, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+            let fd = host_tcp_listen(vm.wasi_ctx, as_i32(port));
+            return push(vm.vs, val_i64(fd));
+        } else if imp.field_name[..] == "wing_tcp_connect" {
+            let port, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+            let fd = host_tcp_connect(vm.wasi_ctx, as_i32(port));
+            return push(vm.vs, val_i64(fd));
+        } else if imp.field_name[..] == "wing_tcp_accept" {
+            let lis_fd, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+            let fd = host_tcp_accept(vm.wasi_ctx, as_i64(lis_fd));
+            return push(vm.vs, val_i64(fd));
+        } else if imp.field_name[..] == "wing_tcp_send" {
+            let len, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+            let ptr, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+            let sock_fd, t3 = pop(vm.vs); guard t3 == TrapCode.None else { return t3; }
+            let sent = host_tcp_send(vm.wasi_ctx, vm.mem, as_i64(sock_fd), as_i32(ptr), as_i32(len));
+            return push(vm.vs, val_i32(sent));
+        } else if imp.field_name[..] == "wing_tcp_recv" {
+            let len, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+            let ptr, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+            let sock_fd, t3 = pop(vm.vs); guard t3 == TrapCode.None else { return t3; }
+            let rcvd = host_tcp_recv(vm.wasi_ctx, vm.mem, as_i64(sock_fd), as_i32(ptr), as_i32(len));
+            return push(vm.vs, val_i32(rcvd));
+        } else if imp.field_name[..] == "wing_tcp_close" {
+            let sock_fd, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+            host_tcp_close(vm.wasi_ctx, as_i64(sock_fd));
+            return TrapCode.None;
         }
     }
 
     return TrapCode.HostTrap;
 }
 
-// Executes an invocation of a WebAssembly function index
-recursive fn execute_function(vm: VM&, raw_func_idx: u32) -> TrapCode {
-    if raw_func_idx < vm.mod.import_func_count {
-        return dispatch_import_call(vm, raw_func_idx);
+// Unwinds value and control stacks for branching
+fn perform_branch(vm: VM&, label_depth: u32, ip: i64&, code: const u8[:]) -> TrapCode {
+    let target_frame, err = peek(vm.cs, label_depth);
+    guard err == TrapCode.None else { return err; }
+
+    var result_vals: Val[8] = [Val { .. }; 8];
+    let count = target_frame.arity;
+    var r = (count as! i64) - 1;
+    while r >= 0 {
+        let v, t = pop(vm.vs); guard t == TrapCode.None else { return t; }
+        result_vals[r] = v;
+        r -= 1;
     }
 
+    // Reset value stack to target block height
+    reset(vm.vs, target_frame.value_stack_height);
+    for i in count {
+        let t = push(vm.vs, result_vals[i]); guard t == TrapCode.None else { return t; }
+    }
+
+    if target_frame.is_loop {
+        // Jump back to start of loop
+        ip = target_frame.start_ip;
+        // Pop intermediate control frames above the loop
+        for _ in label_depth {
+            let _, _ = pop(vm.cs);
+        }
+    } else {
+        // Jump forward to end of target block
+        var scan_ip = ip;
+        // Pop all control frames up to and including the target
+        for _ in (label_depth + 1) {
+            let found, _ = skip_to_matching_end_or_else(code, scan_ip, false);
+            guard found else { return TrapCode.InvalidCodeBody; }
+            let _, _ = pop(vm.cs);
+        }
+        ip = scan_ip;
+    }
+    return TrapCode.None;
+}
+
+// Allocates and pushes a new CallFrame along with its parameters and initial body block
+fn push_call_frame(vm: VM&, raw_func_idx: u32) -> TrapCode {
+    guard raw_func_idx >= vm.mod.import_func_count else {
+        return TrapCode.InvalidFunctionIndex;
+    }
     let internal_idx = (raw_func_idx - vm.mod.import_func_count) as! i64;
-    guard internal_idx < vm.mod.funcs.len else {
+    guard internal_idx >= 0 && internal_idx < vm.mod.funcs.len else {
         return TrapCode.InvalidFunctionIndex;
     }
 
@@ -192,6 +363,11 @@ recursive fn execute_function(vm: VM&, raw_func_idx: u32) -> TrapCode {
         return TrapCode.InvalidTypeIndex;
     }
     let fn_type = vm.mod.types[fn_body.type_idx];
+
+    // Check call stack capacity
+    guard vm.call_stack.top < MAX_CALL_FRAMES else {
+        return TrapCode.CallStackExhausted;
+    }
 
     // Set up local storage
     let local_base = vm.locals.top;
@@ -230,6 +406,7 @@ recursive fn execute_function(vm: VM&, raw_func_idx: u32) -> TrapCode {
 
     let call_frame = CallFrame {
         func_idx: raw_func_idx,
+        ip: 0,
         return_ip: 0,
         local_base: local_base,
         local_count: total_locals,
@@ -238,7 +415,10 @@ recursive fn execute_function(vm: VM&, raw_func_idx: u32) -> TrapCode {
         result_count: fn_type.results.len as! u32,
     };
     let trap_cf = push(vm.call_stack, call_frame);
-    guard trap_cf == TrapCode.None else { return trap_cf; }
+    if trap_cf != TrapCode.None {
+        vm.locals.top = local_base;
+        return trap_cf;
+    }
 
     // Push initial function body block to control stack
     let body_block = ControlFrame {
@@ -251,19 +431,100 @@ recursive fn execute_function(vm: VM&, raw_func_idx: u32) -> TrapCode {
         arity: fn_type.results.len as! u32,
     };
     let trap_ctrl = push(vm.cs, body_block);
-    guard trap_ctrl == TrapCode.None else { return trap_ctrl; }
+    if trap_ctrl != TrapCode.None {
+        let _, _ = pop(vm.call_stack);
+        vm.locals.top = local_base;
+        return trap_ctrl;
+    }
 
-    var ip: i64 = 0;
-    let code = fn_body.code;
+    return TrapCode.None;
+}
 
-    while ip < code.len {
+// Pops the active CallFrame, preserves return values, and unwinds control and local stacks
+fn pop_call_frame(vm: VM&) -> TrapCode {
+    guard vm.call_stack.top > 0 else {
+        return TrapCode.CallStackExhausted;
+    }
+    let frame = vm.call_stack.frames[vm.call_stack.top - 1];
+
+    // Collect result values from top of value stack
+    var results: Val[8] = [Val { .. }; 8];
+    var r = (frame.result_count as! i64) - 1;
+    while r >= 0 {
+        let v, t = pop(vm.vs);
+        guard t == TrapCode.None else { return t; }
+        results[r] = v;
+        r -= 1;
+    }
+
+    // Unwind value stack to value_stack_base (clearing any leftover temporaries)
+    reset(vm.vs, frame.value_stack_base);
+
+    // Push results back onto value stack for caller
+    for i in frame.result_count {
+        let t = push(vm.vs, results[i]);
+        guard t == TrapCode.None else { return t; }
+    }
+
+    // Unwind control stack back to frame's entry height (clearing all nested blocks & body block)
+    unwind_to(vm.cs, frame.control_stack_base);
+
+    // Restore local storage top
+    vm.locals.top = frame.local_base;
+
+    // Pop the call frame
+    let _, _ = pop(vm.call_stack);
+
+    return TrapCode.None;
+}
+
+// Unwinds the VM state machine back to a specified call depth on trap
+fn unwind_vm_to_depth(vm: VM&, entry_depth: i64) {
+    while vm.call_stack.top > entry_depth {
+        let frame = vm.call_stack.frames[vm.call_stack.top - 1];
+        unwind_to(vm.cs, frame.control_stack_base);
+        reset(vm.vs, frame.value_stack_base);
+        vm.locals.top = frame.local_base;
+        let _, _ = pop(vm.call_stack);
+    }
+}
+
+// Executes an invocation of a WebAssembly function index using a stackless iterative state machine
+fn execute_function(vm: VM&, raw_func_idx: u32) -> TrapCode {
+    if raw_func_idx < vm.mod.import_func_count {
+        return dispatch_import_call(vm, raw_func_idx);
+    }
+
+    let entry_depth = vm.call_stack.top;
+    let trap_init = push_call_frame(vm, raw_func_idx);
+    guard trap_init == TrapCode.None else { return trap_init; }
+
+    while vm.call_stack.top > entry_depth {
+        let frame_idx = vm.call_stack.top - 1;
+        let cur_raw_func = vm.call_stack.frames[frame_idx].func_idx;
+        let internal_idx = (cur_raw_func - vm.mod.import_func_count) as! i64;
+        let fn_body = vm.mod.funcs[internal_idx];
+        let code = fn_body.code;
+        var ip = vm.call_stack.frames[frame_idx].ip;
+
+        if ip >= code.len {
+            // Function code exhausted without explicit return
+            let trap_ret = pop_call_frame(vm);
+            if trap_ret != TrapCode.None {
+                unwind_vm_to_depth(vm, entry_depth);
+                return trap_ret;
+            }
+            continue;
+        }
+
         let op = code[ip];
         ip += 1;
 
         if op == OP_UNREACHABLE {
+            unwind_vm_to_depth(vm, entry_depth);
             return TrapCode.Unreachable;
         } else if op == OP_NOP {
-            // No operation
+            vm.call_stack.frames[frame_idx].ip = ip;
         } else if op == OP_BLOCK {
             let bt_byte = code[ip];
             var res_type = ValType.EmptyBlock;
@@ -285,7 +546,12 @@ recursive fn execute_function(vm: VM&, raw_func_idx: u32) -> TrapCode {
                 result_type: res_type,
                 arity: if res_type == ValType.EmptyBlock { 0 } else { 1 },
             };
-            let t = push(vm.cs, blk); guard t == TrapCode.None else { return t; }
+            let t = push(vm.cs, blk);
+            if t != TrapCode.None {
+                unwind_vm_to_depth(vm, entry_depth);
+                return t;
+            }
+            vm.call_stack.frames[frame_idx].ip = ip;
         } else if op == OP_LOOP {
             let bt_byte = code[ip];
             var res_type = ValType.EmptyBlock;
@@ -305,11 +571,20 @@ recursive fn execute_function(vm: VM&, raw_func_idx: u32) -> TrapCode {
                 else_ip: -1,
                 value_stack_height: vm.vs.top,
                 result_type: res_type,
-                arity: 0, // loop continuation arity is 0
+                arity: 0,
             };
-            let t = push(vm.cs, loop_blk); guard t == TrapCode.None else { return t; }
+            let t = push(vm.cs, loop_blk);
+            if t != TrapCode.None {
+                unwind_vm_to_depth(vm, entry_depth);
+                return t;
+            }
+            vm.call_stack.frames[frame_idx].ip = ip;
         } else if op == OP_IF {
-            let cond_val, t_c = pop(vm.vs); guard t_c == TrapCode.None else { return t_c; }
+            let cond_val, t_c = pop(vm.vs);
+            if t_c != TrapCode.None {
+                unwind_vm_to_depth(vm, entry_depth);
+                return t_c;
+            }
             let bt_byte = code[ip];
             var res_type = ValType.EmptyBlock;
             if bt_byte == 0x40 {
@@ -330,88 +605,215 @@ recursive fn execute_function(vm: VM&, raw_func_idx: u32) -> TrapCode {
                 result_type: res_type,
                 arity: if res_type == ValType.EmptyBlock { 0 } else { 1 },
             };
-            let t = push(vm.cs, if_blk); guard t == TrapCode.None else { return t; }
+            let t = push(vm.cs, if_blk);
+            if t != TrapCode.None {
+                unwind_vm_to_depth(vm, entry_depth);
+                return t;
+            }
 
             if as_i32(cond_val) == 0 {
-                // Condition false: skip to else or end
                 var scan_ip = ip;
                 let found, is_else = skip_to_matching_end_or_else(code, scan_ip, true);
-                guard found else { return TrapCode.InvalidCodeBody; }
+                if !found {
+                    unwind_vm_to_depth(vm, entry_depth);
+                    return TrapCode.InvalidCodeBody;
+                }
                 ip = scan_ip;
                 if !is_else {
-                    // Skipped directly to end: pop if frame
                     let _, _ = pop(vm.cs);
                 }
             }
+            vm.call_stack.frames[frame_idx].ip = ip;
         } else if op == OP_ELSE {
-            // Executing the true branch reached else: skip to end
             var scan_ip = ip;
             let found, _ = skip_to_matching_end_or_else(code, scan_ip, false);
-            guard found else { return TrapCode.InvalidCodeBody; }
+            if !found {
+                unwind_vm_to_depth(vm, entry_depth);
+                return TrapCode.InvalidCodeBody;
+            }
             ip = scan_ip;
             let _, _ = pop(vm.cs);
+            vm.call_stack.frames[frame_idx].ip = ip;
         } else if op == OP_END {
-            if vm.cs.top == call_frame.control_stack_base {
-                // Function end reached
-                break;
-            }
-            let blk, t_blk = pop(vm.cs); guard t_blk == TrapCode.None else { return t_blk; }
-            if vm.cs.top == call_frame.control_stack_base {
-                // Outermost function frame closed
-                break;
+            let frame = vm.call_stack.frames[frame_idx];
+            if vm.cs.top <= frame.control_stack_base + 1 {
+                // Outermost function body block closed -> function return
+                let trap_ret = pop_call_frame(vm);
+                if trap_ret != TrapCode.None {
+                    unwind_vm_to_depth(vm, entry_depth);
+                    return trap_ret;
+                }
+            } else {
+                // Nested block closed
+                let _, t_blk = pop(vm.cs);
+                if t_blk != TrapCode.None {
+                    unwind_vm_to_depth(vm, entry_depth);
+                    return t_blk;
+                }
+                vm.call_stack.frames[frame_idx].ip = ip;
             }
         } else if op == OP_BR {
-            let label_depth, ok_ld = decode_u32_leb(code, ip); guard ok_ld else { return TrapCode.InvalidCodeBody; }
+            let label_depth, ok_ld = decode_u32_leb(code, ip);
+            if !ok_ld {
+                unwind_vm_to_depth(vm, entry_depth);
+                return TrapCode.InvalidCodeBody;
+            }
             let trap_br = perform_branch(vm, label_depth, ip, code);
-            guard trap_br == TrapCode.None else { return trap_br; }
+            if trap_br != TrapCode.None {
+                unwind_vm_to_depth(vm, entry_depth);
+                return trap_br;
+            }
+            let frame = vm.call_stack.frames[frame_idx];
+            if vm.cs.top <= frame.control_stack_base {
+                // Branched to outermost function frame -> function return
+                let trap_ret = pop_call_frame(vm);
+                if trap_ret != TrapCode.None {
+                    unwind_vm_to_depth(vm, entry_depth);
+                    return trap_ret;
+                }
+            } else {
+                vm.call_stack.frames[frame_idx].ip = ip;
+            }
         } else if op == OP_BR_IF {
-            let label_depth, ok_ld = decode_u32_leb(code, ip); guard ok_ld else { return TrapCode.InvalidCodeBody; }
-            let cond_val, t_c = pop(vm.vs); guard t_c == TrapCode.None else { return t_c; }
+            let label_depth, ok_ld = decode_u32_leb(code, ip);
+            if !ok_ld {
+                unwind_vm_to_depth(vm, entry_depth);
+                return TrapCode.InvalidCodeBody;
+            }
+            let cond_val, t_c = pop(vm.vs);
+            if t_c != TrapCode.None {
+                unwind_vm_to_depth(vm, entry_depth);
+                return t_c;
+            }
             if as_i32(cond_val) != 0 {
                 let trap_br = perform_branch(vm, label_depth, ip, code);
-                guard trap_br == TrapCode.None else { return trap_br; }
+                if trap_br != TrapCode.None {
+                    unwind_vm_to_depth(vm, entry_depth);
+                    return trap_br;
+                }
+                let frame = vm.call_stack.frames[frame_idx];
+                if vm.cs.top <= frame.control_stack_base {
+                    let trap_ret = pop_call_frame(vm);
+                    if trap_ret != TrapCode.None {
+                        unwind_vm_to_depth(vm, entry_depth);
+                        return trap_ret;
+                    }
+                } else {
+                    vm.call_stack.frames[frame_idx].ip = ip;
+                }
+            } else {
+                vm.call_stack.frames[frame_idx].ip = ip;
             }
         } else if op == OP_BR_TABLE {
-            let count, ok_c = decode_u32_leb(code, ip); guard ok_c else { return TrapCode.InvalidCodeBody; }
-            let idx_val, t_idx = pop(vm.vs); guard t_idx == TrapCode.None else { return t_idx; }
+            let count, ok_c = decode_u32_leb(code, ip);
+            if !ok_c {
+                unwind_vm_to_depth(vm, entry_depth);
+                return TrapCode.InvalidCodeBody;
+            }
+            let idx_val, t_idx = pop(vm.vs);
+            if t_idx != TrapCode.None {
+                unwind_vm_to_depth(vm, entry_depth);
+                return t_idx;
+            }
             let target_idx = as_u32(idx_val);
 
             var chosen_depth: u32 = 0;
             var chosen = false;
             for i in count {
-                let depth, ok_d = decode_u32_leb(code, ip); guard ok_d else { return TrapCode.InvalidCodeBody; }
+                let depth, ok_d = decode_u32_leb(code, ip);
+                if !ok_d {
+                    unwind_vm_to_depth(vm, entry_depth);
+                    return TrapCode.InvalidCodeBody;
+                }
                 if i == target_idx {
                     chosen_depth = depth;
                     chosen = true;
                 }
             }
-            let default_depth, ok_def = decode_u32_leb(code, ip); guard ok_def else { return TrapCode.InvalidCodeBody; }
+            let default_depth, ok_def = decode_u32_leb(code, ip);
+            if !ok_def {
+                unwind_vm_to_depth(vm, entry_depth);
+                return TrapCode.InvalidCodeBody;
+            }
             if !chosen {
                 chosen_depth = default_depth;
             }
             let trap_br = perform_branch(vm, chosen_depth, ip, code);
-            guard trap_br == TrapCode.None else { return trap_br; }
+            if trap_br != TrapCode.None {
+                unwind_vm_to_depth(vm, entry_depth);
+                return trap_br;
+            }
+            let frame = vm.call_stack.frames[frame_idx];
+            if vm.cs.top <= frame.control_stack_base {
+                let trap_ret = pop_call_frame(vm);
+                if trap_ret != TrapCode.None {
+                    unwind_vm_to_depth(vm, entry_depth);
+                    return trap_ret;
+                }
+            } else {
+                vm.call_stack.frames[frame_idx].ip = ip;
+            }
         } else if op == OP_RETURN {
-            // Function return
-            break;
+            let trap_ret = pop_call_frame(vm);
+            if trap_ret != TrapCode.None {
+                unwind_vm_to_depth(vm, entry_depth);
+                return trap_ret;
+            }
         } else if op == OP_CALL {
-            let target_func, ok_tf = decode_u32_leb(code, ip); guard ok_tf else { return TrapCode.InvalidCodeBody; }
-            let trap_call = execute_function(vm, target_func);
-            guard trap_call == TrapCode.None else { return trap_call; }
+            let target_func, ok_tf = decode_u32_leb(code, ip);
+            if !ok_tf {
+                unwind_vm_to_depth(vm, entry_depth);
+                return TrapCode.InvalidCodeBody;
+            }
+            if target_func < vm.mod.import_func_count {
+                let trap_call = dispatch_import_call(vm, target_func);
+                if trap_call != TrapCode.None {
+                    unwind_vm_to_depth(vm, entry_depth);
+                    return trap_call;
+                }
+                vm.call_stack.frames[frame_idx].ip = ip;
+            } else {
+                // Save caller's updated ip before pushing callee frame
+                vm.call_stack.frames[frame_idx].ip = ip;
+                let trap_call = push_call_frame(vm, target_func);
+                if trap_call != TrapCode.None {
+                    unwind_vm_to_depth(vm, entry_depth);
+                    return trap_call;
+                }
+            }
         } else if op == OP_CALL_INDIRECT {
-            let type_idx, ok_ti = decode_u32_leb(code, ip); guard ok_ti else { return TrapCode.InvalidCodeBody; }
-            let table_idx, ok_tbl = decode_u32_leb(code, ip); guard ok_tbl else { return TrapCode.InvalidCodeBody; }
-            guard table_idx == 0 else { return TrapCode.InvalidTableIndex; }
+            let type_idx, ok_ti = decode_u32_leb(code, ip);
+            if !ok_ti {
+                unwind_vm_to_depth(vm, entry_depth);
+                return TrapCode.InvalidCodeBody;
+            }
+            let table_idx, ok_tbl = decode_u32_leb(code, ip);
+            if !ok_tbl {
+                unwind_vm_to_depth(vm, entry_depth);
+                return TrapCode.InvalidCodeBody;
+            }
+            if table_idx != 0 {
+                unwind_vm_to_depth(vm, entry_depth);
+                return TrapCode.InvalidTableIndex;
+            }
 
-            let elem_idx_val, t_e = pop(vm.vs); guard t_e == TrapCode.None else { return t_e; }
+            let elem_idx_val, t_e = pop(vm.vs);
+            if t_e != TrapCode.None {
+                unwind_vm_to_depth(vm, entry_depth);
+                return t_e;
+            }
             let target_func, t_get = table_get(vm.tbl, as_u32(elem_idx_val));
-            guard t_get == TrapCode.None else { return t_get; }
+            if t_get != TrapCode.None {
+                unwind_vm_to_depth(vm, entry_depth);
+                return t_get;
+            }
 
-            // Validate signature matches expected type_idx
-            guard type_idx < vm.mod.types.len else { return TrapCode.InvalidTypeIndex; }
+            if type_idx >= vm.mod.types.len {
+                unwind_vm_to_depth(vm, entry_depth);
+                return TrapCode.InvalidTypeIndex;
+            }
             let expected_type = vm.mod.types[type_idx];
 
-            // Resolve function actual type
             var actual_type = FuncType { params: [], results: [] };
             if target_func < vm.mod.import_func_count {
                 let imp = vm.mod.import_funcs[target_func];
@@ -420,123 +822,146 @@ recursive fn execute_function(vm: VM&, raw_func_idx: u32) -> TrapCode {
                 let actual_body = vm.mod.funcs[target_func - vm.mod.import_func_count];
                 actual_type = vm.mod.types[actual_body.type_idx];
             }
-            guard func_type_equals(expected_type, actual_type) else {
+            if !func_type_equals(expected_type, actual_type) {
+                unwind_vm_to_depth(vm, entry_depth);
                 return TrapCode.IndirectCallTypeMismatch;
             }
 
-            let trap_call = execute_function(vm, target_func);
-            guard trap_call == TrapCode.None else { return trap_call; }
+            if target_func < vm.mod.import_func_count {
+                let trap_call = dispatch_import_call(vm, target_func);
+                if trap_call != TrapCode.None {
+                    unwind_vm_to_depth(vm, entry_depth);
+                    return trap_call;
+                }
+                vm.call_stack.frames[frame_idx].ip = ip;
+            } else {
+                vm.call_stack.frames[frame_idx].ip = ip;
+                let trap_call = push_call_frame(vm, target_func);
+                if trap_call != TrapCode.None {
+                    unwind_vm_to_depth(vm, entry_depth);
+                    return trap_call;
+                }
+            }
         } else if op == OP_DROP {
-            let _, t_drop = pop(vm.vs); guard t_drop == TrapCode.None else { return t_drop; }
+            let _, t_drop = pop(vm.vs);
+            if t_drop != TrapCode.None {
+                unwind_vm_to_depth(vm, entry_depth);
+                return t_drop;
+            }
+            vm.call_stack.frames[frame_idx].ip = ip;
         } else if op == OP_SELECT {
-            let c, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
-            let v2, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
-            let v1, t3 = pop(vm.vs); guard t3 == TrapCode.None else { return t3; }
+            let c, t1 = pop(vm.vs);
+            if t1 != TrapCode.None { unwind_vm_to_depth(vm, entry_depth); return t1; }
+            let v2, t2 = pop(vm.vs);
+            if t2 != TrapCode.None { unwind_vm_to_depth(vm, entry_depth); return t2; }
+            let v1, t3 = pop(vm.vs);
+            if t3 != TrapCode.None { unwind_vm_to_depth(vm, entry_depth); return t3; }
             let chosen = if as_i32(c) != 0 { v1 } else { v2 };
-            let t_push = push(vm.vs, chosen); guard t_push == TrapCode.None else { return t_push; }
+            let t_push = push(vm.vs, chosen);
+            if t_push != TrapCode.None { unwind_vm_to_depth(vm, entry_depth); return t_push; }
+            vm.call_stack.frames[frame_idx].ip = ip;
         } else if op == OP_LOCAL_GET {
-            let l_idx, ok_li = decode_u32_leb(code, ip); guard ok_li else { return TrapCode.InvalidCodeBody; }
-            let v, t_get = get_local(vm.locals, call_frame.local_base, l_idx, call_frame.local_count);
-            guard t_get == TrapCode.None else { return t_get; }
-            let t_push = push(vm.vs, v); guard t_push == TrapCode.None else { return t_push; }
+            let l_idx, ok_li = decode_u32_leb(code, ip);
+            if !ok_li { unwind_vm_to_depth(vm, entry_depth); return TrapCode.InvalidCodeBody; }
+            let frame = vm.call_stack.frames[frame_idx];
+            let v, t_get = get_local(vm.locals, frame.local_base, l_idx, frame.local_count);
+            if t_get != TrapCode.None { unwind_vm_to_depth(vm, entry_depth); return t_get; }
+            let t_push = push(vm.vs, v);
+            if t_push != TrapCode.None { unwind_vm_to_depth(vm, entry_depth); return t_push; }
+            vm.call_stack.frames[frame_idx].ip = ip;
         } else if op == OP_LOCAL_SET {
-            let l_idx, ok_li = decode_u32_leb(code, ip); guard ok_li else { return TrapCode.InvalidCodeBody; }
-            let v, t_pop = pop(vm.vs); guard t_pop == TrapCode.None else { return t_pop; }
-            let t_set = set_local(vm.locals, call_frame.local_base, l_idx, call_frame.local_count, v);
-            guard t_set == TrapCode.None else { return t_set; }
+            let l_idx, ok_li = decode_u32_leb(code, ip);
+            if !ok_li { unwind_vm_to_depth(vm, entry_depth); return TrapCode.InvalidCodeBody; }
+            let v, t_pop = pop(vm.vs);
+            if t_pop != TrapCode.None { unwind_vm_to_depth(vm, entry_depth); return t_pop; }
+            let frame = vm.call_stack.frames[frame_idx];
+            let t_set = set_local(vm.locals, frame.local_base, l_idx, frame.local_count, v);
+            if t_set != TrapCode.None { unwind_vm_to_depth(vm, entry_depth); return t_set; }
+            vm.call_stack.frames[frame_idx].ip = ip;
         } else if op == OP_LOCAL_TEE {
-            let l_idx, ok_li = decode_u32_leb(code, ip); guard ok_li else { return TrapCode.InvalidCodeBody; }
-            let v, t_peek = peek(vm.vs); guard t_peek == TrapCode.None else { return t_peek; }
-            let t_set = set_local(vm.locals, call_frame.local_base, l_idx, call_frame.local_count, v);
-            guard t_set == TrapCode.None else { return t_set; }
+            let l_idx, ok_li = decode_u32_leb(code, ip);
+            if !ok_li { unwind_vm_to_depth(vm, entry_depth); return TrapCode.InvalidCodeBody; }
+            let v, t_peek = peek(vm.vs);
+            if t_peek != TrapCode.None { unwind_vm_to_depth(vm, entry_depth); return t_peek; }
+            let frame = vm.call_stack.frames[frame_idx];
+            let t_set = set_local(vm.locals, frame.local_base, l_idx, frame.local_count, v);
+            if t_set != TrapCode.None { unwind_vm_to_depth(vm, entry_depth); return t_set; }
+            vm.call_stack.frames[frame_idx].ip = ip;
         } else if op == OP_GLOBAL_GET {
-            let g_idx, ok_gi = decode_u32_leb(code, ip); guard ok_gi else { return TrapCode.InvalidCodeBody; }
-            guard g_idx < vm.globals_count else { return TrapCode.InvalidGlobalIndex; }
-            let t_push = push(vm.vs, vm.globals[g_idx]); guard t_push == TrapCode.None else { return t_push; }
+            let g_idx, ok_gi = decode_u32_leb(code, ip);
+            if !ok_gi { unwind_vm_to_depth(vm, entry_depth); return TrapCode.InvalidCodeBody; }
+            if g_idx >= vm.globals_count { unwind_vm_to_depth(vm, entry_depth); return TrapCode.InvalidGlobalIndex; }
+            let t_push = push(vm.vs, vm.globals[g_idx]);
+            if t_push != TrapCode.None { unwind_vm_to_depth(vm, entry_depth); return t_push; }
+            vm.call_stack.frames[frame_idx].ip = ip;
         } else if op == OP_GLOBAL_SET {
-            let g_idx, ok_gi = decode_u32_leb(code, ip); guard ok_gi else { return TrapCode.InvalidCodeBody; }
-            guard g_idx < vm.globals_count else { return TrapCode.InvalidGlobalIndex; }
-            guard vm.mod.globals[g_idx].global_type.is_mut else { return TrapCode.ImmutableGlobal; }
-            let v, t_pop = pop(vm.vs); guard t_pop == TrapCode.None else { return t_pop; }
+            let g_idx, ok_gi = decode_u32_leb(code, ip);
+            if !ok_gi { unwind_vm_to_depth(vm, entry_depth); return TrapCode.InvalidCodeBody; }
+            if g_idx >= vm.globals_count { unwind_vm_to_depth(vm, entry_depth); return TrapCode.InvalidGlobalIndex; }
+            if !vm.mod.globals[g_idx].global_type.is_mut { unwind_vm_to_depth(vm, entry_depth); return TrapCode.ImmutableGlobal; }
+            let v, t_pop = pop(vm.vs);
+            if t_pop != TrapCode.None { unwind_vm_to_depth(vm, entry_depth); return t_pop; }
             vm.globals[g_idx] = v;
+            vm.call_stack.frames[frame_idx].ip = ip;
         } else if op == OP_I32_CONST {
-            let val, ok_c = decode_i32_leb(code, ip); guard ok_c else { return TrapCode.InvalidCodeBody; }
-            let t = push(vm.vs, val_i32(val)); guard t == TrapCode.None else { return t; }
+            let val, ok_c = decode_i32_leb(code, ip);
+            if !ok_c { unwind_vm_to_depth(vm, entry_depth); return TrapCode.InvalidCodeBody; }
+            let t = push(vm.vs, val_i32(val));
+            if t != TrapCode.None { unwind_vm_to_depth(vm, entry_depth); return t; }
+            vm.call_stack.frames[frame_idx].ip = ip;
         } else if op == OP_I64_CONST {
-            let val, ok_c = decode_i64_leb(code, ip); guard ok_c else { return TrapCode.InvalidCodeBody; }
-            let t = push(vm.vs, val_i64(val)); guard t == TrapCode.None else { return t; }
+            let val, ok_c = decode_i64_leb(code, ip);
+            if !ok_c { unwind_vm_to_depth(vm, entry_depth); return TrapCode.InvalidCodeBody; }
+            let t = push(vm.vs, val_i64(val));
+            if t != TrapCode.None { unwind_vm_to_depth(vm, entry_depth); return t; }
+            vm.call_stack.frames[frame_idx].ip = ip;
         } else if op == OP_F32_CONST {
-            guard ip + 4 <= code.len else { return TrapCode.InvalidCodeBody; }
+            if ip + 4 > code.len { unwind_vm_to_depth(vm, entry_depth); return TrapCode.InvalidCodeBody; }
             let u = core::read_le_u32(code, ip);
             ip += 4;
             let t = push(vm.vs, Val { kind: ValType.F32, bits: u });
-            guard t == TrapCode.None else { return t; }
+            if t != TrapCode.None { unwind_vm_to_depth(vm, entry_depth); return t; }
+            vm.call_stack.frames[frame_idx].ip = ip;
         } else if op == OP_F64_CONST {
-            guard ip + 8 <= code.len else { return TrapCode.InvalidCodeBody; }
+            if ip + 8 > code.len { unwind_vm_to_depth(vm, entry_depth); return TrapCode.InvalidCodeBody; }
             let u = core::read_le_u64(code, ip);
             ip += 8;
             let t = push(vm.vs, Val { kind: ValType.F64, bits: u });
-            guard t == TrapCode.None else { return t; }
+            if t != TrapCode.None { unwind_vm_to_depth(vm, entry_depth); return t; }
+            vm.call_stack.frames[frame_idx].ip = ip;
         } else if op >= OP_I32_LOAD && op <= OP_I64_STORE32 {
             let trap_mem = execute_memory_op(vm, op, code, ip);
-            guard trap_mem == TrapCode.None else { return trap_mem; }
+            if trap_mem != TrapCode.None { unwind_vm_to_depth(vm, entry_depth); return trap_mem; }
+            vm.call_stack.frames[frame_idx].ip = ip;
         } else if op == OP_MEMORY_SIZE {
             ip += 1;
-            let t = push(vm.vs, val_u32(memory_size(vm.mem))); guard t == TrapCode.None else { return t; }
+            let t = push(vm.vs, val_u32(memory_size(vm.mem)));
+            if t != TrapCode.None { unwind_vm_to_depth(vm, entry_depth); return t; }
+            vm.call_stack.frames[frame_idx].ip = ip;
         } else if op == OP_MEMORY_GROW {
             ip += 1;
-            let delta, t_pop = pop(vm.vs); guard t_pop == TrapCode.None else { return t_pop; }
+            let delta, t_pop = pop(vm.vs);
+            if t_pop != TrapCode.None { unwind_vm_to_depth(vm, entry_depth); return t_pop; }
             let prev_p = memory_grow(vm.mem, as_u32(delta));
-            let t = push(vm.vs, val_i32(prev_p)); guard t == TrapCode.None else { return t; }
+            let t = push(vm.vs, val_i32(prev_p));
+            if t != TrapCode.None { unwind_vm_to_depth(vm, entry_depth); return t; }
+            vm.call_stack.frames[frame_idx].ip = ip;
+        } else if op == OP_PREFIX_FC {
+            let trap_fc = execute_fc_op(vm, code, ip);
+            if trap_fc != TrapCode.None { unwind_vm_to_depth(vm, entry_depth); return trap_fc; }
+            vm.call_stack.frames[frame_idx].ip = ip;
+        } else if op == OP_PREFIX_FD {
+            let trap_fd = execute_fd_simd_op(vm, code, ip);
+            if trap_fd != TrapCode.None { unwind_vm_to_depth(vm, entry_depth); return trap_fd; }
+            vm.call_stack.frames[frame_idx].ip = ip;
         } else {
             // Arithmetic and conversions
             let trap_math = execute_numeric_op(vm, op);
-            guard trap_math == TrapCode.None else { return trap_math; }
+            if trap_math != TrapCode.None { unwind_vm_to_depth(vm, entry_depth); return trap_math; }
+            vm.call_stack.frames[frame_idx].ip = ip;
         }
     }
 
-    // Teardown CallFrame: restore local storage top, return results
-    let _, _ = pop(vm.call_stack);
-    vm.locals.top = call_frame.local_base;
-    return TrapCode.None;
-}
-
-// Unwinds value and control stacks for branching
-fn perform_branch(vm: VM&, label_depth: u32, ip: i64&, code: const u8[:]) -> TrapCode {
-    let target_frame, err = peek(vm.cs, label_depth);
-    guard err == TrapCode.None else { return err; }
-
-    var result_val = Val { .. };
-    let has_result = target_frame.arity > 0;
-    if has_result {
-        let v, t = pop(vm.vs); guard t == TrapCode.None else { return t; }
-        result_val = v;
-    }
-
-    // Reset value stack to target block height
-    reset(vm.vs, target_frame.value_stack_height);
-    if has_result {
-        let t = push(vm.vs, result_val); guard t == TrapCode.None else { return t; }
-    }
-
-    if target_frame.is_loop {
-        // Jump back to start of loop
-        ip = target_frame.start_ip;
-        // Pop intermediate control frames above the loop
-        for _ in label_depth {
-            let _, _ = pop(vm.cs);
-        }
-    } else {
-        // Jump forward to end of target block
-        var scan_ip = ip;
-        // Pop all control frames up to and including the target
-        for _ in (label_depth + 1) {
-            let found, _ = skip_to_matching_end_or_else(code, scan_ip, false);
-            guard found else { return TrapCode.InvalidCodeBody; }
-            let _, _ = pop(vm.cs);
-        }
-        ip = scan_ip;
-    }
     return TrapCode.None;
 }
 
@@ -611,6 +1036,348 @@ fn execute_memory_op(vm: VM&, op: u8, code: const u8[:], ip: i64&) -> TrapCode {
         }
     }
     return TrapCode.None;
+}
+
+// Prefix 0xFC multi-byte instruction dispatcher (Non-trapping float-to-int & Bulk memory)
+fn execute_fc_op(vm: VM&, code: const u8[:], ip: i64&) -> TrapCode {
+    let sub_op, ok_so = decode_u32_leb(code, ip);
+    guard ok_so else { return TrapCode.InvalidCodeBody; }
+
+    if sub_op == OP_FC_I32_TRUNC_SAT_F32_S {
+        let v, t = pop(vm.vs); guard t == TrapCode.None else { return t; }
+        return push(vm.vs, val_i32(native_trunc_sat_f32_s(as_f32(v))));
+    } else if sub_op == OP_FC_I32_TRUNC_SAT_F32_U {
+        let v, t = pop(vm.vs); guard t == TrapCode.None else { return t; }
+        return push(vm.vs, val_u32(native_trunc_sat_f32_u(as_f32(v))));
+    } else if sub_op == OP_FC_I32_TRUNC_SAT_F64_S {
+        let v, t = pop(vm.vs); guard t == TrapCode.None else { return t; }
+        return push(vm.vs, val_i32(native_trunc_sat_f64_s(as_f64(v))));
+    } else if sub_op == OP_FC_I32_TRUNC_SAT_F64_U {
+        let v, t = pop(vm.vs); guard t == TrapCode.None else { return t; }
+        return push(vm.vs, val_u32(native_trunc_sat_f64_u(as_f64(v))));
+    } else if sub_op == OP_FC_I64_TRUNC_SAT_F32_S {
+        let v, t = pop(vm.vs); guard t == TrapCode.None else { return t; }
+        return push(vm.vs, val_i64(native_trunc_sat_f32_s64(as_f32(v))));
+    } else if sub_op == OP_FC_I64_TRUNC_SAT_F32_U {
+        let v, t = pop(vm.vs); guard t == TrapCode.None else { return t; }
+        return push(vm.vs, val_u64(native_trunc_sat_f32_u64(as_f32(v))));
+    } else if sub_op == OP_FC_I64_TRUNC_SAT_F64_S {
+        let v, t = pop(vm.vs); guard t == TrapCode.None else { return t; }
+        return push(vm.vs, val_i64(native_trunc_sat_f64_s64(as_f64(v))));
+    } else if sub_op == OP_FC_I64_TRUNC_SAT_F64_U {
+        let v, t = pop(vm.vs); guard t == TrapCode.None else { return t; }
+        return push(vm.vs, val_u64(native_trunc_sat_f64_u64(as_f64(v))));
+    } else if sub_op == OP_FC_MEMORY_INIT {
+        let data_idx, ok_di = decode_u32_leb(code, ip); guard ok_di else { return TrapCode.InvalidCodeBody; }
+        guard ip < code.len else { return TrapCode.InvalidCodeBody; }
+        let mem_idx = code[ip]; ip += 1;
+        guard mem_idx == 0 else { return TrapCode.InvalidMemoryIndex; }
+
+        let count_val, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+        let src_val, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+        let dst_val, t3 = pop(vm.vs); guard t3 == TrapCode.None else { return t3; }
+
+        let count = as_u32(count_val);
+        let src_offset = as_u32(src_val);
+        let dst = as_u32(dst_val);
+
+        guard data_idx < vm.mod.data_segments.len else { return TrapCode.MemoryOutOfBounds; }
+        let seg = vm.mod.data_segments[data_idx];
+        guard !seg.is_dropped else {
+            guard count == 0 && src_offset == 0 else { return TrapCode.MemoryOutOfBounds; }
+            guard check_bounds(vm.mem, dst, 0) else { return TrapCode.MemoryOutOfBounds; }
+            return TrapCode.None;
+        }
+
+        let seg_len = seg.bytes.len;
+        guard src_offset + count <= seg_len else {
+            return TrapCode.MemoryOutOfBounds;
+        }
+        guard check_bounds(vm.mem, dst, count) else {
+            return TrapCode.MemoryOutOfBounds;
+        }
+        if count > 0 {
+            let slice = seg.bytes[src_offset..src_offset + count];
+            gosling_mem_init(vm.mem.bytes[..], dst, slice, count);
+        }
+        return TrapCode.None;
+    } else if sub_op == OP_FC_DATA_DROP {
+        let data_idx, ok_di = decode_u32_leb(code, ip); guard ok_di else { return TrapCode.InvalidCodeBody; }
+        guard data_idx < vm.mod.data_segments.len else { return TrapCode.MemoryOutOfBounds; }
+        vm.mod.data_segments[data_idx].is_dropped = true;
+        vm.mod.data_segments[data_idx].bytes = "";
+        return TrapCode.None;
+    } else if sub_op == OP_FC_MEMORY_COPY {
+        guard ip + 2 <= code.len else { return TrapCode.InvalidCodeBody; }
+        let dst_mem = code[ip];
+        let src_mem = code[ip + 1];
+        ip += 2;
+        guard src_mem == 0 && dst_mem == 0 else { return TrapCode.InvalidMemoryIndex; }
+
+        let count_val, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+        let src_val, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+        let dst_val, t3 = pop(vm.vs); guard t3 == TrapCode.None else { return t3; }
+
+        return memory_copy(vm.mem, as_u32(dst_val), as_u32(src_val), as_u32(count_val));
+    } else if sub_op == OP_FC_MEMORY_FILL {
+        guard ip < code.len else { return TrapCode.InvalidCodeBody; }
+        let mem_idx = code[ip]; ip += 1;
+        guard mem_idx == 0 else { return TrapCode.InvalidMemoryIndex; }
+
+        let count_val, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+        let fill_byte_val, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+        let dst_val, t3 = pop(vm.vs); guard t3 == TrapCode.None else { return t3; }
+
+        return memory_fill(vm.mem, as_u32(dst_val), (as_u32(fill_byte_val) & 0xFF) as u8, as_u32(count_val));
+    } else if sub_op == OP_FC_TABLE_INIT {
+        let elem_idx, ok_ei = decode_u32_leb(code, ip); guard ok_ei else { return TrapCode.InvalidCodeBody; }
+        let table_idx, ok_ti = decode_u32_leb(code, ip); guard ok_ti else { return TrapCode.InvalidCodeBody; }
+        guard table_idx == 0 else { return TrapCode.InvalidTableIndex; }
+
+        let count_val, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+        let src_val, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+        let dst_val, t3 = pop(vm.vs); guard t3 == TrapCode.None else { return t3; }
+
+        guard elem_idx < vm.mod.elem_segments.len else { return TrapCode.TableOutOfBounds; }
+        let elem_seg = vm.mod.elem_segments[elem_idx];
+        let count = as_u32(count_val);
+        let src_offset = as_u32(src_val);
+        let dst = as_u32(dst_val);
+
+        guard !elem_seg.is_dropped else {
+            guard count == 0 && src_offset == 0 else { return TrapCode.TableOutOfBounds; }
+            guard dst <= table_size(vm.tbl) else { return TrapCode.TableOutOfBounds; }
+            return TrapCode.None;
+        }
+
+        let elem_len = elem_seg.func_indices.len;
+        guard src_offset + count <= elem_len else {
+            return TrapCode.TableOutOfBounds;
+        }
+        guard dst + count <= table_size(vm.tbl) else {
+            return TrapCode.TableOutOfBounds;
+        }
+        for i in count {
+            let func_idx = elem_seg.func_indices[src_offset + i];
+            let t_set = table_set(vm.tbl, dst + i, func_idx);
+            guard t_set == TrapCode.None else { return t_set; }
+        }
+        return TrapCode.None;
+    } else if sub_op == OP_FC_ELEM_DROP {
+        let elem_idx, ok_ei = decode_u32_leb(code, ip); guard ok_ei else { return TrapCode.InvalidCodeBody; }
+        guard elem_idx < vm.mod.elem_segments.len else { return TrapCode.TableOutOfBounds; }
+        vm.mod.elem_segments[elem_idx].is_dropped = true;
+        vm.mod.elem_segments[elem_idx].func_indices = [];
+        return TrapCode.None;
+    } else if sub_op == OP_FC_TABLE_COPY {
+        let dst_table, ok_dt = decode_u32_leb(code, ip); guard ok_dt else { return TrapCode.InvalidCodeBody; }
+        let src_table, ok_st = decode_u32_leb(code, ip); guard ok_st else { return TrapCode.InvalidCodeBody; }
+        guard dst_table == 0 && src_table == 0 else { return TrapCode.InvalidTableIndex; }
+
+        let count_val, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+        let src_val, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+        let dst_val, t3 = pop(vm.vs); guard t3 == TrapCode.None else { return t3; }
+
+        return table_copy(vm.tbl, as_u32(dst_val), as_u32(src_val), as_u32(count_val));
+    } else if sub_op == OP_FC_TABLE_GROW {
+        let table_idx, ok_ti = decode_u32_leb(code, ip); guard ok_ti else { return TrapCode.InvalidCodeBody; }
+        guard table_idx == 0 else { return TrapCode.InvalidTableIndex; }
+
+        let delta_val, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+        let init_val, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+
+        let prev_size = table_grow(vm.tbl, as_u32(delta_val), as_u32(init_val));
+        return push(vm.vs, val_i32(prev_size));
+    } else if sub_op == OP_FC_TABLE_SIZE {
+        let table_idx, ok_ti = decode_u32_leb(code, ip); guard ok_ti else { return TrapCode.InvalidCodeBody; }
+        guard table_idx == 0 else { return TrapCode.InvalidTableIndex; }
+
+        return push(vm.vs, val_u32(table_size(vm.tbl)));
+    } else if sub_op == OP_FC_TABLE_FILL {
+        let table_idx, ok_ti = decode_u32_leb(code, ip); guard ok_ti else { return TrapCode.InvalidCodeBody; }
+        guard table_idx == 0 else { return TrapCode.InvalidTableIndex; }
+
+        let count_val, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+        let val_item, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+        let dst_val, t3 = pop(vm.vs); guard t3 == TrapCode.None else { return t3; }
+
+        let count = as_u32(count_val);
+        let dst = as_u32(dst_val);
+        let f_val = as_u32(val_item);
+        guard dst + count <= table_size(vm.tbl) else {
+            return TrapCode.TableOutOfBounds;
+        }
+        for i in count {
+            let t_set = table_set(vm.tbl, dst + i, f_val);
+            guard t_set == TrapCode.None else { return t_set; }
+        }
+        return TrapCode.None;
+    }
+
+    return TrapCode.InvalidCodeBody;
+}
+
+fn v128_i8x16_splat(val: i32) -> u64, u64 {
+    let b = (val & 0xFF) as u64;
+    let word = b | (b << 8) | (b << 16) | (b << 24) | (b << 32) | (b << 40) | (b << 48) | (b << 56);
+    return word, word;
+}
+
+fn v128_i8x16_eq(lo1: u64, hi1: u64, lo2: u64, hi2: u64) -> u64, u64 {
+    var res_lo: u64 = 0;
+    for i in 8 {
+        let b1 = (lo1 >> ((i as u64) * 8)) & 0xFF;
+        let b2 = (lo2 >> ((i as u64) * 8)) & 0xFF;
+        if b1 == b2 {
+            res_lo |= ((0xFF as u64) << ((i as u64) * 8));
+        }
+    }
+    var res_hi: u64 = 0;
+    for i in 8 {
+        let b1 = (hi1 >> ((i as u64) * 8)) & 0xFF;
+        let b2 = (hi2 >> ((i as u64) * 8)) & 0xFF;
+        if b1 == b2 {
+            res_hi |= ((0xFF as u64) << ((i as u64) * 8));
+        }
+    }
+    return res_lo, res_hi;
+}
+
+fn v128_i8x16_bitmask(lo: u64, hi: u64) -> u32 {
+    var mask: u32 = 0;
+    for i in 8 {
+        let b = ((lo >> ((i as u64) * 8)) & 0xFF) as u8;
+        if (b & 0x80) != 0 {
+            mask |= ((1 as u32) << (i as u32));
+        }
+    }
+    for i in 8 {
+        let b = ((hi >> ((i as u64) * 8)) & 0xFF) as u8;
+        if (b & 0x80) != 0 {
+            mask |= ((1 as u32) << ((i + 8) as u32));
+        }
+    }
+    return mask;
+}
+
+fn v128_i32x4_add(lo1: u64, hi1: u64, lo2: u64, hi2: u64) -> u64, u64 {
+    let w0 = ((lo1 as u32) + (lo2 as u32)) as u64;
+    let w1 = (((lo1 >> 32) as u32) + ((lo2 >> 32) as u32)) as u64;
+    let w2 = ((hi1 as u32) + (hi2 as u32)) as u64;
+    let w3 = (((hi1 >> 32) as u32) + ((hi2 >> 32) as u32)) as u64;
+    return (w0 | (w1 << 32)), (w2 | (w3 << 32));
+}
+
+fn v128_i64x2_add(lo1: u64, hi1: u64, lo2: u64, hi2: u64) -> u64, u64 {
+    return (lo1 + lo2), (hi1 + hi2);
+}
+
+// Prefix 0xFD multi-byte instruction dispatcher (W3C WebAssembly 128-bit Fixed-Width SIMD)
+fn execute_fd_simd_op(vm: VM&, code: const u8[:], ip: i64&) -> TrapCode {
+    let sub_op, ok_sub = decode_u32_leb(code, ip);
+    guard ok_sub else { return TrapCode.InvalidCodeBody; }
+
+    if sub_op == OP_SIMD_V128_LOAD {
+        let _, ok_a = decode_u32_leb(code, ip); guard ok_a else { return TrapCode.InvalidCodeBody; }
+        let offset, ok_o = decode_u32_leb(code, ip); guard ok_o else { return TrapCode.InvalidCodeBody; }
+        let base_val, t = pop(vm.vs); guard t == TrapCode.None else { return t; }
+        let effective_addr = as_u32(base_val) + offset;
+        let lo, tr_lo = load_u64_le(vm.mem, effective_addr); guard tr_lo == TrapCode.None else { return tr_lo; }
+        let hi, tr_hi = load_u64_le(vm.mem, effective_addr + 8); guard tr_hi == TrapCode.None else { return tr_hi; }
+        return push(vm.vs, val_v128(lo, hi));
+    }
+    if sub_op == OP_SIMD_V128_STORE {
+        let _, ok_a = decode_u32_leb(code, ip); guard ok_a else { return TrapCode.InvalidCodeBody; }
+        let offset, ok_o = decode_u32_leb(code, ip); guard ok_o else { return TrapCode.InvalidCodeBody; }
+        let val_to_store, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+        let base_val, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+        let effective_addr = as_u32(base_val) + offset;
+        let tr_lo = store_u64_le(vm.mem, effective_addr, val_to_store.bits); guard tr_lo == TrapCode.None else { return tr_lo; }
+        let tr_hi = store_u64_le(vm.mem, effective_addr + 8, val_to_store.bits_hi); guard tr_hi == TrapCode.None else { return tr_hi; }
+        return TrapCode.None;
+    }
+    if sub_op == OP_SIMD_V128_CONST {
+        guard ip + 16 <= code.len else { return TrapCode.InvalidCodeBody; }
+        let lo = gosling_read_u64_le(code, ip as u32);
+        let hi = gosling_read_u64_le(code, (ip + 8) as u32);
+        ip += 16;
+        return push(vm.vs, val_v128(lo, hi));
+    }
+    if sub_op == OP_SIMD_I8X16_SPLAT {
+        let v, t = pop(vm.vs); guard t == TrapCode.None else { return t; }
+        let lo, hi = v128_i8x16_splat(as_i32(v));
+        return push(vm.vs, val_v128(lo, hi));
+    }
+    if sub_op == OP_SIMD_I16X8_SPLAT {
+        let v, t = pop(vm.vs); guard t == TrapCode.None else { return t; }
+        let w16 = (as_u32(v) & 0xFFFF) as u64;
+        let w = w16 | (w16 << 16) | (w16 << 32) | (w16 << 48);
+        return push(vm.vs, val_v128(w, w));
+    }
+    if sub_op == OP_SIMD_I32X4_SPLAT {
+        let v, t = pop(vm.vs); guard t == TrapCode.None else { return t; }
+        let u = as_u32(v) as u64;
+        let w32 = u | (u << 32);
+        return push(vm.vs, val_v128(w32, w32));
+    }
+    if sub_op == OP_SIMD_I64X2_SPLAT {
+        let v, t = pop(vm.vs); guard t == TrapCode.None else { return t; }
+        return push(vm.vs, val_v128(v.bits, v.bits));
+    }
+    if sub_op == OP_SIMD_I8X16_EQ {
+        let b, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+        let a, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+        let lo, hi = v128_i8x16_eq(a.bits, a.bits_hi, b.bits, b.bits_hi);
+        return push(vm.vs, val_v128(lo, hi));
+    }
+    if sub_op == OP_SIMD_I8X16_NE {
+        let b, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+        let a, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+        let lo, hi = v128_i8x16_eq(a.bits, a.bits_hi, b.bits, b.bits_hi);
+        return push(vm.vs, val_v128(~lo, ~hi));
+    }
+    if sub_op == OP_SIMD_V128_NOT {
+        let a, t = pop(vm.vs); guard t == TrapCode.None else { return t; }
+        return push(vm.vs, val_v128(~a.bits, ~a.bits_hi));
+    }
+    if sub_op == OP_SIMD_V128_AND {
+        let b, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+        let a, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+        return push(vm.vs, val_v128(a.bits & b.bits, a.bits_hi & b.bits_hi));
+    }
+    if sub_op == OP_SIMD_V128_ANDNOT {
+        let b, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+        let a, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+        return push(vm.vs, val_v128(a.bits & (~b.bits), a.bits_hi & (~b.bits_hi)));
+    }
+    if sub_op == OP_SIMD_V128_OR {
+        let b, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+        let a, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+        return push(vm.vs, val_v128(a.bits | b.bits, a.bits_hi | b.bits_hi));
+    }
+    if sub_op == OP_SIMD_V128_XOR {
+        let b, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+        let a, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+        return push(vm.vs, val_v128(a.bits ^ b.bits, a.bits_hi ^ b.bits_hi));
+    }
+    if sub_op == OP_SIMD_I8X16_BITMASK {
+        let a, t = pop(vm.vs); guard t == TrapCode.None else { return t; }
+        let m = v128_i8x16_bitmask(a.bits, a.bits_hi);
+        return push(vm.vs, val_u32(m));
+    }
+    if sub_op == OP_SIMD_I32X4_ADD {
+        let b, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+        let a, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+        let lo, hi = v128_i32x4_add(a.bits, a.bits_hi, b.bits, b.bits_hi);
+        return push(vm.vs, val_v128(lo, hi));
+    }
+    if sub_op == OP_SIMD_I64X2_ADD {
+        let b, t2 = pop(vm.vs); guard t2 == TrapCode.None else { return t2; }
+        let a, t1 = pop(vm.vs); guard t1 == TrapCode.None else { return t1; }
+        let lo, hi = v128_i64x2_add(a.bits, a.bits_hi, b.bits, b.bits_hi);
+        return push(vm.vs, val_v128(lo, hi));
+    }
+    return TrapCode.Unreachable;
 }
 
 // Numerical & comparison instruction dispatcher

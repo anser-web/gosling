@@ -57,6 +57,7 @@ struct DataSegment {
     offset: u32 = 0,
     bytes: const u8[:] = "",
     is_passive: bool = false,
+    is_dropped: bool = false,
 }
 
 struct ElementSegment {
@@ -64,6 +65,7 @@ struct ElementSegment {
     offset: u32 = 0,
     func_indices: u32[..64] = [],
     is_passive: bool = false,
+    is_dropped: bool = false,
 }
 
 struct Module {
@@ -149,6 +151,12 @@ fn parse_type_section(mod: Module&, data: const u8[:]) -> WasmError {
 }
 
 fn parse_limits(data: const u8[:], cursor: i64&) -> Limits, bool {
+    let saved_cursor = cursor;
+    var ok = false;
+    defer if !ok {
+        cursor = saved_cursor;
+    }
+
     guard cursor < data.len else { return Limits { .. }, false; }
     let flag = data[cursor];
     cursor += 1;
@@ -158,8 +166,10 @@ fn parse_limits(data: const u8[:], cursor: i64&) -> Limits, bool {
     if flag == 0x01 {
         let max_val, ok_max = decode_u32_leb(data, cursor);
         guard ok_max else { return Limits { .. }, false; }
+        ok = true;
         return Limits { min: min_val, max: max_val, has_max: true }, true;
     } else if flag == 0x00 {
+        ok = true;
         return Limits { min: min_val, max: 0, has_max: false }, true;
     }
     return Limits { .. }, false;
@@ -297,6 +307,12 @@ fn parse_memory_section(mod: Module&, data: const u8[:]) -> WasmError {
 }
 
 fn evaluate_constant_expr(data: const u8[:], cursor: i64&) -> Val, bool {
+    let saved_cursor = cursor;
+    var ok = false;
+    defer if !ok {
+        cursor = saved_cursor;
+    }
+
     guard cursor < data.len else { return Val { .. }, false; }
     let op = data[cursor];
     cursor += 1;
@@ -326,6 +342,7 @@ fn evaluate_constant_expr(data: const u8[:], cursor: i64&) -> Val, bool {
 
     guard cursor < data.len && data[cursor] == 0x0B else { return Val { .. }, false; } // OP_END
     cursor += 1;
+    ok = true;
     return result, true;
 }
 
@@ -512,6 +529,12 @@ fn parse_module(raw_bytes: const u8[:]) -> Module, WasmError {
     var cursor: i64 = 8;
 
     while cursor < raw_bytes.len {
+        let sec_start = cursor;
+        var sec_ok = false;
+        defer if !sec_ok {
+            cursor = sec_start;
+        }
+
         let sec_id = raw_bytes[cursor];
         cursor += 1;
 
@@ -538,6 +561,7 @@ fn parse_module(raw_bytes: const u8[:]) -> Module, WasmError {
             _ => WasmError.MalformedSectionId,
         };
         guard err == WasmError.Ok else { return new_module(), err; }
+        sec_ok = true;
     }
 
     return mod, WasmError.Ok;

@@ -149,6 +149,27 @@ fn test_signed_leb32(t: core::T&) {
         let v_pos, ok_pos = gosling::decode_i32_leb(buf[..], cur);
         sub.assert_true(ok_pos, "decode i32 123456 ok");
         sub.assert_eq(v_pos, 123456 as i32, "decode i32 123456 val");
+
+        // 5-byte signed i32 sign-extension invariant tests (W3C section 5.2.2)
+        // Bit 3 of byte 5 is the sign bit; bits 4..6 must match it.
+        // Valid negative: 0x78 has bit 3=1, bits 4..6=0x70
+        let valid_5b_neg: u8[5] = [0x80 as u8, 0x80 as u8, 0x80 as u8, 0x80 as u8, 0x78 as u8];
+        cur = 0;
+        let v_5n, ok_5n = gosling::decode_i32_leb(valid_5b_neg[..], cur);
+        sub.assert_true(ok_5n, "decode valid 5-byte negative ok");
+        sub.assert_eq(v_5n, (-2147483647 - 1) as i32, "decode valid 5-byte negative i32::MIN");
+
+        // Malformed negative: 0x08 has bit 3=1, but bits 4..6=0 (must be rejected!)
+        let malformed_5b_neg: u8[5] = [0x80 as u8, 0x80 as u8, 0x80 as u8, 0x80 as u8, 0x08 as u8];
+        cur = 0;
+        let _, ok_m5n = gosling::decode_i32_leb(malformed_5b_neg[..], cur);
+        sub.assert_false(ok_m5n, "reject malformed 5-byte negative with mismatched sign bits");
+
+        // Continuation bit set on byte 5 (must be rejected)
+        let cont_5b: u8[5] = [0x80 as u8, 0x80 as u8, 0x80 as u8, 0x80 as u8, 0x80 as u8];
+        cur = 0;
+        let _, ok_c5 = gosling::decode_i32_leb(cont_5b[..], cur);
+        sub.assert_false(ok_c5, "reject 5-byte signed LEB128 with continuation bit set");
     };
 }
 
@@ -175,6 +196,27 @@ fn test_leb64_codec(t: core::T&) {
         let dec_neg, ok_neg = gosling::decode_i64_leb(buf[..], cur);
         sub.assert_true(ok_neg, "decode i64 ok");
         sub.assert_eq(dec_neg, val_neg, "decoded i64 matches original");
+
+        // 10-byte signed i64 sign-extension invariant tests (W3C section 5.2.2)
+        // Bit 0 of byte 10 is the sign bit; bits 1..6 must match it.
+        // Valid negative: 0x7F has bit 0=1, bits 1..6=0x7E
+        let valid_10b_neg: u8[10] = [0x80 as u8, 0x80 as u8, 0x80 as u8, 0x80 as u8, 0x80 as u8, 0x80 as u8, 0x80 as u8, 0x80 as u8, 0x80 as u8, 0x7F as u8];
+        cur = 0;
+        let v_10n, ok_10n = gosling::decode_i64_leb(valid_10b_neg[..], cur);
+        sub.assert_true(ok_10n, "decode valid 10-byte negative ok");
+        sub.assert_eq(v_10n, (-9223372036854775807 - 1) as i64, "decode valid 10-byte negative i64::MIN");
+
+        // Malformed negative: 0x01 has bit 0=1, but bits 1..6=0 (must be rejected!)
+        let malformed_10b_neg: u8[10] = [0x80 as u8, 0x80 as u8, 0x80 as u8, 0x80 as u8, 0x80 as u8, 0x80 as u8, 0x80 as u8, 0x80 as u8, 0x80 as u8, 0x01 as u8];
+        cur = 0;
+        let _, ok_m10n = gosling::decode_i64_leb(malformed_10b_neg[..], cur);
+        sub.assert_false(ok_m10n, "reject malformed 10-byte negative with mismatched sign bits");
+
+        // Continuation bit set on byte 10 (must be rejected)
+        let cont_10b: u8[10] = [0x80 as u8, 0x80 as u8, 0x80 as u8, 0x80 as u8, 0x80 as u8, 0x80 as u8, 0x80 as u8, 0x80 as u8, 0x80 as u8, 0x80 as u8];
+        cur = 0;
+        let _, ok_c10 = gosling::decode_i64_leb(cont_10b[..], cur);
+        sub.assert_false(ok_c10, "reject 10-byte signed LEB128 with continuation bit set");
     };
 }
 

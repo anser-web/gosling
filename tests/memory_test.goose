@@ -135,6 +135,42 @@ fn test_bulk_memory_operations(t: core::T&) {
         // Out of bounds copy
         let t_oob_copy = gosling::memory_copy(mem, 65530, 100, 32);
         sub.assert_eq(t_oob_copy, gosling::TrapCode.MemoryOutOfBounds, "out of bounds copy traps");
+
+        // Zero-length bounds enforcement (W3C WebAssembly spec compliance)
+        let t_zero_in = gosling::memory_copy(mem, 100, 200, 0);
+        sub.assert_eq(t_zero_in, gosling::TrapCode.None, "zero count in bounds copy succeeds");
+
+        let t_zero_fill_in = gosling::memory_fill(mem, 100, 0, 0);
+        sub.assert_eq(t_zero_fill_in, gosling::TrapCode.None, "zero count in bounds fill succeeds");
+
+        let t_zero_oob_dst = gosling::memory_copy(mem, 70000, 100, 0);
+        sub.assert_eq(t_zero_oob_dst, gosling::TrapCode.MemoryOutOfBounds, "zero count out of bounds dst copy traps");
+
+        let t_zero_oob_src = gosling::memory_copy(mem, 100, 70000, 0);
+        sub.assert_eq(t_zero_oob_src, gosling::TrapCode.MemoryOutOfBounds, "zero count out of bounds src copy traps");
+
+        let t_zero_fill_oob = gosling::memory_fill(mem, 70000, 0, 0);
+        sub.assert_eq(t_zero_fill_oob, gosling::TrapCode.MemoryOutOfBounds, "zero count out of bounds fill traps");
+
+        // Overlapping bulk copy (forward & backward memmove verification)
+        for i in 16 {
+            let _ = gosling::store_u8(mem, 500 + (i as u32), (i + 1) as u8);
+        }
+        // Overlap dst > src: copy [500..516] to [504..520]
+        let t_ov_fwd = gosling::memory_copy(mem, 504, 500, 16);
+        sub.assert_eq(t_ov_fwd, gosling::TrapCode.None, "overlapping forward copy succeeds");
+        let b0, _ = gosling::load_u8(mem, 504);
+        let b15, _ = gosling::load_u8(mem, 519);
+        sub.assert_eq(b0, 1 as u8, "overlapping byte 0 preserved");
+        sub.assert_eq(b15, 16 as u8, "overlapping byte 15 preserved");
+
+        // Overlap dst < src: copy [504..520] back to [500..516]
+        let t_ov_bwd = gosling::memory_copy(mem, 500, 504, 16);
+        sub.assert_eq(t_ov_bwd, gosling::TrapCode.None, "overlapping backward copy succeeds");
+        let b_bwd0, _ = gosling::load_u8(mem, 500);
+        let b_bwd15, _ = gosling::load_u8(mem, 515);
+        sub.assert_eq(b_bwd0, 1 as u8, "backward overlapping byte 0 preserved");
+        sub.assert_eq(b_bwd15, 16 as u8, "backward overlapping byte 15 preserved");
     };
 }
 

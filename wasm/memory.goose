@@ -17,14 +17,30 @@ struct Memory {
     pages: u32 = 0,
     max_pages: u32 = 16,
     has_max: bool = false,
+    byte_length: u32 = 0,
     bytes: u8[1048576] = [0; 1048576],
 }
 
+// Native C runtime memory acceleration primitives
+extern fn gosling_mem_copy(mem: u8[:], dst_offset: i64, src_offset: i64, count: i64) = "gosling_mem_copy";
+extern fn gosling_mem_fill(mem: u8[:], dst_offset: i64, val: u8, count: i64) = "gosling_mem_fill";
+extern fn gosling_mem_init(mem: u8[:], dst_offset: i64, data: const u8[:], count: i64) = "gosling_mem_init";
+
+extern fn gosling_read_u16_le(mem: const u8[:], offset: i64) -> u16 = "gosling_read_u16_le";
+extern fn gosling_read_u32_le(mem: const u8[:], offset: i64) -> u32 = "gosling_read_u32_le";
+extern fn gosling_read_u64_le(mem: const u8[:], offset: i64) -> u64 = "gosling_read_u64_le";
+
+extern fn gosling_write_u16_le(mem: u8[:], offset: i64, val: u16) = "gosling_write_u16_le";
+extern fn gosling_write_u32_le(mem: u8[:], offset: i64, val: u32) = "gosling_write_u32_le";
+extern fn gosling_write_u64_le(mem: u8[:], offset: i64, val: u64) = "gosling_write_u64_le";
+
 fn new_memory(min_pages: u32, max_pages_in: u32, has_max_in: bool) -> Memory {
+    let p = if min_pages > MAX_MEMORY_PAGES { MAX_MEMORY_PAGES } else { min_pages };
     var m = Memory {
-        pages: if min_pages > MAX_MEMORY_PAGES { MAX_MEMORY_PAGES } else { min_pages },
+        pages: p,
         max_pages: if max_pages_in > MAX_MEMORY_PAGES { MAX_MEMORY_PAGES } else { max_pages_in },
         has_max: has_max_in,
+        byte_length: p * WASM_PAGE_SIZE,
         bytes: [0; 1048576],
     };
     return m;
@@ -51,20 +67,18 @@ fn memory_grow(mem: Memory&, delta_pages: u32) -> i32 {
     }
 
     let prev_bytes = (prev_pages as! i64) * 65536;
-    let new_bytes = (new_pages as! i64) * 65536;
-    for i in prev_bytes..new_bytes {
-        mem.bytes[i] = 0;
-    }
+    let delta_bytes = (delta_pages as! i64) * 65536;
+    gosling_mem_fill(mem.bytes[..], prev_bytes, 0, delta_bytes);
 
     mem.pages = new_pages;
+    mem.byte_length = new_pages * WASM_PAGE_SIZE;
     return prev_pages as! i32;
 }
 
-// Memory boundary check
+// Memory boundary check with precomputed byte_length comparison
 inline fn check_bounds(mem: const Memory&, offset: u32, size: u32) -> bool {
     let effective_end = (offset as u64) + size;
-    let total_bytes = (mem.pages as u64) * 65536;
-    return effective_end <= total_bytes;
+    return effective_end <= mem.byte_length;
 }
 
 // Load primitives
@@ -82,7 +96,7 @@ fn load_i8_s(mem: const Memory&, addr: u32) -> i32, TrapCode {
 
 fn load_u16_le(mem: const Memory&, addr: u32) -> u16, TrapCode {
     guard check_bounds(mem, addr, 2) else { return 0, TrapCode.MemoryOutOfBounds; }
-    let val = core::read_le_u16(mem.bytes[..], addr);
+    let val = gosling_read_u16_le(mem.bytes[..], addr);
     return val, TrapCode.None;
 }
 
@@ -95,7 +109,7 @@ fn load_i16_s(mem: const Memory&, addr: u32) -> i32, TrapCode {
 
 fn load_u32_le(mem: const Memory&, addr: u32) -> u32, TrapCode {
     guard check_bounds(mem, addr, 4) else { return 0, TrapCode.MemoryOutOfBounds; }
-    let val = core::read_le_u32(mem.bytes[..], addr);
+    let val = gosling_read_u32_le(mem.bytes[..], addr);
     return val, TrapCode.None;
 }
 
@@ -106,7 +120,7 @@ fn load_i32(mem: const Memory&, addr: u32) -> i32, TrapCode {
 
 fn load_u64_le(mem: const Memory&, addr: u32) -> u64, TrapCode {
     guard check_bounds(mem, addr, 8) else { return 0, TrapCode.MemoryOutOfBounds; }
-    let val = core::read_le_u64(mem.bytes[..], addr);
+    let val = gosling_read_u64_le(mem.bytes[..], addr);
     return val, TrapCode.None;
 }
 
@@ -134,19 +148,19 @@ fn store_u8(mem: Memory&, addr: u32, val: u8) -> TrapCode {
 
 fn store_u16_le(mem: Memory&, addr: u32, val: u16) -> TrapCode {
     guard check_bounds(mem, addr, 2) else { return TrapCode.MemoryOutOfBounds; }
-    core::write_le_u16_at(mem.bytes[..], addr, val);
+    gosling_write_u16_le(mem.bytes[..], addr, val);
     return TrapCode.None;
 }
 
 fn store_u32_le(mem: Memory&, addr: u32, val: u32) -> TrapCode {
     guard check_bounds(mem, addr, 4) else { return TrapCode.MemoryOutOfBounds; }
-    core::write_le_u32_at(mem.bytes[..], addr, val);
+    gosling_write_u32_le(mem.bytes[..], addr, val);
     return TrapCode.None;
 }
 
 fn store_u64_le(mem: Memory&, addr: u32, val: u64) -> TrapCode {
     guard check_bounds(mem, addr, 8) else { return TrapCode.MemoryOutOfBounds; }
-    core::write_le_u64_at(mem.bytes[..], addr, val);
+    gosling_write_u64_le(mem.bytes[..], addr, val);
     return TrapCode.None;
 }
 
@@ -162,48 +176,28 @@ fn store_f64(mem: Memory&, addr: u32, val: f64) -> TrapCode {
 
 // Bulk memory operations (RFC / W3C Bulk Memory Operations Proposal)
 fn memory_copy(mem: Memory&, dst: u32, src: u32, count: u32) -> TrapCode {
-    guard count > 0 else { return TrapCode.None; }
     guard check_bounds(mem, dst, count) && check_bounds(mem, src, count) else {
         return TrapCode.MemoryOutOfBounds;
     }
-    let d = dst as! i64;
-    let s = src as! i64;
-    let n = count as! i64;
-    if d < s {
-        for i in n {
-            mem.bytes[d + i] = mem.bytes[s + i];
-        }
-    } else if d > s {
-        var i = n - 1;
-        while i >= 0 {
-            mem.bytes[d + i] = mem.bytes[s + i];
-            i -= 1;
-        }
-    }
+    guard count > 0 else { return TrapCode.None; }
+    gosling_mem_copy(mem.bytes[..], dst, src, count);
     return TrapCode.None;
 }
 
 fn memory_fill(mem: Memory&, dst: u32, val: u8, count: u32) -> TrapCode {
-    guard count > 0 else { return TrapCode.None; }
     guard check_bounds(mem, dst, count) else {
         return TrapCode.MemoryOutOfBounds;
     }
-    let d = dst as! i64;
-    let n = count as! i64;
-    for i in n {
-        mem.bytes[d + i] = val;
-    }
+    guard count > 0 else { return TrapCode.None; }
+    gosling_mem_fill(mem.bytes[..], dst, val, count);
     return TrapCode.None;
 }
 
 fn memory_init(mem: Memory&, dst: u32, data_bytes: const u8[:]) -> TrapCode {
-    guard data_bytes.len > 0 else { return TrapCode.None; }
     guard check_bounds(mem, dst, data_bytes.len as! u32) else {
         return TrapCode.MemoryOutOfBounds;
     }
-    let d = dst as! i64;
-    for i in data_bytes.len {
-        mem.bytes[d + i] = data_bytes[i];
-    }
+    guard data_bytes.len > 0 else { return TrapCode.None; }
+    gosling_mem_init(mem.bytes[..], dst, data_bytes, data_bytes.len);
     return TrapCode.None;
 }

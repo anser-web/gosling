@@ -68,6 +68,12 @@ fn call(inst: Instance&, export_name: const u8[:], args: const Val[:]) -> Val[..
         return results, TrapCode.InvalidFunctionIndex;
     }
 
+    let initial_vs_top = inst.vm.vs.top;
+    var succeeded = false;
+    defer if !succeeded {
+        reset(inst.vm.vs, initial_vs_top);
+    }
+
     // Push arguments onto value stack
     for i in args.len {
         let t_push = push(inst.vm.vs, args[i]);
@@ -99,6 +105,7 @@ fn call(inst: Instance&, export_name: const u8[:], args: const Val[:]) -> Val[..
         results.push(temp_results[i]);
     }
 
+    succeeded = true;
     return results, TrapCode.None;
 }
 

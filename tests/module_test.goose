@@ -25,6 +25,22 @@ fn test_binary_header_validation(t: core::T&) {
         let _, err = gosling::parse_module(bad_ver[..]);
         sub.assert_eq(err, gosling::WasmError.InvalidVersion, "version 2 rejected");
     };
+
+    t.run("Limits and Constant Expression Cursor Rollback with Defer") { sub =>
+        // Invalid limits byte (0xFF is not 0x00 or 0x01)
+        let bad_limits: u8[3] = [0xFF, 0x01, 0x02];
+        var cur: i64 = 0;
+        let _, ok_lim = gosling::parse_limits(bad_limits[..], cur);
+        sub.assert_false(ok_lim, "bad limits rejected");
+        sub.assert_eq(cur, 0, "cursor rolled back by defer to 0");
+
+        // Invalid constant expr (0x41 i32.const with bad opcode instead of 0x0B OP_END)
+        let bad_expr: u8[3] = [0x41, 0x2A, 0x00];
+        var cur2: i64 = 0;
+        let _, ok_expr = gosling::evaluate_constant_expr(bad_expr[..], cur2);
+        sub.assert_false(ok_expr, "bad expr rejected");
+        sub.assert_eq(cur2, 0, "cursor rolled back by defer to 0");
+    };
 }
 
 fn test_end_to_end_add_function(t: core::T&) {
@@ -67,6 +83,15 @@ fn test_end_to_end_add_function(t: core::T&) {
         let results2, call_err2 = gosling::call(inst, "add", args2[..]);
         sub.assert_eq(call_err2, gosling::TrapCode.None, "call add(-100, 45) succeeds");
         sub.assert_eq(gosling::as_i32(results2[0]), -55, "-100 + 45 = -55");
+
+        // Verify stack top is clean (0) after successful calls
+        sub.assert_eq(inst.vm.vs.top, 0, "operand stack clean after successful call");
+
+        // Calling a non-existent export triggers trap and preserves operand stack baseline
+        let bad_args: gosling::Val[2] = [gosling::val_i32(1), gosling::val_i32(2)];
+        let _, bad_err = gosling::call(inst, "nonexistent", bad_args[..]);
+        sub.assert_eq(bad_err, gosling::TrapCode.InvalidFunctionIndex, "missing export trapped");
+        sub.assert_eq(inst.vm.vs.top, 0, "operand stack preserved at 0 by defer on error");
     };
 }
 

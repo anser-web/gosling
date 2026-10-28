@@ -23,3 +23,15 @@ import wasm.module;
 import wasm.wasi;
 import wasm.interp;
 import wasm.instance;
+import wasm.jit_x64;
+
+// ---- compiler subsystems ---------------------------------------------------
+
+import compiler.tokens;
+import compiler.ast;
+import compiler.lexer;
+import compiler.parser;
+import compiler.sema;
+import compiler.codegen;
+import compiler.emitter;
+import compiler.repl;

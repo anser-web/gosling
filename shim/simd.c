@@ -11,6 +11,7 @@
 #include <stddef.h>
 #include <stdbool.h>
 #include <string.h>
+#include <stdio.h>
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -167,4 +168,164 @@ double gosling_f64_from_bits(uint64_t u) {
     double d;
     memcpy(&d, &u, sizeof(d));
     return d;
+}
+
+// Zero-allocation bulk memory operations for WebAssembly linear memory
+void gosling_mem_copy(gosling_bytes_rw mem, int64_t dst_offset, int64_t src_offset, int64_t count) {
+    if (!mem.data || count <= 0) return;
+    if (dst_offset < 0 || src_offset < 0) return;
+    if (dst_offset + count > mem.len || src_offset + count > mem.len) return;
+    memmove(mem.data + dst_offset, mem.data + src_offset, (size_t)count);
+}
+
+void gosling_mem_fill(gosling_bytes_rw mem, int64_t dst_offset, uint8_t val, int64_t count) {
+    if (!mem.data || count <= 0) return;
+    if (dst_offset < 0 || dst_offset + count > mem.len) return;
+    memset(mem.data + dst_offset, val, (size_t)count);
+}
+
+void gosling_mem_init(gosling_bytes_rw mem, int64_t dst_offset, gosling_bytes_ro data, int64_t count) {
+    if (!mem.data || !data.data || count <= 0) return;
+    if (dst_offset < 0 || dst_offset + count > mem.len || count > data.len) return;
+    memcpy(mem.data + dst_offset, data.data, (size_t)count);
+}
+
+// Zero-allocation unaligned fast word load / store primitives
+uint16_t gosling_read_u16_le(gosling_bytes_ro mem, int64_t offset) {
+    uint16_t val;
+    memcpy(&val, mem.data + offset, sizeof(val));
+    return val;
+}
+
+uint32_t gosling_read_u32_le(gosling_bytes_ro mem, int64_t offset) {
+    uint32_t val;
+    memcpy(&val, mem.data + offset, sizeof(val));
+    return val;
+}
+
+uint64_t gosling_read_u64_le(gosling_bytes_ro mem, int64_t offset) {
+    uint64_t val;
+    memcpy(&val, mem.data + offset, sizeof(val));
+    return val;
+}
+
+void gosling_write_u16_le(gosling_bytes_rw mem, int64_t offset, uint16_t val) {
+    memcpy(mem.data + offset, &val, sizeof(val));
+}
+
+void gosling_write_u32_le(gosling_bytes_rw mem, int64_t offset, uint32_t val) {
+    memcpy(mem.data + offset, &val, sizeof(val));
+}
+
+void gosling_write_u64_le(gosling_bytes_rw mem, int64_t offset, uint64_t val) {
+    memcpy(mem.data + offset, &val, sizeof(val));
+}
+
+// Saturating float-to-int truncations (W3C Non-Trapping Float-to-Int conversions)
+int32_t gosling_trunc_sat_f32_s(float val) {
+    if (val != val) return 0; // NaN
+    if (val <= -2147483648.0f) return (int32_t)0x80000000;
+    if (val >= 2147483647.0f) return 0x7FFFFFFF;
+    return (int32_t)val;
+}
+
+uint32_t gosling_trunc_sat_f32_u(float val) {
+    if (val != val || val <= 0.0f) return 0;
+    if (val >= 4294967295.0f) return 0xFFFFFFFFU;
+    return (uint32_t)val;
+}
+
+int32_t gosling_trunc_sat_f64_s(double val) {
+    if (val != val) return 0;
+    if (val <= -2147483648.0) return (int32_t)0x80000000;
+    if (val >= 2147483647.0) return 0x7FFFFFFF;
+    return (int32_t)val;
+}
+
+uint32_t gosling_trunc_sat_f64_u(double val) {
+    if (val != val || val <= 0.0) return 0;
+    if (val >= 4294967295.0) return 0xFFFFFFFFU;
+    return (uint32_t)val;
+}
+
+int64_t gosling_trunc_sat_f32_s64(float val) {
+    if (val != val) return 0;
+    if (val <= -9223372036854775808.0f) return (int64_t)0x8000000000000000ULL;
+    if (val >= 9223372036854775807.0f) return 0x7FFFFFFFFFFFFFFFLL;
+    return (int64_t)val;
+}
+
+uint64_t gosling_trunc_sat_f32_u64(float val) {
+    if (val != val || val <= 0.0f) return 0;
+    if (val >= 18446744073709551615.0f) return 0xFFFFFFFFFFFFFFFFULL;
+    return (uint64_t)val;
+}
+
+int64_t gosling_trunc_sat_f64_s64(double val) {
+    if (val != val) return 0;
+    if (val <= -9223372036854775808.0) return (int64_t)0x8000000000000000ULL;
+    if (val >= 9223372036854775807.0) return 0x7FFFFFFFFFFFFFFFLL;
+    return (int64_t)val;
+}
+
+uint64_t gosling_trunc_sat_f64_u64(double val) {
+    if (val != val || val <= 0.0) return 0;
+    if (val >= 18446744073709551615.0) return 0xFFFFFFFFFFFFFFFFULL;
+    return (uint64_t)val;
+}
+
+// Native JIT execution runner for x86_64 machine code
+#if defined(_WIN32)
+#include <windows.h>
+int64_t gosling_jit_exec(gosling_bytes_ro code, int64_t arg1, int64_t arg2) {
+    if (!code.data || code.len <= 0) return -1;
+    void *mem = VirtualAlloc(NULL, (size_t)code.len, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    if (!mem) return -2;
+    memcpy(mem, code.data, (size_t)code.len);
+    typedef int64_t (*jit_fn)(int64_t, int64_t);
+    jit_fn fn = (jit_fn)mem;
+    int64_t res = fn(arg1, arg2);
+    VirtualFree(mem, 0, MEM_RELEASE);
+    return res;
+}
+#elif defined(__unix__) || defined(__APPLE__)
+#include <sys/mman.h>
+#include <unistd.h>
+int64_t gosling_jit_exec(gosling_bytes_ro code, int64_t arg1, int64_t arg2) {
+    if (!code.data || code.len <= 0) return -1;
+    long page_size = sysconf(_SC_PAGESIZE);
+    size_t alloc_len = ((size_t)code.len + (size_t)page_size - 1) & ~((size_t)page_size - 1);
+    void *mem = mmap(NULL, alloc_len, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mem == MAP_FAILED) return -2;
+    memcpy(mem, code.data, (size_t)code.len);
+    typedef int64_t (*jit_fn)(int64_t, int64_t);
+    jit_fn fn = (jit_fn)mem;
+    int64_t res = fn(arg1, arg2);
+    munmap(mem, alloc_len);
+    return res;
+}
+#else
+int64_t gosling_jit_exec(gosling_bytes_ro code, int64_t arg1, int64_t arg2) {
+    return 0;
+}
+#endif
+
+// Console I/O primitives for interactive REPL
+void gosling_write_stdout(gosling_bytes_ro slice) {
+    if (!slice.data || slice.len <= 0) return;
+    fwrite(slice.data, 1, (size_t)slice.len, stdout);
+    fflush(stdout);
+}
+
+int64_t gosling_read_stdin_line(gosling_bytes_rw dst) {
+    if (!dst.data || dst.len <= 1) return -1;
+    int max_read = (dst.len > 4096) ? 4096 : (int)dst.len;
+    if (!fgets((char *)dst.data, max_read, stdin)) {
+        return -1;
+    }
+    int64_t len = (int64_t)strlen((const char *)dst.data);
+    while (len > 0 && (dst.data[len - 1] == '\n' || dst.data[len - 1] == '\r')) {
+        len--;
+    }
+    return len;
 }

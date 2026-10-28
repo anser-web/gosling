@@ -57,6 +57,14 @@ fn test_table_operations(t: core::T&) {
         sub.assert_eq(v0, 100 as u32, "element 3 is 100");
         sub.assert_eq(v1, 101 as u32, "element 4 is 101");
         sub.assert_eq(v2, 102 as u32, "element 5 is 102");
+
+        // Zero-length table_init bounds enforcement (W3C WebAssembly spec compliance)
+        let empty_funcs: u32[..1] = [];
+        let t_empty_in = gosling::table_init(tbl, 5, empty_funcs[..]);
+        sub.assert_eq(t_empty_in, gosling::TrapCode.None, "table_init empty slice in bounds succeeds");
+
+        let t_empty_oob = gosling::table_init(tbl, 20, empty_funcs[..]);
+        sub.assert_eq(t_empty_oob, gosling::TrapCode.TableOutOfBounds, "table_init empty slice out of bounds traps");
     };
 }
 

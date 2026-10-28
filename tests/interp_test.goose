@@ -221,11 +221,300 @@ fn test_conversions(t: core::T&) {
     };
 }
 
+fn test_callstack_trampoline(t: core::T&) {
+    t.run("OP_RETURN inside block clears ControlStack") { sub =>
+        var mod = gosling::new_module();
+        var ft = gosling::FuncType { params: [], results: [] };
+        ft.results.push(gosling::ValType.I32);
+        mod.types.push(ft);
+
+        // Bytecode: block (0x40) -> i32.const 42 (0x41, 0x2A) -> return (0x0F) -> end (0x0B) -> i32.const 0 (0x41, 0x00) -> end (0x0B)
+        let code_bytes: u8[9] = [0x02, 0x40, 0x41, 0x2A, 0x0F, 0x0B, 0x41, 0x00, 0x0B];
+        let fn0 = gosling::FunctionBody {
+            type_idx: 0,
+            locals: [],
+            total_locals: 0,
+            code: code_bytes[..],
+        };
+        mod.funcs.push(fn0);
+
+        var vm = gosling::new_vm(mod);
+        let trap = gosling::execute_function(vm, 0);
+        sub.assert_eq(trap, gosling::TrapCode.None, "execute_function with early return succeeds");
+        sub.assert_eq(vm.cs.top, 0, "control stack is completely unwound (no leak)");
+        sub.assert_eq(vm.call_stack.top, 0, "call stack is completely unwound");
+        sub.assert_eq(vm.locals.top, 0, "locals stack is completely unwound");
+        sub.assert_eq(vm.vs.top, 1, "value stack contains 1 result");
+        let res, _ = gosling::pop(vm.vs);
+        sub.assert_eq(gosling::as_i32(res), 42, "return value is 42");
+    };
+
+    t.run("Nested function call via stackless trampoline") { sub =>
+        var mod = gosling::new_module();
+        // Type 0: () -> (i32)
+        var ft0 = gosling::FuncType { params: [], results: [] };
+        ft0.results.push(gosling::ValType.I32);
+        mod.types.push(ft0);
+
+        // Type 1: (i32) -> (i32)
+        var ft1 = gosling::FuncType { params: [], results: [] };
+        ft1.params.push(gosling::ValType.I32);
+        ft1.results.push(gosling::ValType.I32);
+        mod.types.push(ft1);
+
+        // Func 0: i32.const 20 -> call 1 -> i32.const 2 -> i32.mul -> end
+        // [0x41, 0x14, 0x10, 0x01, 0x41, 0x02, 0x6C, 0x0B]
+        let code0: u8[8] = [0x41, 0x14, 0x10, 0x01, 0x41, 0x02, 0x6C, 0x0B];
+        let fn0 = gosling::FunctionBody {
+            type_idx: 0,
+            locals: [],
+            total_locals: 0,
+            code: code0[..],
+        };
+        mod.funcs.push(fn0);
+
+        // Func 1: local.get 0 -> i32.const 1 -> i32.add -> end
+        // [0x20, 0x00, 0x41, 0x01, 0x6A, 0x0B]
+        let code1: u8[6] = [0x20, 0x00, 0x41, 0x01, 0x6A, 0x0B];
+        let fn1 = gosling::FunctionBody {
+            type_idx: 1,
+            locals: [],
+            total_locals: 0,
+            code: code1[..],
+        };
+        mod.funcs.push(fn1);
+
+        var vm = gosling::new_vm(mod);
+        let trap = gosling::execute_function(vm, 0);
+        sub.assert_eq(trap, gosling::TrapCode.None, "nested call succeeds");
+        sub.assert_eq(vm.call_stack.top, 0, "call stack is 0");
+        sub.assert_eq(vm.cs.top, 0, "control stack is 0");
+        sub.assert_eq(vm.locals.top, 0, "locals stack is 0");
+        let res, _ = gosling::pop(vm.vs);
+        sub.assert_eq(gosling::as_i32(res), 42, "(20 + 1) * 2 = 42");
+    };
+
+    t.run("Trap unwinding restores clean VM state") { sub =>
+        var mod = gosling::new_module();
+        var ft = gosling::FuncType { params: [], results: [] };
+        mod.types.push(ft);
+
+        // Func 0: block -> unreachable -> end -> end
+        let code_trap: u8[4] = [0x02, 0x40, 0x00, 0x0B];
+        let fn0 = gosling::FunctionBody {
+            type_idx: 0,
+            locals: [],
+            total_locals: 0,
+            code: code_trap[..],
+        };
+        mod.funcs.push(fn0);
+
+        var vm = gosling::new_vm(mod);
+        let trap = gosling::execute_function(vm, 0);
+        sub.assert_eq(trap, gosling::TrapCode.Unreachable, "unreachable instruction traps");
+        sub.assert_eq(vm.call_stack.top, 0, "call stack unwound to 0 on trap");
+        sub.assert_eq(vm.cs.top, 0, "control stack unwound to 0 on trap");
+        sub.assert_eq(vm.locals.top, 0, "locals stack unwound to 0 on trap");
+    };
+}
+
+fn test_prefix_fc_bulk_and_sat(t: core::T&) {
+    t.run("memory.fill and memory.copy instruction dispatch") { sub =>
+        var mod = gosling::new_module();
+        var mem_type = gosling::MemoryType { limits: gosling::Limits { min: 1, max: 1, has_max: true } };
+        mod.memories.push(mem_type);
+
+        var ft = gosling::FuncType { params: [], results: [] };
+        ft.results.push(gosling::ValType.I32);
+        mod.types.push(ft);
+
+        let code_bytes: u8[27] = [
+            0x41, 0x0A,
+            0x41, 0x2A,
+            0x41, 0x10,
+            0xFC, 0x0B, 0x00,
+            0x41, 0xE4, 0x00,
+            0x41, 0x0A,
+            0x41, 0x10,
+            0xFC, 0x0A, 0x00, 0x00,
+            0x41, 0xE9, 0x00,
+            0x2D, 0x00, 0x00,
+            0x0B,
+        ];
+        let fn0 = gosling::FunctionBody {
+            type_idx: 0,
+            locals: [],
+            total_locals: 0,
+            code: code_bytes[..],
+        };
+        mod.funcs.push(fn0);
+
+        var vm = gosling::new_vm(mod);
+        let trap = gosling::execute_function(vm, 0);
+        sub.assert_eq(trap, gosling::TrapCode.None, "memory.fill and memory.copy succeed");
+        sub.assert_eq(vm.vs.top, 1, "value stack has load result");
+        let res, _ = gosling::pop(vm.vs);
+        sub.assert_eq(gosling::as_i32(res), 42, "byte loaded from copied region is 42");
+    };
+
+    t.run("Non-trapping saturating float-to-int truncations") { sub =>
+        var mod = gosling::new_module();
+        var ft = gosling::FuncType { params: [], results: [] };
+        ft.results.push(gosling::ValType.I32);
+        mod.types.push(ft);
+
+        let code_norm: u8[8] = [0x43, 0xCD, 0xCC, 0x2A, 0x42, 0xFC, 0x00, 0x0B];
+        mod.funcs.push(gosling::FunctionBody { type_idx: 0, locals: [], total_locals: 0, code: code_norm[..] });
+
+        let code_of: u8[8] = [0x43, 0x5E, 0xD0, 0x32, 0x4F, 0xFC, 0x00, 0x0B];
+        mod.funcs.push(gosling::FunctionBody { type_idx: 0, locals: [], total_locals: 0, code: code_of[..] });
+
+        let code_neg: u8[8] = [0x43, 0x00, 0x00, 0x20, 0xC1, 0xFC, 0x01, 0x0B];
+        mod.funcs.push(gosling::FunctionBody { type_idx: 0, locals: [], total_locals: 0, code: code_neg[..] });
+
+        var vm = gosling::new_vm(mod);
+
+        let tr0 = gosling::execute_function(vm, 0);
+        sub.assert_eq(tr0, gosling::TrapCode.None, "trunc_sat normal executes");
+        let v0, _ = gosling::pop(vm.vs);
+        sub.assert_eq(gosling::as_i32(v0), 42, "42.7f saturates to 42");
+
+        let tr1 = gosling::execute_function(vm, 1);
+        sub.assert_eq(tr1, gosling::TrapCode.None, "trunc_sat overflow executes without trapping");
+        let v1, _ = gosling::pop(vm.vs);
+        sub.assert_eq(gosling::as_i32(v1), 2147483647, "3e9f saturates to INT32_MAX");
+
+        let tr2 = gosling::execute_function(vm, 2);
+        sub.assert_eq(tr2, gosling::TrapCode.None, "trunc_sat_u negative executes without trapping");
+        let v2, _ = gosling::pop(vm.vs);
+        sub.assert_eq(gosling::as_u32(v2), 0, "-10.0f saturates to 0");
+    };
+
+    t.run("memory.init and data.drop instruction dispatch") { sub =>
+        var mod = gosling::new_module();
+        var mem_type = gosling::MemoryType { limits: gosling::Limits { min: 1, max: 1, has_max: true } };
+        mod.memories.push(mem_type);
+
+        let data_payload: u8[5] = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
+        mod.data_segments.push(gosling::DataSegment {
+            mem_idx: 0,
+            offset: 0,
+            bytes: data_payload[..],
+            is_passive: true,
+            is_dropped: false,
+        });
+
+        var ft = gosling::FuncType { params: [], results: [] };
+        ft.results.push(gosling::ValType.I32);
+        mod.types.push(ft);
+
+        let code_init: u8[19] = [
+            0x41, 0x32,
+            0x41, 0x00,
+            0x41, 0x05,
+            0xFC, 0x08, 0x00, 0x00,
+            0xFC, 0x09, 0x00,
+            0x41, 0x34,
+            0x2D, 0x00, 0x00,
+            0x0B,
+        ];
+        mod.funcs.push(gosling::FunctionBody { type_idx: 0, locals: [], total_locals: 0, code: code_init[..] });
+
+        var vm = gosling::new_vm(mod);
+        let tr = gosling::execute_function(vm, 0);
+        sub.assert_eq(tr, gosling::TrapCode.None, "memory.init and data.drop succeed");
+        let v, _ = gosling::pop(vm.vs);
+        sub.assert_eq(gosling::as_i32(v), 0xCC, "memory.init initialized byte at offset 52 is 0xCC");
+        sub.assert_true(vm.mod.data_segments[0].is_dropped, "data segment 0 marked as dropped");
+    };
+}
+
+fn test_simd_v128(t: core::T&) {
+    t.run("SIMD Splat, Eq and Bitmask Scanning") { sub =>
+        var mod = gosling::new_module();
+        var ft = gosling::FuncType { params: [], results: [] };
+        ft.results.push(gosling::ValType.I32);
+        mod.types.push(ft);
+
+        let code_simd: u8[13] = [
+            0x41, 0x41,             // i32.const 65 ('A')
+            0xFD, 0x0F,             // i8x16.splat
+            0x41, 0x41,             // i32.const 65 ('A')
+            0xFD, 0x0F,             // i8x16.splat
+            0xFD, 0x23,             // i8x16.eq
+            0xFD, 0x64,             // i8x16.bitmask
+            0x0B,                   // end
+        ];
+        mod.funcs.push(gosling::FunctionBody { type_idx: 0, locals: [], total_locals: 0, code: code_simd[..] });
+
+        var vm = gosling::new_vm(mod);
+        let tr = gosling::execute_function(vm, 0);
+        sub.assert_eq(tr, gosling::TrapCode.None, "SIMD splat/eq/bitmask executed cleanly");
+        let v, _ = gosling::pop(vm.vs);
+        sub.assert_eq(gosling::as_i32(v), 0xFFFF, "Equal splat vectors produce bitmask 0xFFFF");
+    };
+
+    t.run("SIMD Bitwise Operations (and, or, xor)") { sub =>
+        var mod = gosling::new_module();
+        var ft = gosling::FuncType { params: [], results: [] };
+        ft.results.push(gosling::ValType.I32);
+        mod.types.push(ft);
+
+        let code_or: u8[14] = [
+            0x41, 0xAA, 0x01,       // i32.const 0xAA (LEB)
+            0xFD, 0x0F,             // i8x16.splat
+            0x41, 0x55,             // i32.const 0x55
+            0xFD, 0x0F,             // i8x16.splat
+            0xFD, 0x50,             // v128.or
+            0xFD, 0x64,             // i8x16.bitmask
+            0x0B,                   // end
+        ];
+        mod.funcs.push(gosling::FunctionBody { type_idx: 0, locals: [], total_locals: 0, code: code_or[..] });
+
+        var vm = gosling::new_vm(mod);
+        let tr = gosling::execute_function(vm, 0);
+        sub.assert_eq(tr, gosling::TrapCode.None, "SIMD v128.or executed cleanly");
+        let v, _ = gosling::pop(vm.vs);
+        sub.assert_eq(gosling::as_i32(v), 0xFFFF, "0xAA | 0x55 produces 0xFF on all 16 lanes");
+    };
+
+    t.run("SIMD Memory Store & Load Roundtrip") { sub =>
+        var mod = gosling::new_module();
+        var mem_type = gosling::MemoryType { limits: gosling::Limits { min: 1, max: 1, has_max: true } };
+        mod.memories.push(mem_type);
+
+        var ft = gosling::FuncType { params: [], results: [] };
+        ft.results.push(gosling::ValType.I32);
+        mod.types.push(ft);
+
+        let code_mem: u8[20] = [
+            0x41, 0x20,             // i32.const 32 (addr)
+            0x41, 0x80, 0x01,       // i32.const 128 (val)
+            0xFD, 0x0F,             // i8x16.splat
+            0xFD, 0x0B, 0x00, 0x00, // v128.store align=0 offset=0
+            0x41, 0x20,             // i32.const 32 (addr)
+            0xFD, 0x00, 0x00, 0x00, // v128.load align=0 offset=0
+            0xFD, 0x64,             // i8x16.bitmask
+            0x0B,                   // end
+        ];
+        mod.funcs.push(gosling::FunctionBody { type_idx: 0, locals: [], total_locals: 0, code: code_mem[..] });
+
+        var vm = gosling::new_vm(mod);
+        let tr = gosling::execute_function(vm, 0);
+        sub.assert_eq(tr, gosling::TrapCode.None, "v128.store and v128.load executed cleanly");
+        let v, _ = gosling::pop(vm.vs);
+        sub.assert_eq(gosling::as_i32(v), 0xFFFF, "Loaded v128 preserves MSBs on all 16 lanes");
+    };
+}
+
 fn main() {
     var runner = core::new_runner("Gosling WebAssembly Interpreter Suite", core::Verbosity.Verbose);
     core::run_case(runner, "1. Value Stack & Control Stack Invariants", test_value_and_control_stacks);
     core::run_case(runner, "2. Numeric Arithmetic, Bitwise & Comparisons", test_numeric_eval);
     core::run_case(runner, "3. Value Conversions & Sign Extensions", test_conversions);
+    core::run_case(runner, "4. CallStack Trampoline & Unwinding Invariants", test_callstack_trampoline);
+    core::run_case(runner, "5. Prefix 0xFC Bulk Memory & Saturating Floats", test_prefix_fc_bulk_and_sat);
+    core::run_case(runner, "6. Prefix 0xFD 128-bit SIMD Vector Execution", test_simd_v128);
     let ok = core::finish(runner);
     assert(ok);
 }

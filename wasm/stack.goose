@@ -118,9 +118,14 @@ inline fn peek(cs: const ControlStack&, depth: i64 = 0) -> ControlFrame, TrapCod
     return cs.frames[idx], TrapCode.None;
 }
 
+inline fn unwind_to(cs: ControlStack&, target_top: i64) {
+    cs.top = if target_top < 0 { 0 } else if target_top > cs.top { cs.top } else { target_top };
+}
+
 // Function Call Activation Frame
 struct CallFrame {
     func_idx: u32 = 0,
+    ip: i64 = 0,
     return_ip: i64 = 0,
     local_base: i64 = 0,
     local_count: i64 = 0,
@@ -173,6 +178,10 @@ inline fn peek(cs: const CallStack&) -> CallFrame, TrapCode {
     return cs.frames[cs.top - 1], TrapCode.None;
 }
 
+inline fn unwind_to(cs: CallStack&, target_top: i64) {
+    cs.top = if target_top < 0 { 0 } else if target_top > cs.top { cs.top } else { target_top };
+}
+
 // Local variable storage pool
 struct LocalStorage {
     locals: Val[512] = [Val { .. }; 512],
@@ -201,4 +210,8 @@ inline fn set_local(storage: LocalStorage&, base: i64, local_idx: u32, max_count
     }
     storage.locals[offset] = v;
     return TrapCode.None;
+}
+
+inline fn unwind_to(storage: LocalStorage&, target_top: i64) {
+    storage.top = if target_top < 0 { 0 } else if target_top > storage.top { storage.top } else { target_top };
 }

@@ -93,10 +93,19 @@ fn func_type_equals(a: const FuncType&, b: const FuncType&) -> bool {
 }
 
 // Bounded runtime value representation.
-// Stores up to 64-bit scalar payload inside `bits`.
+// Stores up to 64-bit scalar payload inside `bits`, or 128-bit vector payload across `bits` (lo) and `bits_hi` (hi).
 struct Val {
     kind: ValType = ValType.I32,
     bits: u64 = 0,
+    bits_hi: u64 = 0,
+}
+
+inline fn val_v128(lo: u64, hi: u64) -> Val {
+    return Val { kind: ValType.V128, bits: lo, bits_hi: hi };
+}
+
+inline fn as_v128(v: const Val&) -> u64, u64 {
+    return v.bits, v.bits_hi;
 }
 
 inline fn val_i32(v: i32) -> Val {
@@ -119,6 +128,15 @@ extern fn native_f32_to_bits(f: f32) -> u32 = "gosling_f32_to_bits";
 extern fn native_f32_from_bits(u: u32) -> f32 = "gosling_f32_from_bits";
 extern fn native_f64_to_bits(d: f64) -> u64 = "gosling_f64_to_bits";
 extern fn native_f64_from_bits(u: u64) -> f64 = "gosling_f64_from_bits";
+
+extern fn native_trunc_sat_f32_s(val: f32) -> i32 = "gosling_trunc_sat_f32_s";
+extern fn native_trunc_sat_f32_u(val: f32) -> u32 = "gosling_trunc_sat_f32_u";
+extern fn native_trunc_sat_f64_s(val: f64) -> i32 = "gosling_trunc_sat_f64_s";
+extern fn native_trunc_sat_f64_u(val: f64) -> u32 = "gosling_trunc_sat_f64_u";
+extern fn native_trunc_sat_f32_s64(val: f32) -> i64 = "gosling_trunc_sat_f32_s64";
+extern fn native_trunc_sat_f32_u64(val: f32) -> u64 = "gosling_trunc_sat_f32_u64";
+extern fn native_trunc_sat_f64_s64(val: f64) -> i64 = "gosling_trunc_sat_f64_s64";
+extern fn native_trunc_sat_f64_u64(val: f64) -> u64 = "gosling_trunc_sat_f64_u64";
 
 inline fn val_f32(v: f32) -> Val {
     return Val { kind: ValType.F32, bits: native_f32_to_bits(v) };
@@ -178,6 +196,7 @@ enum TrapCode {
     InvalidFunctionIndex,
     InvalidTypeIndex,
     InvalidTableIndex,
+    InvalidMemoryIndex,
     ImmutableGlobal,
     TypeMismatch,
     InvalidCodeBody,
@@ -204,6 +223,7 @@ fn trap_code_name(t: TrapCode) -> const u8[:] {
         InvalidFunctionIndex => "invalid function index",
         InvalidTypeIndex => "invalid type index",
         InvalidTableIndex => "invalid table index",
+        InvalidMemoryIndex => "invalid memory index",
         ImmutableGlobal => "cannot mutate immutable global",
         TypeMismatch => "type mismatch",
         InvalidCodeBody => "invalid bytecode instruction stream",

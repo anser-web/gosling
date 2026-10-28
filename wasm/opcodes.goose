@@ -223,5 +223,45 @@ const OP_I64_EXTEND32_S: u8 = 0xC4;
 
 // Prefix 0xFC (Non-trapping float-to-int & Bulk memory)
 const OP_PREFIX_FC: u8 = 0xFC;
+const OP_FC_I32_TRUNC_SAT_F32_S: u32 = 0;
+const OP_FC_I32_TRUNC_SAT_F32_U: u32 = 1;
+const OP_FC_I32_TRUNC_SAT_F64_S: u32 = 2;
+const OP_FC_I32_TRUNC_SAT_F64_U: u32 = 3;
+const OP_FC_I64_TRUNC_SAT_F32_S: u32 = 4;
+const OP_FC_I64_TRUNC_SAT_F32_U: u32 = 5;
+const OP_FC_I64_TRUNC_SAT_F64_S: u32 = 6;
+const OP_FC_I64_TRUNC_SAT_F64_U: u32 = 7;
+const OP_FC_MEMORY_INIT: u32 = 8;
+const OP_FC_DATA_DROP: u32 = 9;
 const OP_FC_MEMORY_COPY: u32 = 10;
 const OP_FC_MEMORY_FILL: u32 = 11;
+const OP_FC_TABLE_INIT: u32 = 12;
+const OP_FC_ELEM_DROP: u32 = 13;
+const OP_FC_TABLE_COPY: u32 = 14;
+const OP_FC_TABLE_GROW: u32 = 15;
+const OP_FC_TABLE_SIZE: u32 = 16;
+const OP_FC_TABLE_FILL: u32 = 17;
+
+// Prefix 0xFD (W3C WebAssembly 128-bit Fixed-Width SIMD)
+const OP_PREFIX_FD: u8 = 0xFD;
+const OP_SIMD_V128_LOAD: u32 = 0x00;
+const OP_SIMD_V128_STORE: u32 = 0x0B;
+const OP_SIMD_V128_CONST: u32 = 0x0C;
+const OP_SIMD_I8X16_SPLAT: u32 = 0x0F;
+const OP_SIMD_I16X8_SPLAT: u32 = 0x10;
+const OP_SIMD_I32X4_SPLAT: u32 = 0x11;
+const OP_SIMD_I64X2_SPLAT: u32 = 0x12;
+const OP_SIMD_I8X16_EQ: u32 = 0x23;
+const OP_SIMD_I8X16_NE: u32 = 0x24;
+const OP_SIMD_V128_NOT: u32 = 0x4D;
+const OP_SIMD_V128_AND: u32 = 0x4E;
+const OP_SIMD_V128_ANDNOT: u32 = 0x4F;
+const OP_SIMD_V128_OR: u32 = 0x50;
+const OP_SIMD_V128_XOR: u32 = 0x51;
+const OP_SIMD_I8X16_BITMASK: u32 = 0x64;
+const OP_SIMD_I8X16_ADD: u32 = 0x6E;
+const OP_SIMD_I8X16_SUB: u32 = 0x6F;
+const OP_SIMD_I32X4_ADD: u32 = 0xAE;
+const OP_SIMD_I32X4_SUB: u32 = 0xAF;
+const OP_SIMD_I64X2_ADD: u32 = 0xD6;
+const OP_SIMD_I64X2_SUB: u32 = 0xD7;

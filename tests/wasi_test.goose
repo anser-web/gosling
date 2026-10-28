@@ -73,6 +73,42 @@ fn test_wasi_fd_write_iovecs(t: core::T&) {
         let err_fault = gosling::wasi_fd_write(ctx, mem, 1, 65536, 1, 200);
         sub.assert_eq(err_fault, gosling::WASI_ERRNO_FAULT, "out of bounds iovs_ptr returns WASI_ERRNO_FAULT");
     };
+
+    t.run("Atomic Rollback of Captured Buffer on Fault via Defer") { sub =>
+        var ctx = gosling::new_wasi_context(true);
+        var mem = gosling::new_memory(1, 1, true);
+
+        // Initial valid write
+        let msg = "Initial";
+        for i in msg.len {
+            gosling::store_u8(mem, 100 + (i as u32), msg[i]);
+        }
+        gosling::store_u32_le(mem, 200, 100 as u32);
+        gosling::store_u32_le(mem, 204, msg.len as u32);
+        let err1 = gosling::wasi_fd_write(ctx, mem, 1, 200, 1, 208);
+        sub.assert_eq(err1, gosling::WASI_ERRNO_SUCCESS, "initial write succeeds");
+        sub.assert_eq(ctx.captured_stdout[..], "Initial", "initial stdout matches");
+
+        // Attempt scattered write with valid first iovec ("APPEND") but second iovec out of bounds
+        let part = "APPEND";
+        for i in part.len {
+            gosling::store_u8(mem, 300 + (i as u32), part[i]);
+        }
+        gosling::store_u32_le(mem, 400, 300 as u32);
+        gosling::store_u32_le(mem, 404, part.len as u32);
+        // Faulty iovec: base address 999999 exceeds 1 page (65536)
+        gosling::store_u32_le(mem, 408, 999999 as u32);
+        gosling::store_u32_le(mem, 412, 10 as u32);
+
+        let err2 = gosling::wasi_fd_write(ctx, mem, 1, 400, 2, 208);
+        sub.assert_eq(err2, gosling::WASI_ERRNO_FAULT, "faulty write returns WASI_ERRNO_FAULT");
+        sub.assert_eq(ctx.captured_stdout[..], "Initial", "defer atomically rolled back partial write");
+
+        // Attempt write where data is valid but nwritten_ptr faults
+        let err3 = gosling::wasi_fd_write(ctx, mem, 1, 200, 1, 65536);
+        sub.assert_eq(err3, gosling::WASI_ERRNO_FAULT, "out of bounds nwritten_ptr returns FAULT");
+        sub.assert_eq(ctx.captured_stdout[..], "Initial", "defer rolled back write when nwritten_ptr faulted");
+    };
 }
 
 fn test_wasi_system_services(t: core::T&) {
@@ -122,10 +158,73 @@ fn test_wasi_system_services(t: core::T&) {
     };
 }
 
+fn test_wasi_sockets_and_polling(t: core::T&) {
+    t.run("fd_fdstat_get Filetype and Rights Invariants") { sub =>
+        var mem = gosling::new_memory(1, 1, true);
+
+        // Check stdout (fd 1) -> character device (2)
+        let err1 = gosling::wasi_fd_fdstat_get(mem, 1, 100);
+        sub.assert_eq(err1, gosling::WASI_ERRNO_SUCCESS, "fdstat_get for stdout succeeds");
+        let ft1, _ = gosling::load_u8(mem, 100);
+        sub.assert_eq(ft1, 2, "stdout is character device (2)");
+
+        // Check socket (fd 3) -> socket_stream (6)
+        let err2 = gosling::wasi_fd_fdstat_get(mem, 3, 200);
+        sub.assert_eq(err2, gosling::WASI_ERRNO_SUCCESS, "fdstat_get for socket succeeds");
+        let ft2, _ = gosling::load_u8(mem, 200);
+        sub.assert_eq(ft2, 6, "fd 3 is socket_stream (6)");
+    };
+
+    t.run("fd_read and stdin Streaming Invariants") { sub =>
+        var ctx = gosling::new_wasi_context(true);
+        gosling::wasi_set_stdin(ctx, "GET / HTTP/1.1\r\n\r\n");
+
+        var mem = gosling::new_memory(1, 1, true);
+        // Setup iovec at 100 pointing to buffer at 200 (length 32)
+        gosling::store_u32_le(mem, 100, 200);
+        gosling::store_u32_le(mem, 104, 32);
+
+        let err = gosling::wasi_fd_read(ctx, mem, 0, 100, 1, 108);
+        sub.assert_eq(err, gosling::WASI_ERRNO_SUCCESS, "fd_read succeeds");
+
+        let nread, _ = gosling::load_u32_le(mem, 108);
+        sub.assert_eq(nread, 18, "read 18 bytes from stdin buffer");
+
+        var read_bytes: u8[..32] = [];
+        for i in 18 {
+            let b, _ = gosling::load_u8(mem, 200 + (i as u32));
+            read_bytes.push(b);
+        }
+        sub.assert_eq(read_bytes[..], "GET / HTTP/1.1\r\n\r\n", "payload accurately received");
+    };
+
+    t.run("poll_oneoff Multiplexing and Sockets Invariants") { sub =>
+        var ctx = gosling::new_wasi_context(true);
+        var mem = gosling::new_memory(1, 1, true);
+
+        // Subscription at 100: userdata=0xDEADBEEF, type=1 (fd_read)
+        gosling::store_u64_le(mem, 100, 0xDEADBEEF as u64);
+        gosling::store_u8(mem, 108, 1); // fd_read
+        // Output event buffer at 200
+        let err_poll = gosling::wasi_poll_oneoff(mem, 100, 200, 1, 250);
+        sub.assert_eq(err_poll, gosling::WASI_ERRNO_SUCCESS, "poll_oneoff succeeds");
+
+        let nevents, _ = gosling::load_u32_le(mem, 250);
+        sub.assert_eq(nevents, 1, "1 event returned");
+        let u_out, _ = gosling::load_u64_le(mem, 200);
+        sub.assert_eq(u_out, 0xDEADBEEF as u64, "userdata preserved in event");
+
+        // Socket send and shutdown
+        let err_shut = gosling::wasi_sock_shutdown(3, 2);
+        sub.assert_eq(err_shut, gosling::WASI_ERRNO_SUCCESS, "sock_shutdown succeeds");
+    };
+}
+
 fn main() {
     var runner = core::new_runner("Gosling WASI Preview 1 Subsystem Suite", core::Verbosity.Verbose);
     core::run_case(runner, "1. WASI fd_write & Scattered I/O", test_wasi_fd_write_iovecs);
     core::run_case(runner, "2. WASI Clocks, Process Exit & System Services", test_wasi_system_services);
+    core::run_case(runner, "3. WASI Sockets, Polling & Streaming I/O", test_wasi_sockets_and_polling);
     let ok = core::finish(runner);
     assert(ok);
 }

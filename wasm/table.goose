@@ -81,14 +81,35 @@ fn table_grow(t: Table&, delta: u32, init_val: u32) -> i32 {
 }
 
 fn table_init(t: Table&, dst_offset: u32, func_indices: const u32[:]) -> TrapCode {
-    guard func_indices.len > 0 else { return TrapCode.None; }
-    let end_idx = dst_offset + func_indices.len;
+    let end_idx = dst_offset + (func_indices.len as u64);
     guard end_idx <= t.size else {
         return TrapCode.TableOutOfBounds;
     }
+    guard func_indices.len > 0 else { return TrapCode.None; }
     let base = dst_offset as! i64;
     for i in func_indices.len {
         t.elements[base + i] = func_indices[i];
+    }
+    return TrapCode.None;
+}
+
+fn table_copy(t: Table&, dst: u32, src: u32, count: u32) -> TrapCode {
+    let dst_end: u64 = dst + count;
+    let src_end: u64 = src + count;
+    guard dst_end <= t.size && src_end <= t.size else {
+        return TrapCode.TableOutOfBounds;
+    }
+    guard count > 0 else { return TrapCode.None; }
+    if dst <= src {
+        for i in count {
+            t.elements[dst + i] = t.elements[src + i];
+        }
+    } else {
+        var i = (count as! i64) - 1;
+        while i >= 0 {
+            t.elements[dst + i] = t.elements[src + i];
+            i -= 1;
+        }
     }
     return TrapCode.None;
 }
