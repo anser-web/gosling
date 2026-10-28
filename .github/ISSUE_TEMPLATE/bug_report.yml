@@ -1,0 +1,47 @@
+name: "Bug Report"
+description: "File a bug report, WebAssembly specification discrepancy, or regression in gosling"
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue in gosling.
+        Please provide sufficient detail for deterministic reproduction.
+  - type: textarea
+    id: description
+    attributes:
+      label: Description
+      description: A concise description of what the bug is.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Steps to Reproduce
+      description: Minimal Goose code, WAT/Wasm module bytes, or testcase that reproduces the issue.
+      render: goose
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected Behavior
+      description: What did you expect to happen according to the W3C WebAssembly specification or documentation?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual Behavior / Logs
+      description: Paste compiler errors, trap diagnostics, or stack traces here.
+      render: shell
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: "OS, Goose compiler version (`goose version`), C compiler (GCC/Clang/MSVC)."
+    validations:
+      required: true

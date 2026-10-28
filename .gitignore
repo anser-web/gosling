@@ -1,0 +1,26 @@
+# Binaries for programs and plugins
+bin/
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.o
+
+# Byte-compiled Python
+__pycache__/
+*.py[codz]
+*$py.class
+.ruff_cache/
+
+# Agentic stuff
+.gemini/
+scratch/
+vendor/
+
+# goose-crap build artifacts and test binaries
+*.gcrap-cov
+*.gcrap-cov.raw
+*.gcrap-baseline.json
+*.gcrap_bak
+.system_generated/

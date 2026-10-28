@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lemon4ksan
+
+// Verification suite for WebAssembly Linear Memory Subsystem (wasm/memory.goose).
+import std;
+import core from "..";
+import gosling from "..";
+
+fn test_memory_creation_and_bounds(t: core::T&) {
+    t.run("Initial Allocation & Page Capacity") { sub =>
+        var mem = gosling::new_memory(1, 2, true);
+        sub.assert_eq(mem.pages, 1 as u32, "initial page count 1");
+        sub.assert_eq(mem.max_pages, 2 as u32, "max pages 2");
+        sub.assert_true(gosling::check_bounds(mem, 0, 1), "bounds check offset 0 size 1");
+        sub.assert_true(gosling::check_bounds(mem, 65535, 1), "bounds check last byte of page 0");
+        sub.assert_false(gosling::check_bounds(mem, 65536, 1), "bounds check byte beyond page 0");
+        sub.assert_false(gosling::check_bounds(mem, 65535, 2), "bounds check crossing page 0 boundary");
+    };
+
+    t.run("Memory Growth & Upper Limits") { sub =>
+        var mem = gosling::new_memory(1, 2, true);
+
+        // Grow by 1 page
+        let prev = gosling::memory_grow(mem, 1);
+        sub.assert_eq(prev, 1 as i32, "previous page count was 1");
+        sub.assert_eq(mem.pages, 2 as u32, "new page count is 2");
+        sub.assert_true(gosling::check_bounds(mem, 65536, 1), "byte 65536 now accessible");
+        sub.assert_true(gosling::check_bounds(mem, 131071, 1), "last byte of page 1 accessible");
+        sub.assert_false(gosling::check_bounds(mem, 131072, 1), "byte beyond page 1 rejected");
+
+        // Attempt to grow beyond max_pages (2)
+        let fail_grow = gosling::memory_grow(mem, 1);
+        sub.assert_eq(fail_grow, -1 as i32, "growth beyond max_pages returns -1");
+        sub.assert_eq(mem.pages, 2 as u32, "page count unchanged");
+    };
+}
+
+fn test_loads_and_stores(t: core::T&) {
+    t.run("Byte Loads and Stores") { sub =>
+        var mem = gosling::new_memory(1, 1, true);
+
+        let t1 = gosling::store_u8(mem, 10, 0xFE as u8);
+        sub.assert_eq(t1, gosling::TrapCode.None, "store_u8 succeeds");
+
+        let b, t2 = gosling::load_u8(mem, 10);
+        sub.assert_eq(t2, gosling::TrapCode.None, "load_u8 succeeds");
+        sub.assert_eq(b, 0xFE as u8, "load_u8 matches stored value");
+
+        let s, t3 = gosling::load_i8_s(mem, 10);
+        sub.assert_eq(t3, gosling::TrapCode.None, "load_i8_s succeeds");
+        sub.assert_eq(s, -2 as i32, "load_i8_s signs 0xFE to -2");
+
+        // Out of bounds store/load
+        let t_oob_s = gosling::store_u8(mem, 65536, 1 as u8);
+        sub.assert_eq(t_oob_s, gosling::TrapCode.MemoryOutOfBounds, "store_u8 out of bounds trap");
+
+        let _, t_oob_l = gosling::load_u8(mem, 65536);
+        sub.assert_eq(t_oob_l, gosling::TrapCode.MemoryOutOfBounds, "load_u8 out of bounds trap");
+    };
+
+    t.run("16-Bit Integer Loads and Stores") { sub =>
+        var mem = gosling::new_memory(1, 1, true);
+
+        let t_st = gosling::store_u16_le(mem, 20, 0xFF80 as u16);
+        sub.assert_eq(t_st, gosling::TrapCode.None, "store_u16_le succeeds");
+
+        let u_val, t_lu = gosling::load_u16_le(mem, 20);
+        sub.assert_eq(t_lu, gosling::TrapCode.None, "load_u16_le succeeds");
+        sub.assert_eq(u_val, 0xFF80 as u16, "load_u16_le matches stored");
+
+        let s_val, t_ls = gosling::load_i16_s(mem, 20);
+        sub.assert_eq(t_ls, gosling::TrapCode.None, "load_i16_s succeeds");
+        sub.assert_eq(s_val, -128 as i32, "load_i16_s sign extends 0xFF80 to -128");
+    };
+
+    t.run("32-Bit and 64-Bit Integer Loads and Stores") { sub =>
+        var mem = gosling::new_memory(1, 1, true);
+
+        let t_s32 = gosling::store_u32_le(mem, 100, 0x12345678);
+        sub.assert_eq(t_s32, gosling::TrapCode.None, "store_u32_le succeeds");
+
+        let u32_val, t_l32 = gosling::load_u32_le(mem, 100);
+        sub.assert_eq(t_l32, gosling::TrapCode.None, "load_u32_le succeeds");
+        sub.assert_eq(u32_val, 0x12345678 as u32, "load_u32_le matches");
+
+        let t_s64 = gosling::store_u64_le(mem, 200, 0x1122334455667788);
+        sub.assert_eq(t_s64, gosling::TrapCode.None, "store_u64_le succeeds");
+
+        let u64_val, t_l64 = gosling::load_u64_le(mem, 200);
+        sub.assert_eq(t_l64, gosling::TrapCode.None, "load_u64_le succeeds");
+        sub.assert_eq(u64_val, 0x1122334455667788 as u64, "load_u64_le matches");
+    };
+
+    t.run("Floating Point Loads and Stores") { sub =>
+        var mem = gosling::new_memory(1, 1, true);
+
+        let t_sf32 = gosling::store_f32(mem, 300, 42.5);
+        sub.assert_eq(t_sf32, gosling::TrapCode.None, "store_f32 succeeds");
+
+        let f32_val, t_lf32 = gosling::load_f32(mem, 300);
+        sub.assert_eq(t_lf32, gosling::TrapCode.None, "load_f32 succeeds");
+        sub.assert_true(f32_val == 42.5, "load_f32 matches stored 42.5");
+
+        let t_sf64 = gosling::store_f64(mem, 400, 123456.789);
+        sub.assert_eq(t_sf64, gosling::TrapCode.None, "store_f64 succeeds");
+
+        let f64_val, t_lf64 = gosling::load_f64(mem, 400);
+        sub.assert_eq(t_lf64, gosling::TrapCode.None, "load_f64 succeeds");
+        sub.assert_true(f64_val == 123456.789, "load_f64 matches stored double");
+    };
+}
+
+fn test_bulk_memory_operations(t: core::T&) {
+    t.run("Memory Fill and Copy") { sub =>
+        var mem = gosling::new_memory(1, 1, true);
+
+        // Fill 64 bytes at offset 100 with 0xAA
+        let t_fill = gosling::memory_fill(mem, 100, 0xAA as u8, 64);
+        sub.assert_eq(t_fill, gosling::TrapCode.None, "memory_fill succeeds");
+
+        for i in 64 {
+            let b, _ = gosling::load_u8(mem, 100 + (i as u32));
+            sub.assert_eq(b, 0xAA as u8, "byte matches fill value");
+        }
+
+        // Copy 32 bytes from offset 100 to offset 300
+        let t_copy = gosling::memory_copy(mem, 300, 100, 32);
+        sub.assert_eq(t_copy, gosling::TrapCode.None, "memory_copy succeeds");
+
+        for i in 32 {
+            let b, _ = gosling::load_u8(mem, 300 + (i as u32));
+            sub.assert_eq(b, 0xAA as u8, "copied byte matches source");
+        }
+
+        // Out of bounds copy
+        let t_oob_copy = gosling::memory_copy(mem, 65530, 100, 32);
+        sub.assert_eq(t_oob_copy, gosling::TrapCode.MemoryOutOfBounds, "out of bounds copy traps");
+    };
+}
+
+fn main() {
+    var runner = core::new_runner("Gosling WebAssembly Linear Memory Suite", core::Verbosity.Verbose);
+    core::run_case(runner, "1. Memory Creation, Pages & Growth", test_memory_creation_and_bounds);
+    core::run_case(runner, "2. Primitives Loads and Stores", test_loads_and_stores);
+    core::run_case(runner, "3. Bulk Memory Copy & Fill", test_bulk_memory_operations);
+    let ok = core::finish(runner);
+    assert(ok);
+}

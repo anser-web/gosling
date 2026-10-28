@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lemon4ksan
+
+// gosling package build configuration sidecar.
+// Configures platform-specific system libraries, compiler flags, and exclusions.
+c_sources_windows = ["shim/simd.c"];
+c_sources_linux = ["shim/simd.c"];
+c_sources_macos = ["shim/simd.c"];
+c_flags_cc = ["-mstackrealign"];
+c_flags_cc_windows = ["-mstackrealign", "-Wl,--stack,33554432"];
+c_flags_msvc = ["/std:c11"];
+exclude = ["scratch", "vendor", "tools"];
