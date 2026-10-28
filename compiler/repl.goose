@@ -970,8 +970,8 @@ fn analyze_session_crap(s: const ReplSession&, filter_fn: const u8[:], sim_cov: 
     let cov_pct = (sim_cov * 100.0) as! i64;
     core::format_u64_dec(cov_pct as! u64, out);
     append_msg(out, "%):\n");
-    append_msg(out, "FUNCTION                   CC   EffCC   BCE   OVF   G-CRAP  ARCHETYPE\n");
-    append_msg(out, "-----------------------------------------------------------------------\n");
+    append_msg(out, "FUNCTION                                CC   EffCC   BCE   OVF   G-CRAP  ARCHETYPE\n");
+    append_msg(out, "----------------------------------------------------------------------------------\n");
 
     var cursor: i64 = 0;
     var funcs_found: i64 = 0;
@@ -1059,33 +1059,43 @@ fn analyze_session_crap(s: const ReplSession&, filter_fn: const u8[:], sim_cov: 
                 let g_crap_val = (r_struct + r_safety) as! i64;
 
                 append_msg(out, dname[..]);
-                var pad_len = 25 - dname.len;
-                if pad_len < 1 { pad_len = 1; }
+                var pad_len = 36 - dname.len;
+                if pad_len < 2 { pad_len = 2; }
                 for _ in pad_len { out.push(' '); }
 
                 var cc_buf: u8[..16] = [];
                 core::format_u64_dec(cc as! u64, cc_buf);
-                for _ in (5 - cc_buf.len) { out.push(' '); }
+                if cc_buf.len < 6 {
+                    for _ in (6 - cc_buf.len) { out.push(' '); }
+                }
                 append_msg(out, cc_buf[..]);
 
                 var eff_buf: u8[..16] = [];
                 core::format_u64_dec(eff_cc as! u64, eff_buf);
-                for _ in (8 - eff_buf.len) { out.push(' '); }
+                if eff_buf.len < 8 {
+                    for _ in (8 - eff_buf.len) { out.push(' '); }
+                }
                 append_msg(out, eff_buf[..]);
 
                 var bce_buf: u8[..16] = [];
                 core::format_u64_dec(unproven_bce as! u64, bce_buf);
-                for _ in (6 - bce_buf.len) { out.push(' '); }
+                if bce_buf.len < 6 {
+                    for _ in (6 - bce_buf.len) { out.push(' '); }
+                }
                 append_msg(out, bce_buf[..]);
 
                 var ovf_buf: u8[..16] = [];
                 core::format_u64_dec(ovf as! u64, ovf_buf);
-                for _ in (6 - ovf_buf.len) { out.push(' '); }
+                if ovf_buf.len < 6 {
+                    for _ in (6 - ovf_buf.len) { out.push(' '); }
+                }
                 append_msg(out, ovf_buf[..]);
 
                 var gc_buf: u8[..16] = [];
                 core::format_u64_dec(g_crap_val as! u64, gc_buf);
-                for _ in (8 - gc_buf.len) { out.push(' '); }
+                if gc_buf.len < 9 {
+                    for _ in (9 - gc_buf.len) { out.push(' '); }
+                }
                 append_msg(out, gc_buf[..]);
                 append_msg(out, "  ");
 
