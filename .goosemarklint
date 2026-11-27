@@ -4,8 +4,7 @@ exclude = [
     ".gemini/",
     "AGENTS.md",
     ".agents/",
-    ".github/",
-    "CLAUDE.md"
+    ".github/"
 ]
 disable = [
     "ste-passive",
