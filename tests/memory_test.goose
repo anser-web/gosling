@@ -2,25 +2,33 @@
 // Copyright (c) 2026 Lemon4ksan
 
 // Verification suite for WebAssembly Linear Memory Subsystem (wasm/memory.goose).
+//
+// RUN: goose build -o %t.exe %s
+// RUN: %t.exe
 import std;
-import core from "..";
 import gosling from "..";
+import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 
-fn test_memory_creation_and_bounds(t: core::T&) {
+fn test_memory_creation_and_bounds(t: lit::T&) {
     t.run("Initial Allocation & Page Capacity") { sub =>
-        var mem = gosling::new_memory(1, 2, true);
+        var mem = gosling::Memory { .. };
+        let ok = gosling::init_memory(mem, 1, 2, true);
+        sub.assert_true(ok, "init_memory succeeds");
         sub.assert_eq(mem.pages, 1 as u32, "initial page count 1");
         sub.assert_eq(mem.max_pages, 2 as u32, "max pages 2");
         sub.assert_true(gosling::check_bounds(mem, 0, 1), "bounds check offset 0 size 1");
         sub.assert_true(gosling::check_bounds(mem, 65535, 1), "bounds check last byte of page 0");
         sub.assert_false(gosling::check_bounds(mem, 65536, 1), "bounds check byte beyond page 0");
         sub.assert_false(gosling::check_bounds(mem, 65535, 2), "bounds check crossing page 0 boundary");
+
+        var capped = gosling::Memory { .. };
+        sub.assert_false(gosling::init_memory(capped, 300, 300, true, 256), "min_pages > hard_max fails closed");
     };
 
     t.run("Memory Growth & Upper Limits") { sub =>
-        var mem = gosling::new_memory(1, 2, true);
+        var mem = gosling::Memory { .. };
+        sub.assert_true(gosling::init_memory(mem, 1, 2, true), "init succeeds");
 
-        // Grow by 1 page
         let prev = gosling::memory_grow(mem, 1);
         sub.assert_eq(prev, 1 as i32, "previous page count was 1");
         sub.assert_eq(mem.pages, 2 as u32, "new page count is 2");
@@ -28,16 +36,16 @@ fn test_memory_creation_and_bounds(t: core::T&) {
         sub.assert_true(gosling::check_bounds(mem, 131071, 1), "last byte of page 1 accessible");
         sub.assert_false(gosling::check_bounds(mem, 131072, 1), "byte beyond page 1 rejected");
 
-        // Attempt to grow beyond max_pages (2)
         let fail_grow = gosling::memory_grow(mem, 1);
         sub.assert_eq(fail_grow, -1 as i32, "growth beyond max_pages returns -1");
         sub.assert_eq(mem.pages, 2 as u32, "page count unchanged");
     };
 }
 
-fn test_loads_and_stores(t: core::T&) {
+fn test_loads_and_stores(t: lit::T&) {
     t.run("Byte Loads and Stores") { sub =>
-        var mem = gosling::new_memory(1, 1, true);
+        var mem = gosling::Memory { .. };
+        sub.assert_true(gosling::init_memory(mem, 1, 1, true), "init succeeds");
 
         let t1 = gosling::store_u8(mem, 10, 0xFE as u8);
         sub.assert_eq(t1, gosling::TrapCode.None, "store_u8 succeeds");
@@ -50,7 +58,6 @@ fn test_loads_and_stores(t: core::T&) {
         sub.assert_eq(t3, gosling::TrapCode.None, "load_i8_s succeeds");
         sub.assert_eq(s, -2 as i32, "load_i8_s signs 0xFE to -2");
 
-        // Out of bounds store/load
         let t_oob_s = gosling::store_u8(mem, 65536, 1 as u8);
         sub.assert_eq(t_oob_s, gosling::TrapCode.MemoryOutOfBounds, "store_u8 out of bounds trap");
 
@@ -59,7 +66,8 @@ fn test_loads_and_stores(t: core::T&) {
     };
 
     t.run("16-Bit Integer Loads and Stores") { sub =>
-        var mem = gosling::new_memory(1, 1, true);
+        var mem = gosling::Memory { .. };
+        sub.assert_true(gosling::init_memory(mem, 1, 1, true), "init succeeds");
 
         let t_st = gosling::store_u16_le(mem, 20, 0xFF80 as u16);
         sub.assert_eq(t_st, gosling::TrapCode.None, "store_u16_le succeeds");
@@ -74,7 +82,8 @@ fn test_loads_and_stores(t: core::T&) {
     };
 
     t.run("32-Bit and 64-Bit Integer Loads and Stores") { sub =>
-        var mem = gosling::new_memory(1, 1, true);
+        var mem = gosling::Memory { .. };
+        sub.assert_true(gosling::init_memory(mem, 1, 1, true), "init succeeds");
 
         let t_s32 = gosling::store_u32_le(mem, 100, 0x12345678);
         sub.assert_eq(t_s32, gosling::TrapCode.None, "store_u32_le succeeds");
@@ -92,7 +101,8 @@ fn test_loads_and_stores(t: core::T&) {
     };
 
     t.run("Floating Point Loads and Stores") { sub =>
-        var mem = gosling::new_memory(1, 1, true);
+        var mem = gosling::Memory { .. };
+        sub.assert_true(gosling::init_memory(mem, 1, 1, true), "init succeeds");
 
         let t_sf32 = gosling::store_f32(mem, 300, 42.5);
         sub.assert_eq(t_sf32, gosling::TrapCode.None, "store_f32 succeeds");
@@ -110,33 +120,30 @@ fn test_loads_and_stores(t: core::T&) {
     };
 }
 
-fn test_bulk_memory_operations(t: core::T&) {
+fn test_bulk_memory_operations(t: lit::T&) {
     t.run("Memory Fill and Copy") { sub =>
-        var mem = gosling::new_memory(1, 1, true);
+        var mem = gosling::Memory { .. };
+        sub.assert_true(gosling::init_memory(mem, 1, 1, true), "init succeeds");
 
-        // Fill 64 bytes at offset 100 with 0xAA
         let t_fill = gosling::memory_fill(mem, 100, 0xAA as u8, 64);
         sub.assert_eq(t_fill, gosling::TrapCode.None, "memory_fill succeeds");
 
         for i in 64 {
-            let b, _ = gosling::load_u8(mem, 100 + (i as u32));
+            let b, _ = gosling::load_u8(mem, (100 + i) as u64);
             sub.assert_eq(b, 0xAA as u8, "byte matches fill value");
         }
 
-        // Copy 32 bytes from offset 100 to offset 300
         let t_copy = gosling::memory_copy(mem, 300, 100, 32);
         sub.assert_eq(t_copy, gosling::TrapCode.None, "memory_copy succeeds");
 
         for i in 32 {
-            let b, _ = gosling::load_u8(mem, 300 + (i as u32));
+            let b, _ = gosling::load_u8(mem, (300 + i) as u64);
             sub.assert_eq(b, 0xAA as u8, "copied byte matches source");
         }
 
-        // Out of bounds copy
         let t_oob_copy = gosling::memory_copy(mem, 65530, 100, 32);
         sub.assert_eq(t_oob_copy, gosling::TrapCode.MemoryOutOfBounds, "out of bounds copy traps");
 
-        // Zero-length bounds enforcement (W3C WebAssembly spec compliance)
         let t_zero_in = gosling::memory_copy(mem, 100, 200, 0);
         sub.assert_eq(t_zero_in, gosling::TrapCode.None, "zero count in bounds copy succeeds");
 
@@ -152,11 +159,9 @@ fn test_bulk_memory_operations(t: core::T&) {
         let t_zero_fill_oob = gosling::memory_fill(mem, 70000, 0, 0);
         sub.assert_eq(t_zero_fill_oob, gosling::TrapCode.MemoryOutOfBounds, "zero count out of bounds fill traps");
 
-        // Overlapping bulk copy (forward & backward memmove verification)
         for i in 16 {
-            let _ = gosling::store_u8(mem, 500 + (i as u32), (i + 1) as u8);
+            let _ = gosling::store_u8(mem, (500 + i) as u64, (i + 1) as! u8);
         }
-        // Overlap dst > src: copy [500..516] to [504..520]
         let t_ov_fwd = gosling::memory_copy(mem, 504, 500, 16);
         sub.assert_eq(t_ov_fwd, gosling::TrapCode.None, "overlapping forward copy succeeds");
         let b0, _ = gosling::load_u8(mem, 504);
@@ -164,7 +169,6 @@ fn test_bulk_memory_operations(t: core::T&) {
         sub.assert_eq(b0, 1 as u8, "overlapping byte 0 preserved");
         sub.assert_eq(b15, 16 as u8, "overlapping byte 15 preserved");
 
-        // Overlap dst < src: copy [504..520] back to [500..516]
         let t_ov_bwd = gosling::memory_copy(mem, 500, 504, 16);
         sub.assert_eq(t_ov_bwd, gosling::TrapCode.None, "overlapping backward copy succeeds");
         let b_bwd0, _ = gosling::load_u8(mem, 500);
@@ -175,10 +179,10 @@ fn test_bulk_memory_operations(t: core::T&) {
 }
 
 fn main() {
-    var runner = core::new_runner("Gosling WebAssembly Linear Memory Suite", core::Verbosity.Verbose);
-    core::run_case(runner, "1. Memory Creation, Pages & Growth", test_memory_creation_and_bounds);
-    core::run_case(runner, "2. Primitives Loads and Stores", test_loads_and_stores);
-    core::run_case(runner, "3. Bulk Memory Copy & Fill", test_bulk_memory_operations);
-    let ok = core::finish(runner);
+    var runner = lit::new_runner("Gosling WebAssembly Linear Memory Suite", lit::Verbosity.Verbose);
+    lit::run_case(runner, "1. Memory Creation, Pages & Growth", test_memory_creation_and_bounds);
+    lit::run_case(runner, "2. Primitives Loads and Stores", test_loads_and_stores);
+    lit::run_case(runner, "3. Bulk Memory Copy & Fill", test_bulk_memory_operations);
+    let ok = lit::finish(runner);
     assert(ok);
 }

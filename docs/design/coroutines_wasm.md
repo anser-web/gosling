@@ -1,32 +1,57 @@
 # Coroutine-native WebAssembly architecture
 
-Technical specification for integrating Gosling's WebAssembly virtual machine with Goose stackless coroutines.
+Technical specification for integrating Gosling's WebAssembly virtual machine
+with Goose stackless coroutines.
 
 ## 1. Context and problem statement
 
-Standard WebAssembly execution engines face a structural dilemma when running asynchronous workloads such as networked servers or distributed event systems:
+Standard WebAssembly execution engines face a structural dilemma when running
+asynchronous workloads such as networked servers or distributed event systems:
 
-* **Synchronous blocking**: Calling an imported host function (e.g. WASI `sock_recv` or `poll_oneoff`) blocks the host thread. This limits concurrency to the number of host OS threads and destroys throughput.
-* **Stackful fibers**: Runtimes like Wasmtime historically use user-space fibers (`async` mode using Windows Fibers or POSIX `ucontext`). Every concurrent Wasm task requires an allocated virtual memory stack (typically 1 MB to 8 MB reservation). Stack switching requires per-architecture assembly, prevents compiler inlining, and violates Goose architectural invariants (§2.1, §2.3) where nonfixed locals live on dedicated data stacks that cannot be suspended or moved.
-* **Bytecode instrumentation (Asyncify)**: Tools like Binaryen Asyncify inject state saving and unwinding code around every function call. This bloats binary size by 20% to 50%, incurs overhead on all call paths, and complicates runtime verification.
+- Synchronous blocking: calling an imported host function (e.g. WASI `sock_recv`
+  or `poll_oneoff`) blocks the host thread. This limits concurrency to the
+  number of host OS threads and destroys throughput.
+- Stackful fibers: runtimes like Wasmtime historically use user-space fibers
+  (`async` mode using Windows Fibers or POSIX `ucontext`). Every concurrent Wasm
+  task requires an allocated virtual memory stack (typically 1 MB to 8 MB
+  reservation). Stack switching requires per-architecture assembly, prevents
+  compiler inlining, and violates Goose architectural invariants (§2.1, §2.3)
+  where nonfixed locals live on dedicated data stacks that cannot be suspended
+  or moved.
+- Bytecode instrumentation (Asyncify): tools like Binaryen Asyncify inject state
+  saving and unwinding code around every function call. This bloats binary size
+  by 20% to 50%, incurs overhead on all call paths, and complicates runtime
+  verification.
 
-Gosling adopts a stackless, value-typed execution architecture matching the Goose coroutine model (`coro fn`). The virtual machine state is an external, pool-owned resource, allowing the interpreter loop to suspend and resume as a fixed-size state machine without heap allocations or native stack manipulations.
+Gosling adopts a stackless, value-typed execution architecture matching the
+Goose coroutine model (`coro fn`). The virtual machine state is an external,
+pool-owned resource, allowing the interpreter loop to suspend and resume as a
+fixed-size state machine without heap allocations or native stack manipulations.
 
 ## 2. Goose coroutine model overview
 
-Per the Goose coroutine specification, a coroutine is a function that also defines a fixed-size value type:
+Per the Goose coroutine specification, a coroutine is a function that also
+defines a fixed-size value type:
 
 ```goose
 coro fn wasm_exec(vm: VM&, entry_func: u32) -> WasmWait resume WasmResume { ... }
 ```
 
-* **Fixed-size frame**: Calling `wasm_exec { vm, entry_func }` creates a stackless frame value containing only parameters, saved state machine tags, and local values that cross a `yield`.
-* **Zero data-stack ownership at yield**: Under Goose rule §7.8 and coroutine invariant R1, no nonfixed local may be in scope at a suspension point. The coroutine frame owns only scalar values and pool handles (`in pool`).
-* **Explicit data protocol**: Goose has no runtime function pointers or opaque wakers. Coroutines yield a typed value indicating what they wait for, and the caller (reactor or scheduler) provides the result on `resume`.
+- Fixed-size frame: calling `wasm_exec { vm, entry_func }` creates a stackless
+  frame value containing only parameters, saved state machine tags, and local
+  values that cross a `yield`.
+- Zero data-stack ownership at yield: under Goose rule §7.8 and coroutine
+  invariant R1, no nonfixed local may be in scope at a suspension point. The
+  coroutine frame owns only scalar values and pool handles (`in pool`).
+- Explicit data protocol: Goose has no runtime function pointers or opaque
+  wakers. Coroutines yield a typed value indicating what they wait for, and the
+  caller (reactor or scheduler) provides the result on `resume`.
 
 ## 3. Gosling execution engine as a coroutine
 
-In Gosling, the bytecode interpreter is split into an execution loop that can yield control back to the host reactor at any host boundary, timer interrupt, or cooperative schedule point.
+In Gosling, the bytecode interpreter is split into an execution loop that can
+yield control back to the host reactor at any host boundary, timer interrupt, or
+cooperative schedule point.
 
 ### 3.1 Type definitions
 
@@ -48,7 +73,8 @@ type WasmResume = enum {
 
 ### 3.2 Interpreter loop decomposition
 
-Instead of a deep recursive host call stack that blocks during I/O, Gosling maintains its call frames in an explicit, pool-backed `CallStack` (`cs`):
+Instead of a deep recursive host call stack that blocks during I/O, Gosling
+maintains its call frames in an explicit, pool-backed `CallStack` (`cs`):
 
 ```goose
 coro fn execute_coro(vm: VM&, root_func_idx: u32) -> WasmWait resume WasmResume {
@@ -125,19 +151,26 @@ coro fn execute_coro(vm: VM&, root_func_idx: u32) -> WasmWait resume WasmResume 
 
 When `execute_coro` yields:
 
-1. **State persistence**: `vm.vs` (operand stack), `vm.cs` (call stack), and `vm.memory` (linear memory) reside in caller-provided buffers or pools outside the coroutine frame.
-2. **Frame size**: The `execute_coro` frame struct contains only:
-   * `vm: VM&` (pointer reference).
-   * `root_func_idx: u32`.
-   * Suspension label tag (e.g. `u16`).
-   * No dynamic memory or slice buffers.
-3. **No stack preservation needed**: Gosling does not need to save CPU registers, alter stack pointers, or copy native stack frames.
+1. State persistence: `vm.vs` (operand stack), `vm.cs` (call stack), and
+   `vm.memory` (linear memory) reside in caller-provided buffers or pools
+   outside the coroutine frame.
+2. Frame size: the `execute_coro` frame struct contains only:
+   - `vm: VM&` (pointer reference).
+   - `root_func_idx: u32`.
+   - Suspension label tag (e.g. `u16`).
+   - No dynamic memory or slice buffers.
+3. No stack preservation needed: Gosling does not need to save CPU registers,
+   alter stack pointers, or copy native stack frames.
 
 ## 4. W3C Stack-Switching (continuations) proposal mapping
 
-The W3C WebAssembly Working Group is standardizing typed continuations and stack-switching (`cont.new`, `cont.bind`, `suspend`, `resume`). This specification provides first-class primitives for algebraic effects, coroutines, and cooperative concurrency in languages like OCaml 5 and Scheme.
+The W3C WebAssembly Working Group is standardizing typed continuations and
+stack-switching (`cont.new`, `cont.bind`, `suspend`, `resume`). This
+specification provides first-class primitives for algebraic effects, coroutines,
+and cooperative concurrency in languages like OCaml 5 and Scheme.
 
-Gosling maps W3C Wasm continuation instructions directly to Goose coroutine frames:
+Gosling maps W3C Wasm continuation instructions directly to Goose coroutine
+frames:
 
 | Wasm W3C Stack-Switching Opcode | Semantics in Gosling |
 | :--- | :--- |
@@ -147,13 +180,16 @@ Gosling maps W3C Wasm continuation instructions directly to Goose coroutine fram
 | `resume $cont` | Invokes Goose `resume(cont_frame, payload)`. Resumes Wasm bytecode execution at the instruction following `suspend`. |
 | `resume_throw $cont` | Invokes Goose `resume` with an exception payload, jumping to matching `switch` or `catch` block. |
 
-Because Goose coroutines are compiled down to switch-based state machines, a Wasm continuation in Gosling incurs zero heap allocation overhead, avoiding the multi-megabyte allocations typical of fiber runtimes.
+Because Goose coroutines are compiled down to switch-based state machines, a
+Wasm continuation in Gosling incurs zero heap allocation overhead, avoiding the
+multi-megabyte allocations typical of fiber runtimes.
 
 ## 5. Reactor integration with goose-wing
 
-In server workloads, Gosling instances run inside `goose-wing` worker loops (one loop per CPU core, thread-per-core architecture).
+In server workloads, Gosling instances run inside `goose-wing` worker loops (one
+loop per CPU core, thread-per-core architecture).
 
-```
+```text
                       +-----------------------------------+
                       |   goose-wing Worker Event Loop    |
                       |   (epoll / kqueue / IOCP Reactor)  |
@@ -176,8 +212,15 @@ In server workloads, Gosling instances run inside `goose-wing` worker loops (one
                      +------------------------------------------+
 ```
 
-1. The network reactor accepts a socket connection and assigns a Gosling VM instance from a pre-allocated pool (`in pool`).
-2. When the guest Wasm code requests socket I/O (e.g. WASI `sock_recv`), Gosling yields `WasmWait.IoPoll { fd, events: READ }`.
-3. The host reactor registers the descriptor with the kernel (`epoll_ctl` or IOCP `CreateIoCompletionPort`) and parks the coroutine task in the pending map.
-4. When the kernel signals readiness, the reactor calls `resume(task, WasmResume.IoReady)`.
-5. The VM continues execution from the exact instruction boundary with zero thread synchronization, zero context switches, and zero dynamic memory allocations.
+1. The network reactor accepts a socket connection and assigns a Gosling VM
+   instance from a pre-allocated pool (`in pool`).
+2. When the guest Wasm code requests socket I/O (e.g. WASI `sock_recv`), Gosling
+   yields `WasmWait.IoPoll { fd, events: READ }`.
+3. The host reactor registers the descriptor with the kernel (`epoll_ctl` or
+   IOCP `CreateIoCompletionPort`) and parks the coroutine task in the pending
+   map.
+4. When the kernel signals readiness, the reactor calls
+   `resume(task, WasmResume.IoReady)`.
+5. The VM continues execution from the exact instruction boundary with zero
+   thread synchronization, zero context switches, and zero dynamic memory
+   allocations.

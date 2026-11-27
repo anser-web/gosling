@@ -1,62 +1,69 @@
 # gosling
 
-[![Goose Language](https://img.shields.io/badge/lang-goose-blue.svg?style=flat-square)](https://github.com/Lemon4ksan/goose)
+[![Goose
+Language](https://img.shields.io/badge/lang-goose-blue.svg?style=flat-square)](https://github.com/Lemon4ksan/goose)
 [![License](https://img.shields.io/badge/license-Apache%202.0-lightgrey.svg?style=flat-square)](LICENSE)
 [![Standards](https://img.shields.io/badge/spec-W3C%20WebAssembly%201.0%20%7C%202.0-brightgreen.svg?style=flat-square)](#overview)
 
-Zero-allocation WebAssembly (Wasm) virtual machine and WASI runtime for Goose
+Sandboxed WebAssembly (Wasm) runtime and WASI Preview 1 host written in Goose.
 
-Current project status: Feature-Complete Alpha. Expect breaking changes.
+Project status: Alpha. Expect breaking changes.
 
 ## Overview
 
-`gosling` is a zero-allocation WebAssembly virtual machine, binary module decoder, and WASI Preview 1 runtime written in [Goose](https://github.com/Lemon4ksan/goose). It executes W3C WebAssembly bytecode without runtime garbage collection. The interpreter uses bounded inline buffers, fixed-capacity value and control stacks, and deterministic state machines.
+`gosling` is a WebAssembly 1.0 and 2.0 binary decoder, bytecode validator,
+stackless interpreter, and WASI Preview 1 host written in
+[Goose](https://github.com/Lemon4ksan/goose). It runs untrusted Wasm modules
+without a heap allocator, garbage collector, or runtime RWX JIT pages. Modules
+and instances live in Goose `root struct` data-stack arenas bounded by explicit
+`SandboxLimits`.
 
 ## Subsystems
 
-| Subsystem | Standards and capabilities |
-| :--- | :--- |
-| Binary module decoder (`wasm/module.goose`) | Validates `\0asm` magic and version 1. Ingests all 11 standard W3C sections (type, import, func, table, memory, global, export, start, element, code, data). Zero-allocation bounded arrays. |
-| LEB128 codec (`wasm/leb128.goose`) | Little-Endian Base 128 integer codecs for 32-bit and 64-bit signed and unsigned integers (RFC / W3C Core Spec §5.2.2). Overlong and overflow protection. |
-| Linear memory (`wasm/memory.goose`) | Fixed 64 KB page allocator with upper page limits, bounds-checked loads and stores (`u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `u64`, `i64`, `f32`, `f64`), and bulk memory operations (`memory.copy`, `memory.fill`, `memory.init`). |
-| Function table (`wasm/table.goose`) | `funcref` table storage with dynamic bounds checking, `table.grow`, `table.get`, `table.set`, and `table.init` bulk element segment initialization. |
-| Value and control stacks (`wasm/stack.goose`) | 2048-slot value stack (`Val[2048]`), 256-slot call stack (`CallFrame[256]`), 256-slot control stack (`ControlFrame[256]`), and 512-slot local variable storage pool (`Val[512]`). |
-| Bytecode interpreter (`wasm/interp.goose`) | Instruction evaluation loop for arithmetic, bitwise (`clz`, `ctz`, `popcnt`, `rotl`, `rotr`), comparisons, structured control flow (`block`, `loop`, `if`, `br`, `br_if`, `br_table`), function calls, and indirect dispatch. |
-| Module instance (`wasm/instance.goose`) | Segment initialization, memory data placement, table element binding, start function execution, and typed export invocation (`gosling::call`). |
-| WASI Preview 1 (`wasm/wasi.goose`) | Host system call implementations for `fd_write` (scattered `iovec` stdout and stderr), `proc_exit`, `clock_time_get` (monotonic and realtime clocks), `random_get`, `environ_sizes_get`, and `args_sizes_get`. |
-| Core library (`core.goose`) | Zero-allocation byte search, ASCII case folding, integer formatting, monotonic time, and unified test assertion runner. |
-| Platform shims (`shim/simd.c`) | C11 SIMD byte scanners, integer serializers, and IEEE 754 float bitcast primitives. |
+| Subsystem | Responsibilities |
+| --- | --- |
+| Core types and limits (`wasm/types.goose`) | Value types (`ValType`), tagged values (`Val`), compact `FuncType` spans, `JumpEntry`, `SandboxLimits`, `TrapCode`, and `WasmError`. |
+| LEB128 codec (`wasm/leb128.goose`) | Signed and unsigned 32-bit and 64-bit LEB128 encoders and decoders with overlong and sign-bit rejection. |
+| Binary decoder (`wasm/module.goose`) | Validates `\0asm` header, strict section ordering (sections 1 to 12 including Wasm 2.0 `DataCount`), UTF-8 names, unique exports, and active/passive/declarative segments into `root struct Module`. |
+| Bytecode validator (`wasm/validate.goose`) | Single-pass validator that checks opcodes, immediates, alignments, indices, global mutability, and block balance, and builds a sorted `jump_table`. |
+| Linear memory (`wasm/memory.goose`) | Page-bounded linear memory (`64 KiB` pages, default cap 256 pages = 16 MiB, up to 4 GiB) with 64-bit effective address checks and bulk memory ops. |
+| Function table (`wasm/table.goose`) | Bounds-checked `funcref` and `externref` table storage with `table.get`, `table.set`, `table.grow`, `table.init`, `table.copy`, and `table.fill`. |
+| Execution stacks (`wasm/stack.goose`) | Limit-bounded `ValueStack`, `ControlStack`, `CallStack`, and `LocalStorage` arenas. |
+| Interpreter (`wasm/interp.goose`) | Stackless interpreter with fuel metering (`TrapCode.OutOfFuel`), `O(log K)` precomputed jump targets, truncated-toward-zero signed division/remainder, full `f32`/`f64` IEEE-754 ops, multi-value blocks, references, bulk memory/table ops, and 128-bit SIMD. |
+| Instance lifecycle (`wasm/instance.goose`) | Instantiates an immutable `Module` into a mutable `Instance`, initializes active segments once, runs `start`, and dispatches typed exports via `gosling::call`. |
+| WASI Preview 1 (`wasm/wasi.goose`) | Sandboxed `fd_read`, `fd_write`, `fd_fdstat_get`, `fd_close`, `fd_seek`, `clock_time_get`, OS CSPRNG `random_get` (plus optional deterministic WyRand mode), `args_*`, `environ_*`, and `proc_exit`. Unimplemented socket and poll calls return `NOSYS`. |
+| Minimal core (`core.goose`) | UTF-8 validation (`core/bytes/utf8.goose`), endian/bit-rotation codecs and WyRand (`core/math/*`), and wall/monotonic clocks (`core/time/clock.goose`). |
+| C11 platform shim (`shim/simd.c`) | Bounds-checked memory helpers, exact IEEE-754 float ops, trapping and saturating float-to-int conversions, and OS CSPRNG (`BCryptGenRandom`, `arc4random_buf`, `getrandom`). |
 
 ## Quick start
 
-### 1. Factorial module invocation
+### 1. Call an exported function
 
 ```goose
 import std;
-import core from "..";
 import gosling from "..";
 
 fn main() {
-    // Handcrafted or loaded WebAssembly binary bytecode
     let wasm_bytes: const u8[:] = "...";
 
-    let mod, parse_err = gosling::parse_module(wasm_bytes);
+    var mod = gosling::Module { .. };
+    let parse_err = gosling::parse_module(mod, wasm_bytes);
     guard parse_err == gosling::WasmError.Ok else {
-        print("Failed to parse WebAssembly binary.\n");
+        print("Parse error: ", gosling::wasm_error_name(parse_err), "\n");
         return;
     }
 
-    var inst, inst_err = gosling::instantiate(mod);
+    var inst = gosling::Instance { .. };
+    let inst_err = gosling::instantiate(inst, mod);
     guard inst_err == gosling::TrapCode.None else {
-        print("Failed to instantiate module.\n");
+        print("Instantiate error: ", gosling::trap_code_name(inst_err), "\n");
         return;
     }
 
-    // Call exported "factorial(10) -> i32"
     let args: gosling::Val[1] = [gosling::val_i32(10)];
-    let results, call_err = gosling::call(inst, "factorial", args[..]);
+    let results, call_err = gosling::call(inst, mod, "factorial", args[..]);
     guard call_err == gosling::TrapCode.None else {
-        print("Execution trapped!\n");
+        print("Trap: ", gosling::trap_code_name(call_err), "\n");
         return;
     }
 
@@ -64,7 +71,7 @@ fn main() {
 }
 ```
 
-### 2. WASI Preview 1 host execution
+### 2. Run a WASI Preview 1 module
 
 ```goose
 import std;
@@ -73,36 +80,44 @@ import gosling from "..";
 fn main() {
     let wasm_bytes: const u8[:] = "...";
 
-    let mod, _ = gosling::parse_module(wasm_bytes);
-    var inst, _ = gosling::instantiate(mod);
+    var mod = gosling::Module { .. };
+    guard gosling::parse_module(mod, wasm_bytes) == gosling::WasmError.Ok else { return; }
 
-    // Invoke _start() with WASI host bindings
+    var inst = gosling::Instance { .. };
+    let _ = gosling::wasi_add_arg(inst.wasi, "guest");
+    let _ = gosling::wasi_add_env(inst.wasi, "MODE=sandbox");
+    guard gosling::instantiate(inst, mod) == gosling::TrapCode.None else { return; }
+
     let empty_args: gosling::Val[..1] = [];
-    let _, err = gosling::call(inst, "_start", empty_args[..]);
+    let _, err = gosling::call(inst, mod, "_start", empty_args[..]);
     guard err == gosling::TrapCode.None else {
-        print("WASI execution trapped!\n");
+        print("WASI trap: ", gosling::trap_code_name(err), "\n");
         return;
     }
+
+    print(gosling::captured_stdout(inst));
 }
 ```
 
 ## Running tests
 
-Run the verification test suite:
+Tests import `github.com/Lemon4ksan/goose-lit@v0.1.0` and run with `goose-lit`
+or `just`:
 
-```powershell
-# Typecheck only
-powershell -ExecutionPolicy Bypass -File .\scripts\test_all.ps1 -CheckOnly
+```bash
+# Typecheck core, gosling, examples, and all tests
+goose-lit check .
 
-# Compile and run all suites
-powershell -ExecutionPolicy Bypass -File .\scripts\test_all.ps1
-```
+# Build and run all test suites
+goose-lit tests
 
-Run specific verification suites:
+# Run a single test suite
+goose-lit tests/sandbox_spec_test.goose
 
-```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\test_all.ps1 -Pattern "interp_test.goose"
-powershell -ExecutionPolicy Bypass -File .\scripts\test_all.ps1 -Pattern "module_test.goose"
+# Check formatting, licensing, and C shim compilation
+just fmt-check
+just license-check
+just shims
 ```
 
 ## License

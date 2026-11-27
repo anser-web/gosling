@@ -12,6 +12,8 @@
 #include <stdbool.h>
 #include <string.h>
 #include <stdio.h>
+#include <math.h>
+#include <limits.h>
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -172,160 +174,319 @@ double gosling_f64_from_bits(uint64_t u) {
 
 // Zero-allocation bulk memory operations for WebAssembly linear memory
 void gosling_mem_copy(gosling_bytes_rw mem, int64_t dst_offset, int64_t src_offset, int64_t count) {
-    if (!mem.data || count <= 0) return;
-    if (dst_offset < 0 || src_offset < 0) return;
-    if (dst_offset + count > mem.len || src_offset + count > mem.len) return;
+    if (!mem.data || mem.len < 0 || count <= 0) return;
+    if (dst_offset < 0 || src_offset < 0 || dst_offset > mem.len || src_offset > mem.len) return;
+    if (count > mem.len - dst_offset || count > mem.len - src_offset) return;
     memmove(mem.data + dst_offset, mem.data + src_offset, (size_t)count);
 }
 
 void gosling_mem_fill(gosling_bytes_rw mem, int64_t dst_offset, uint8_t val, int64_t count) {
-    if (!mem.data || count <= 0) return;
-    if (dst_offset < 0 || dst_offset + count > mem.len) return;
+    if (!mem.data || mem.len < 0 || count <= 0) return;
+    if (dst_offset < 0 || dst_offset > mem.len || count > mem.len - dst_offset) return;
     memset(mem.data + dst_offset, val, (size_t)count);
 }
 
 void gosling_mem_init(gosling_bytes_rw mem, int64_t dst_offset, gosling_bytes_ro data, int64_t count) {
-    if (!mem.data || !data.data || count <= 0) return;
-    if (dst_offset < 0 || dst_offset + count > mem.len || count > data.len) return;
+    if (!mem.data || !data.data || mem.len < 0 || data.len < 0 || count <= 0) return;
+    if (dst_offset < 0 || dst_offset > mem.len || count > mem.len - dst_offset || count > data.len) return;
     memcpy(mem.data + dst_offset, data.data, (size_t)count);
 }
 
-// Zero-allocation unaligned fast word load / store primitives
+// Bounds-checked unaligned fast word load / store primitives
 uint16_t gosling_read_u16_le(gosling_bytes_ro mem, int64_t offset) {
+    if (!mem.data || offset < 0 || mem.len < 2 || offset > mem.len - 2) return 0;
     uint16_t val;
     memcpy(&val, mem.data + offset, sizeof(val));
     return val;
 }
 
 uint32_t gosling_read_u32_le(gosling_bytes_ro mem, int64_t offset) {
+    if (!mem.data || offset < 0 || mem.len < 4 || offset > mem.len - 4) return 0;
     uint32_t val;
     memcpy(&val, mem.data + offset, sizeof(val));
     return val;
 }
 
 uint64_t gosling_read_u64_le(gosling_bytes_ro mem, int64_t offset) {
+    if (!mem.data || offset < 0 || mem.len < 8 || offset > mem.len - 8) return 0;
     uint64_t val;
     memcpy(&val, mem.data + offset, sizeof(val));
     return val;
 }
 
 void gosling_write_u16_le(gosling_bytes_rw mem, int64_t offset, uint16_t val) {
+    if (!mem.data || offset < 0 || mem.len < 2 || offset > mem.len - 2) return;
     memcpy(mem.data + offset, &val, sizeof(val));
 }
 
 void gosling_write_u32_le(gosling_bytes_rw mem, int64_t offset, uint32_t val) {
+    if (!mem.data || offset < 0 || mem.len < 4 || offset > mem.len - 4) return;
     memcpy(mem.data + offset, &val, sizeof(val));
 }
 
 void gosling_write_u64_le(gosling_bytes_rw mem, int64_t offset, uint64_t val) {
+    if (!mem.data || offset < 0 || mem.len < 8 || offset > mem.len - 8) return;
     memcpy(mem.data + offset, &val, sizeof(val));
 }
 
 // Saturating float-to-int truncations (W3C Non-Trapping Float-to-Int conversions)
 int32_t gosling_trunc_sat_f32_s(float val) {
-    if (val != val) return 0; // NaN
-    if (val <= -2147483648.0f) return (int32_t)0x80000000;
-    if (val >= 2147483647.0f) return 0x7FFFFFFF;
-    return (int32_t)val;
+    if (isnan(val)) return 0;
+    float t = truncf(val);
+    if (t <= -2147483648.0f) return INT32_MIN;
+    if (t >= 2147483648.0f) return INT32_MAX;
+    return (int32_t)t;
 }
 
 uint32_t gosling_trunc_sat_f32_u(float val) {
-    if (val != val || val <= 0.0f) return 0;
-    if (val >= 4294967295.0f) return 0xFFFFFFFFU;
-    return (uint32_t)val;
+    if (isnan(val)) return 0;
+    float t = truncf(val);
+    if (t <= 0.0f) return 0U;
+    if (t >= 4294967296.0f) return UINT32_MAX;
+    return (uint32_t)t;
 }
 
 int32_t gosling_trunc_sat_f64_s(double val) {
-    if (val != val) return 0;
-    if (val <= -2147483648.0) return (int32_t)0x80000000;
-    if (val >= 2147483647.0) return 0x7FFFFFFF;
-    return (int32_t)val;
+    if (isnan(val)) return 0;
+    double t = trunc(val);
+    if (t <= -2147483648.0) return INT32_MIN;
+    if (t >= 2147483648.0) return INT32_MAX;
+    return (int32_t)t;
 }
 
 uint32_t gosling_trunc_sat_f64_u(double val) {
-    if (val != val || val <= 0.0) return 0;
-    if (val >= 4294967295.0) return 0xFFFFFFFFU;
-    return (uint32_t)val;
+    if (isnan(val)) return 0;
+    double t = trunc(val);
+    if (t <= 0.0) return 0U;
+    if (t >= 4294967296.0) return UINT32_MAX;
+    return (uint32_t)t;
 }
 
 int64_t gosling_trunc_sat_f32_s64(float val) {
-    if (val != val) return 0;
-    if (val <= -9223372036854775808.0f) return (int64_t)0x8000000000000000ULL;
-    if (val >= 9223372036854775807.0f) return 0x7FFFFFFFFFFFFFFFLL;
-    return (int64_t)val;
+    if (isnan(val)) return 0;
+    float t = truncf(val);
+    if (t <= -9223372036854775808.0f) return INT64_MIN;
+    if (t >= 9223372036854775808.0f) return INT64_MAX;
+    return (int64_t)t;
 }
 
 uint64_t gosling_trunc_sat_f32_u64(float val) {
-    if (val != val || val <= 0.0f) return 0;
-    if (val >= 18446744073709551615.0f) return 0xFFFFFFFFFFFFFFFFULL;
-    return (uint64_t)val;
+    if (isnan(val)) return 0;
+    float t = truncf(val);
+    if (t <= 0.0f) return 0ULL;
+    if (t >= 18446744073709551616.0f) return UINT64_MAX;
+    return (uint64_t)t;
 }
 
 int64_t gosling_trunc_sat_f64_s64(double val) {
-    if (val != val) return 0;
-    if (val <= -9223372036854775808.0) return (int64_t)0x8000000000000000ULL;
-    if (val >= 9223372036854775807.0) return 0x7FFFFFFFFFFFFFFFLL;
-    return (int64_t)val;
+    if (isnan(val)) return 0;
+    double t = trunc(val);
+    if (t <= -9223372036854775808.0) return INT64_MIN;
+    if (t >= 9223372036854775808.0) return INT64_MAX;
+    return (int64_t)t;
 }
 
 uint64_t gosling_trunc_sat_f64_u64(double val) {
-    if (val != val || val <= 0.0) return 0;
-    if (val >= 18446744073709551615.0) return 0xFFFFFFFFFFFFFFFFULL;
-    return (uint64_t)val;
+    if (isnan(val)) return 0;
+    double t = trunc(val);
+    if (t <= 0.0) return 0ULL;
+    if (t >= 18446744073709551616.0) return UINT64_MAX;
+    return (uint64_t)t;
 }
 
-// Native JIT execution runner for x86_64 machine code
-#if defined(_WIN32)
-#include <windows.h>
-int64_t gosling_jit_exec(gosling_bytes_ro code, int64_t arg1, int64_t arg2) {
-    if (!code.data || code.len <= 0) return -1;
-    void *mem = VirtualAlloc(NULL, (size_t)code.len, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
-    if (!mem) return -2;
-    memcpy(mem, code.data, (size_t)code.len);
-    typedef int64_t (*jit_fn)(int64_t, int64_t);
-    jit_fn fn = (jit_fn)mem;
-    int64_t res = fn(arg1, arg2);
-    VirtualFree(mem, 0, MEM_RELEASE);
-    return res;
+// Trapping float-to-int truncations (0 = ok, 1 = NaN, 2 = overflow)
+int32_t gosling_trunc_f32_s(float val, int32_t *out) {
+    if (!out) return 1;
+    if (isnan(val)) return 1;
+    float t = truncf(val);
+    if (t < -2147483648.0f || t >= 2147483648.0f) return 2;
+    *out = (int32_t)t;
+    return 0;
 }
-#elif defined(__unix__) || defined(__APPLE__)
-#include <sys/mman.h>
-#include <unistd.h>
-int64_t gosling_jit_exec(gosling_bytes_ro code, int64_t arg1, int64_t arg2) {
-    if (!code.data || code.len <= 0) return -1;
-    long page_size = sysconf(_SC_PAGESIZE);
-    size_t alloc_len = ((size_t)code.len + (size_t)page_size - 1) & ~((size_t)page_size - 1);
-    void *mem = mmap(NULL, alloc_len, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
-    if (mem == MAP_FAILED) return -2;
-    memcpy(mem, code.data, (size_t)code.len);
-    typedef int64_t (*jit_fn)(int64_t, int64_t);
-    jit_fn fn = (jit_fn)mem;
-    int64_t res = fn(arg1, arg2);
-    munmap(mem, alloc_len);
-    return res;
+
+int32_t gosling_trunc_f32_u(float val, uint32_t *out) {
+    if (!out) return 1;
+    if (isnan(val)) return 1;
+    float t = truncf(val);
+    if (t < 0.0f || t >= 4294967296.0f) return 2;
+    *out = (uint32_t)t;
+    return 0;
+}
+
+int32_t gosling_trunc_f64_s(double val, int32_t *out) {
+    if (!out) return 1;
+    if (isnan(val)) return 1;
+    double t = trunc(val);
+    if (t < -2147483648.0 || t >= 2147483648.0) return 2;
+    *out = (int32_t)t;
+    return 0;
+}
+
+int32_t gosling_trunc_f64_u(double val, uint32_t *out) {
+    if (!out) return 1;
+    if (isnan(val)) return 1;
+    double t = trunc(val);
+    if (t < 0.0 || t >= 4294967296.0) return 2;
+    *out = (uint32_t)t;
+    return 0;
+}
+
+int32_t gosling_trunc_f32_s64(float val, int64_t *out) {
+    if (!out) return 1;
+    if (isnan(val)) return 1;
+    float t = truncf(val);
+    if (t < -9223372036854775808.0f || t >= 9223372036854775808.0f) return 2;
+    *out = (int64_t)t;
+    return 0;
+}
+
+int32_t gosling_trunc_f32_u64(float val, uint64_t *out) {
+    if (!out) return 1;
+    if (isnan(val)) return 1;
+    float t = truncf(val);
+    if (t < 0.0f || t >= 18446744073709551616.0f) return 2;
+    *out = (uint64_t)t;
+    return 0;
+}
+
+int32_t gosling_trunc_f64_s64(double val, int64_t *out) {
+    if (!out) return 1;
+    if (isnan(val)) return 1;
+    double t = trunc(val);
+    if (t < -9223372036854775808.0 || t >= 9223372036854775808.0) return 2;
+    *out = (int64_t)t;
+    return 0;
+}
+
+int32_t gosling_trunc_f64_u64(double val, uint64_t *out) {
+    if (!out) return 1;
+    if (isnan(val)) return 1;
+    double t = trunc(val);
+    if (t < 0.0 || t >= 18446744073709551616.0) return 2;
+    *out = (uint64_t)t;
+    return 0;
+}
+
+// IEEE-754 floating-point unary and Wasm-compliant min/max helpers
+static inline float gosling_canon_nan_f32(void) {
+    uint32_t q = 0x7FC00000u;
+    float f;
+    memcpy(&f, &q, sizeof(f));
+    return f;
+}
+
+static inline double gosling_canon_nan_f64(void) {
+    uint64_t q = 0x7FF8000000000000ULL;
+    double d;
+    memcpy(&d, &q, sizeof(d));
+    return d;
+}
+
+float gosling_f32_abs(float x) { return fabsf(x); }
+float gosling_f32_neg(float x) { return -x; }
+float gosling_f32_ceil(float x) { return isnan(x) ? gosling_canon_nan_f32() : ceilf(x); }
+float gosling_f32_floor(float x) { return isnan(x) ? gosling_canon_nan_f32() : floorf(x); }
+float gosling_f32_trunc(float x) { return isnan(x) ? gosling_canon_nan_f32() : truncf(x); }
+float gosling_f32_nearest(float x) { return isnan(x) ? gosling_canon_nan_f32() : nearbyintf(x); }
+float gosling_f32_sqrt(float x) { float r = sqrtf(x); return isnan(r) ? gosling_canon_nan_f32() : r; }
+float gosling_f32_copysign(float x, float y) { return copysignf(x, y); }
+
+float gosling_f32_min(float a, float b) {
+    if (isnan(a) || isnan(b)) return gosling_canon_nan_f32();
+    if (a == 0.0f && b == 0.0f) return (signbit(a) || signbit(b)) ? -0.0f : 0.0f;
+    return (a < b) ? a : b;
+}
+
+float gosling_f32_max(float a, float b) {
+    if (isnan(a) || isnan(b)) return gosling_canon_nan_f32();
+    if (a == 0.0f && b == 0.0f) return (signbit(a) && signbit(b)) ? -0.0f : 0.0f;
+    return (a > b) ? a : b;
+}
+
+double gosling_f64_abs(double x) { return fabs(x); }
+double gosling_f64_neg(double x) { return -x; }
+double gosling_f64_ceil(double x) { return isnan(x) ? gosling_canon_nan_f64() : ceil(x); }
+double gosling_f64_floor(double x) { return isnan(x) ? gosling_canon_nan_f64() : floor(x); }
+double gosling_f64_trunc(double x) { return isnan(x) ? gosling_canon_nan_f64() : trunc(x); }
+double gosling_f64_nearest(double x) { return isnan(x) ? gosling_canon_nan_f64() : nearbyint(x); }
+double gosling_f64_sqrt(double x) { double r = sqrt(x); return isnan(r) ? gosling_canon_nan_f64() : r; }
+double gosling_f64_copysign(double x, double y) { return copysign(x, y); }
+
+double gosling_f64_min(double a, double b) {
+    if (isnan(a) || isnan(b)) return gosling_canon_nan_f64();
+    if (a == 0.0 && b == 0.0) return (signbit(a) || signbit(b)) ? -0.0 : 0.0;
+    return (a < b) ? a : b;
+}
+
+double gosling_f64_max(double a, double b) {
+    if (isnan(a) || isnan(b)) return gosling_canon_nan_f64();
+    if (a == 0.0 && b == 0.0) return (signbit(a) && signbit(b)) ? -0.0 : 0.0;
+    return (a > b) ? a : b;
+}
+
+// OS CSPRNG for WASI random_get
+#if defined(_WIN32)
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+typedef LONG (WINAPI *gosling_bcrypt_gen_random_fn)(void *alg, uint8_t *buf, ULONG len, ULONG flags);
+
+int32_t gosling_os_random(gosling_bytes_rw dst) {
+    if (dst.len == 0) return 0;
+    if (!dst.data || dst.len < 0) return -1;
+    HMODULE hmod = LoadLibraryExW(L"bcrypt.dll", NULL, 0x00000800u);
+    if (!hmod) return -1;
+    gosling_bcrypt_gen_random_fn gen_fn =
+        (gosling_bcrypt_gen_random_fn)(uintptr_t)GetProcAddress(hmod, "BCryptGenRandom");
+    if (!gen_fn) return -1;
+    int64_t off = 0;
+    while (off < dst.len) {
+        int64_t rem = dst.len - off;
+        ULONG chunk = (rem > 0x10000000LL) ? 0x10000000u : (ULONG)rem;
+        if (gen_fn(NULL, dst.data + off, chunk, 0x00000002u) != 0) {
+            return -1;
+        }
+        off += (int64_t)chunk;
+    }
+    return 0;
+}
+#elif defined(__APPLE__)
+#include <stdlib.h>
+int32_t gosling_os_random(gosling_bytes_rw dst) {
+    if (dst.len == 0) return 0;
+    if (!dst.data || dst.len < 0) return -1;
+    arc4random_buf(dst.data, (size_t)dst.len);
+    return 0;
 }
 #else
-int64_t gosling_jit_exec(gosling_bytes_ro code, int64_t arg1, int64_t arg2) {
+#include <fcntl.h>
+#include <unistd.h>
+#if defined(__linux__)
+#include <sys/random.h>
+#endif
+int32_t gosling_os_random(gosling_bytes_rw dst) {
+    if (dst.len == 0) return 0;
+    if (!dst.data || dst.len < 0) return -1;
+    size_t off = 0;
+    size_t total = (size_t)dst.len;
+#if defined(__linux__)
+    while (off < total) {
+        ssize_t n = getrandom(dst.data + off, total - off, 0);
+        if (n <= 0) break;
+        off += (size_t)n;
+    }
+    if (off == total) return 0;
+#endif
+    int fd = open("/dev/urandom", O_RDONLY);
+    if (fd < 0) return -1;
+    while (off < total) {
+        ssize_t n = read(fd, dst.data + off, total - off);
+        if (n <= 0) {
+            close(fd);
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    close(fd);
     return 0;
 }
 #endif
-
-// Console I/O primitives for interactive REPL
-void gosling_write_stdout(gosling_bytes_ro slice) {
-    if (!slice.data || slice.len <= 0) return;
-    fwrite(slice.data, 1, (size_t)slice.len, stdout);
-    fflush(stdout);
-}
-
-int64_t gosling_read_stdin_line(gosling_bytes_rw dst) {
-    if (!dst.data || dst.len <= 1) return -1;
-    int max_read = (dst.len > 4096) ? 4096 : (int)dst.len;
-    if (!fgets((char *)dst.data, max_read, stdin)) {
-        return -1;
-    }
-    int64_t len = (int64_t)strlen((const char *)dst.data);
-    while (len > 0 && (dst.data[len - 1] == '\n' || dst.data[len - 1] == '\r')) {
-        len--;
-    }
-    return len;
-}

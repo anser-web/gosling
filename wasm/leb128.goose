@@ -20,8 +20,8 @@ fn decode_u32_leb(data: const u8[:], cursor: i64&) -> u32, bool {
         return first_byte, true;
     }
 
-    var result: u32 = first_byte & 0x7F;
-    var shift: u32 = 7;
+    var result:     u32 = first_byte & 0x7F;
+    var shift:      u32 = 7;
     var bytes_read: i64 = 1;
     cursor += 1;
 
@@ -70,8 +70,8 @@ fn decode_i32_leb(data: const u8[:], cursor: i64&) -> i32, bool {
         return s, true;
     }
 
-    var result: u32 = first_byte & 0x7F;
-    var shift: u32 = 7;
+    var result:     u32 = first_byte & 0x7F;
+    var shift:      u32 = 7;
     var bytes_read: i64 = 1;
     cursor += 1;
 
@@ -123,8 +123,8 @@ fn decode_u64_leb(data: const u8[:], cursor: i64&) -> u64, bool {
         return first_byte, true;
     }
 
-    var result: u64 = first_byte & 0x7F;
-    var shift: u32 = 7;
+    var result:     u64 = first_byte & 0x7F;
+    var shift:      u32 = 7;
     var bytes_read: i64 = 1;
     cursor += 1;
 
@@ -172,8 +172,8 @@ fn decode_i64_leb(data: const u8[:], cursor: i64&) -> i64, bool {
         return s, true;
     }
 
-    var result: u64 = first_byte & 0x7F;
-    var shift: u32 = 7;
+    var result:     u64 = first_byte & 0x7F;
+    var shift:      u32 = 7;
     var bytes_read: i64 = 1;
     cursor += 1;
 

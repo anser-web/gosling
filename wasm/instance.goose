@@ -1,142 +1,217 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lemon4ksan
 
-// WebAssembly instance lifecycle, segment initialization, and export dispatch.
+// WebAssembly instance lifecycle, single-pass segment initialization, fuel control, and export calls.
 // Strictly adheres to W3C WebAssembly Core Specification Section 4.5.
 namespace gosling;
 
 import std;
-import wasm.types;
-import wasm.memory;
-import wasm.table;
-import wasm.stack;
-import wasm.module;
-import wasm.wasi;
-import wasm.interp;
+import .types;
+import .memory;
+import .table;
+import .stack;
+import .module;
+import .wasi;
+import .interp;
 
-struct Instance {
-    vm: VM = VM { .. },
-    is_instantiated: bool = false,
-}
+// Instantiates a validated `Module` into `inst` under `limits`.
+// Preserves any host-configured `inst.wasi` stdin/args/env/rng settings while clearing prior outputs.
+fn instantiate(
+    inst:   Instance&,
+    mod:    const Module&,
+    limits: SandboxLimits = SandboxLimits { .. },
+) -> TrapCode {
+    guard mod.validated else { return TrapCode.InvalidCodeBody; }
 
-fn instantiate(mod: Module) -> Instance, TrapCode {
-    var inst = Instance {
-        vm: new_vm(mod),
-        is_instantiated: false,
-    };
+    inst.is_instantiated = false;
+    inst.limits = limits;
+    inst.fuel_enabled = limits.enable_fuel;
+    inst.fuel_remaining = limits.initial_fuel;
 
-    // Initialize linear memory with data segments
-    for i in inst.vm.mod.data_segments.len {
-        let seg = inst.vm.mod.data_segments[i];
+    inst.wasi.exit_code = 0;
+    inst.wasi.has_exited = false;
+    inst.wasi.captured_stdout.clear();
+    inst.wasi.captured_stderr.clear();
+
+    init_value_stack(inst.vs, limits.max_value_stack);
+    init_control_stack(inst.cs, limits.max_control_depth);
+    init_call_stack(inst.call_stack, limits.max_call_depth);
+    init_local_storage(inst.locals, limits.max_total_locals);
+
+    if mod.memories.len > 0 {
+        let m = mod.memories[0].limits;
+        guard init_memory(inst.mem, m.min, m.max, m.has_max, limits.max_memory_pages) else {
+            return TrapCode.MemoryOutOfBounds;
+        }
+    } else {
+        let _ = init_memory(inst.mem, 0, 0, false, limits.max_memory_pages);
+    }
+
+    if mod.tables.len > 0 {
+        let t = mod.tables[0];
+        guard init_table(
+            inst.tbl, t.elem_type, t.limits.min, t.limits.max, t.limits.has_max, limits.max_table_elements,
+        ) else {
+            return TrapCode.TableOutOfBounds;
+        }
+    } else {
+        let _ = init_table(inst.tbl, ValType.FuncRef, 0, 0, false, limits.max_table_elements);
+    }
+
+    inst.globals.clear();
+    for i in mod.globals.len {
+        let g = mod.globals[i];
+        let val = if g.init_global_idx >= 0 {
+            guard g.init_global_idx < inst.globals.len else { return TrapCode.InvalidGlobalIndex; }
+            inst.globals[g.init_global_idx as i64]
+        } else {
+            g.init_val
+        };
+        inst.globals.push(val);
+    }
+
+    // Active/declarative segments become dropped after instantiation; passive segments stay live.
+    inst.data_dropped.clear();
+    for i in mod.data_segments.len {
+        let seg = mod.data_segments[i];
         if !seg.is_passive {
-            let trap_d = memory_init(inst.vm.mem, seg.offset, seg.bytes);
-            guard trap_d == TrapCode.None else { return inst, trap_d; }
+            let off = if seg.offset_global_idx >= 0 {
+                guard seg.offset_global_idx < inst.globals.len else {
+                    return TrapCode.InvalidGlobalIndex;
+                }
+                as_u32(inst.globals[seg.offset_global_idx as i64])
+            } else {
+                seg.offset
+            };
+            let trap_d = memory_init(inst.mem, off, data_segment_slice(mod, seg));
+            guard trap_d == TrapCode.None else { return trap_d; }
+            inst.data_dropped.push(true);
+        } else {
+            inst.data_dropped.push(false);
         }
     }
 
-    // Initialize function table with element segments
-    for i in inst.vm.mod.elem_segments.len {
-        let seg = inst.vm.mod.elem_segments[i];
-        if !seg.is_passive {
-            let trap_e = table_init(inst.vm.tbl, seg.offset, seg.func_indices[..]);
-            guard trap_e == TrapCode.None else { return inst, trap_e; }
+    inst.elem_dropped.clear();
+    for i in mod.elem_segments.len {
+        let seg = mod.elem_segments[i];
+        if !seg.is_passive && !seg.is_declarative {
+            let off = if seg.offset_global_idx >= 0 {
+                guard seg.offset_global_idx < inst.globals.len else {
+                    return TrapCode.InvalidGlobalIndex;
+                }
+                as_u32(inst.globals[seg.offset_global_idx as i64])
+            } else {
+                seg.offset
+            };
+            let start = seg.elem_start as i64;
+            let end = start + seg.elem_len;
+            let trap_e = table_init(inst.tbl, off, mod.elem_funcs[start..end]);
+            guard trap_e == TrapCode.None else { return trap_e; }
+            inst.elem_dropped.push(true);
+        } else if seg.is_declarative {
+            inst.elem_dropped.push(true);
+        } else {
+            inst.elem_dropped.push(false);
         }
     }
 
-    // Execute start function if present
-    if inst.vm.mod.start_func_idx >= 0 {
-        let trap_s = execute_function(inst.vm, inst.vm.mod.start_func_idx as! u32);
-        guard trap_s == TrapCode.None else { return inst, trap_s; }
+    if mod.start_func_idx >= 0 {
+        let trap_s = execute_function(inst, mod, mod.start_func_idx as! u32);
+        guard trap_s == TrapCode.None else { return trap_s; }
     }
 
     inst.is_instantiated = true;
-    return inst, TrapCode.None;
+    return TrapCode.None;
 }
 
-// Calls an exported function by name with arguments and returns up to 8 result values
-fn call(inst: Instance&, export_name: const u8[:], args: const Val[:]) -> Val[..8], TrapCode {
+inline fn set_fuel(inst: Instance&, fuel: u64) {
+    inst.fuel_remaining = fuel;
+    inst.fuel_enabled = true;
+}
+
+inline fn remaining_fuel(inst: const Instance&) -> u64 {
+    return inst.fuel_remaining;
+}
+
+// Calls an exported function by name, validating argument count & types and returning up to 8 results.
+fn call(
+    inst:        Instance&,
+    mod:         const Module&,
+    export_name: const u8[:],
+    args:        const Val[:],
+) -> Val[..8], TrapCode {
     var results: Val[..8] = [];
-    guard inst.is_instantiated else {
-        return results, TrapCode.HostTrap;
-    }
+    guard inst.is_instantiated else { return results, TrapCode.HostTrap; }
 
-    let exp, ok = find_export(inst.vm.mod, export_name);
-    guard ok else {
-        return results, TrapCode.InvalidFunctionIndex;
-    }
-    guard exp.kind == ExternalKind.Function else {
+    let exp, ok = find_export(mod, export_name);
+    guard ok && exp.kind == ExternalKind.Function else {
         return results, TrapCode.InvalidFunctionIndex;
     }
 
-    let initial_vs_top = inst.vm.vs.top;
-    var succeeded = false;
-    defer if !succeeded {
-        reset(inst.vm.vs, initial_vs_top);
-    }
-
-    // Push arguments onto value stack
+    let type_idx = if exp.index < mod.import_func_count {
+        mod.import_funcs[exp.index as i64].type_idx
+    } else {
+        mod.funcs[(exp.index - mod.import_func_count) as i64].type_idx
+    };
+    let ft = mod.types[type_idx as i64];
+    guard args.len == ft.param_len else { return results, TrapCode.TypeMismatch; }
     for i in args.len {
-        let t_push = push(inst.vm.vs, args[i]);
+        if args[i].kind != mod.type_vals[ft.param_start + i] {
+            return results, TrapCode.TypeMismatch;
+        }
+    }
+
+    let initial_vs_top = inst.vs.top;
+    var committed = false;
+    defer if !committed { reset(inst.vs, initial_vs_top); };
+
+    for i in args.len {
+        let t_push = push(inst.vs, args[i]);
         guard t_push == TrapCode.None else { return results, t_push; }
     }
 
-    let trap_exec = execute_function(inst.vm, exp.index);
+    let trap_exec = execute_function(inst, mod, exp.index);
     guard trap_exec == TrapCode.None else { return results, trap_exec; }
 
-    // Collect results from value stack
-    let return_arity = if exp.index < inst.vm.mod.import_func_count {
-        0
-    } else {
-        let internal_idx = (exp.index - inst.vm.mod.import_func_count) as! i64;
-        let fn_body = inst.vm.mod.funcs[internal_idx];
-        inst.vm.mod.types[fn_body.type_idx].results.len
-    };
+    let return_arity = ft.result_len as i64;
+    guard return_arity <= results.cap else { return results, TrapCode.ValueStackExhausted; }
 
-    var r_idx = return_arity - 1;
     var temp_results: Val[8] = [Val { .. }; 8];
+    var r_idx = return_arity - 1;
     while r_idx >= 0 {
-        let val, t_pop = pop(inst.vm.vs);
+        let val, t_pop = pop(inst.vs);
         guard t_pop == TrapCode.None else { return results, t_pop; }
         temp_results[r_idx] = val;
         r_idx -= 1;
     }
-
     for i in return_arity {
         results.push(temp_results[i]);
     }
 
-    succeeded = true;
+    committed = true;
     return results, TrapCode.None;
 }
 
-// Looks up an exported global's current runtime value
-fn get_export_global(inst: const Instance&, export_name: const u8[:]) -> Val, bool {
-    let exp, ok = find_export(inst.vm.mod, export_name);
-    guard ok && exp.kind == ExternalKind.Global else {
-        return Val { .. }, false;
-    }
-    guard exp.index < inst.vm.globals_count else {
-        return Val { .. }, false;
-    }
-    return inst.vm.globals[exp.index as! i64], true;
+// Looks up an exported global's current runtime value.
+fn get_export_global(inst: const Instance&, mod: const Module&, export_name: const u8[:]) -> Val, bool {
+    let exp, ok = find_export(mod, export_name);
+    guard ok && exp.kind == ExternalKind.Global else { return Val { .. }, false; }
+    guard exp.index < inst.globals.len else { return Val { .. }, false; }
+    return inst.globals[exp.index as i64], true;
 }
 
-// Inspects memory slice
+// Returns a bounds-checked read-only slice of linear memory.
 fn get_memory_slice(inst: const Instance&, addr: u32, count: u32) -> const u8[:], bool {
-    guard check_bounds(inst.vm.mem, addr, count) else {
-        return "", false;
-    }
-    let start = addr as! i64;
-    let end = (addr + count) as! i64;
-    return inst.vm.mem.bytes[start..end], true;
+    let a = addr as u64;
+    let c = count as u64;
+    guard check_bounds(inst.mem, a, c) else { return "", false; }
+    return inst.mem.bytes[(a as i64)..((a + c) as i64)], true;
 }
 
-// Accesses captured stdout from WASI fd_write
 fn captured_stdout(inst: const Instance&) -> const u8[:] {
-    return inst.vm.wasi_ctx.captured_stdout[..];
+    return inst.wasi.captured_stdout[..];
 }
 
-// Accesses captured stderr from WASI fd_write
 fn captured_stderr(inst: const Instance&) -> const u8[:] {
-    return inst.vm.wasi_ctx.captured_stderr[..];
+    return inst.wasi.captured_stderr[..];
 }

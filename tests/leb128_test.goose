@@ -2,11 +2,14 @@
 // Copyright (c) 2026 Lemon4ksan
 
 // Verification suite for WebAssembly LEB128 Variable-Length Integer Codec (wasm/leb128.goose).
+//
+// RUN: goose build -o %t.exe %s
+// RUN: %t.exe
 import std;
-import core from "..";
 import gosling from "..";
+import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 
-fn test_unsigned_leb32(t: core::T&) {
+fn test_unsigned_leb32(t: lit::T&) {
     t.run("Single-Byte Values") { sub =>
         var buf: u8[..16] = [];
         gosling::encode_u32_leb(0, buf);
@@ -92,7 +95,7 @@ fn test_unsigned_leb32(t: core::T&) {
     };
 }
 
-fn test_signed_leb32(t: core::T&) {
+fn test_signed_leb32(t: lit::T&) {
     t.run("Standard Positive & Negative Values") { sub =>
         var buf: u8[..16] = [];
 
@@ -173,7 +176,7 @@ fn test_signed_leb32(t: core::T&) {
     };
 }
 
-fn test_leb64_codec(t: core::T&) {
+fn test_leb64_codec(t: lit::T&) {
     t.run("Unsigned 64-bit LEB128") { sub =>
         var buf: u8[..16] = [];
         let val: u64 = 0x123456789ABCDEF0;
@@ -221,10 +224,10 @@ fn test_leb64_codec(t: core::T&) {
 }
 
 fn main() {
-    var runner = core::new_runner("Gosling LEB128 Codec Verification Suite", core::Verbosity.Verbose);
-    core::run_case(runner, "1. Unsigned LEB128 32-bit Codec", test_unsigned_leb32);
-    core::run_case(runner, "2. Signed LEB128 32-bit Codec", test_signed_leb32);
-    core::run_case(runner, "3. 64-bit LEB128 Codecs", test_leb64_codec);
-    let ok = core::finish(runner);
+    var runner = lit::new_runner("Gosling LEB128 Codec Verification Suite", lit::Verbosity.Verbose);
+    lit::run_case(runner, "1. Unsigned LEB128 32-bit Codec", test_unsigned_leb32);
+    lit::run_case(runner, "2. Signed LEB128 32-bit Codec", test_signed_leb32);
+    lit::run_case(runner, "3. 64-bit LEB128 Codecs", test_leb64_codec);
+    let ok = lit::finish(runner);
     assert(ok);
 }

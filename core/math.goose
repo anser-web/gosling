@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lemon4ksan
 
-// Mathematical, bitwise, statistical, and non-cryptographic hashing primitives.
-// Zero-heap, branchless constant-time arithmetic, WyRand v4.2, xoroshiro64**, and Lemire fast-range.
+// Bitwise rotation, endianness codecs, and deterministic WyRand PRNG.
 namespace core;
 
 import std;
@@ -11,4 +10,3 @@ import core.math.ct;
 import core.math.bits;
 import core.math.arithmetic;
 import core.math.random;
-import core.math.hash;

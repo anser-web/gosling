@@ -1,50 +1,108 @@
 # Architecture
 
-`gosling` is a WebAssembly virtual machine and WASI runtime written in Goose with platform C shims. It consists of two top-level namespaces: `core` (`core.goose`) and `gosling` (`gosling.goose`).
+`gosling` is a sandboxed WebAssembly virtual machine and WASI Preview 1 runtime
+written in Goose with a C11 math and OS entropy shim. It defines two top-level
+namespaces: `core` (`core.goose`) and `gosling` (`gosling.goose`).
 
 ## Memory and execution model
 
-Bytecode decoding, module instantiation, and instruction interpretation routines do not allocate on the heap (`[>..]`). Subsystems store state in fixed-capacity inline buffers (`u8[..N]`, `Val[2048]`, `CallFrame[256]`, `ControlFrame[256]`) allocated on the stack or embedded inside VM instance structs. Parsers accept borrowed byte slices (`const u8[:]`) and return typed structs paired with an error enum or trap code.
+`gosling` separates immutable module blueprints from mutable sandbox state using
+two `root struct` owners:
 
-Raw WebAssembly wire bytes are validated once at the ingress boundary: the section decoder in `wasm/module.goose`. Internal state machines operate on validated structs without repeating bounds checks.
+- `Module` (`wasm/module.goose`) stores the raw binary, type signatures,
+  function descriptors, local declarations, precomputed `jump_table`, imports,
+  exports, and segment metadata in resizable data-stack arrays (`T[>..]`).
+- `Instance` (`wasm/interp.goose`) owns mutable linear memory (`Memory`), the
+  reference table (`Table`), runtime globals, per-instance segment drop flags,
+  WASI state (`WasiContext`), and the four execution stacks (`ValueStack`,
+  `ControlStack`, `CallStack`, `LocalStorage`).
+
+Every growth operation checks explicit ceilings configured in `SandboxLimits`
+(memory pages, table size, call depth, stack depth, local slots, and instruction
+fuel). Exceeding a limit returns a `WasmError` during parsing or a `TrapCode`
+during execution rather than silently truncating or panicking.
+
+Raw WebAssembly bytes pass through two ingress gates before execution:
+
+1. `decode_module` validates magic, version, monotonic section order (sections 1
+   to 12 including Wasm 2.0 `DataCount`), exact section sizes, UTF-8 names, and
+   unique export names.
+2. `validate_module` scans every function body once, rejects unknown opcodes,
+   out-of-range indices, immutable global writes, excessive load/store
+   alignments, and unbalanced control blocks, and populates `Module.jump_table`
+   in ascending `src_ip` order.
 
 ## Module layout
 
-`core.goose` exports foundational utilities:
+`core.goose` provides minimal shared utilities:
 
-- `core/bytes/`: byte slice searching, ASCII case folding, integer formatting, and parsing.
-- `core/math/`: wrapping arithmetic, bit rotation (`rotl`, `rotr`), and wyrand pseudo-random number generator.
-- `core/time/`: monotonic clocks and nanosecond timestamps.
-- `core/io/` and `core/test/`: stream traits, fixed-buffer extension methods, and the test assertion runner.
+- `core/bytes/utf8.goose`: RFC 3629 UTF-8 validator with SWAR ASCII fast paths.
+- `core/math/`: constant-time bit helpers, endian readers, bit rotations
+  (`rotl`, `rotr`), and WyRand PRNG for optional deterministic WASI randomness.
+- `core/time/clock.goose`: monotonic and wall-clock nanosecond timestamps.
 
-`gosling.goose` assembles the WebAssembly execution subsystem:
+`gosling.goose` assembles the WebAssembly runtime:
 
-- `wasm/types.goose`: value types (`ValType`), runtime value representations (`Val`), limits (`Limits`), function signatures (`FuncType`), global definitions (`Global`), and execution trap codes (`TrapCode`).
-- `wasm/opcodes.goose`: W3C WebAssembly 1.0 and 2.0 opcode constants.
-- `wasm/leb128.goose`: zero-allocation Little-Endian Base 128 integer decoders and encoders for 32-bit and 64-bit numbers with overflow checks.
-- `wasm/memory.goose`: linear memory allocator with 64 KB pages, upper limits, bounds-checked load and store primitives (`u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `u64`, `i64`, `f32`, `f64`), and bulk memory operations.
-- `wasm/table.goose`: function reference table storage, indirect dispatch target validation, and element segment initialization.
-- `wasm/stack.goose`: fixed-capacity value stack (`Val[2048]`), call frame stack (`CallFrame[256]`), control flow block stack (`ControlFrame[256]`), and local variable storage (`Val[512]`).
-- `wasm/module.goose`: zero-allocation binary module parser validating the `\0asm` header and ingesting sections 1 to 11.
-- `wasm/wasi.goose`: WASI Preview 1 host system call implementations (`fd_write`, `proc_exit`, `clock_time_get`, `random_get`, `environ_sizes_get`, `args_sizes_get`).
-- `wasm/interp.goose`: instruction dispatcher and evaluation loop for arithmetic, bitwise logic, comparisons, structured control flow, function calls, and indirect calls.
-- `wasm/instance.goose`: module instantiation, active data and element segment placement, start function execution, and exported function invocation.
-- `shim/simd.c`: C11 SIMD byte scanners, integer serializers, and IEEE 754 float bitcast primitives.
+- `wasm/types.goose`: value types (`ValType`), runtime values (`Val`),
+  `SandboxLimits`, `FuncType`, `JumpEntry`, `TrapCode`, `WasmError`, and C shim
+  extern declarations.
+- `wasm/opcodes.goose`: W3C WebAssembly 1.0 and 2.0 opcode constants (core,
+  `0xFC`, and `0xFD` SIMD).
+- `wasm/leb128.goose`: 32-bit and 64-bit signed and unsigned LEB128 codecs with
+  canonical overflow and sign-extension checks.
+- `wasm/memory.goose`: page-bounded linear memory with 64-bit effective address
+  checks (`(base as u64) + offset`), little-endian loads and stores, and bulk
+  memory operations.
+- `wasm/table.goose`: function and extern reference table storage with
+  `table.get`, `table.set`, `table.grow`, `table.init`, `table.copy`, and
+  `table.fill`.
+- `wasm/stack.goose`: limit-bounded `ValueStack`, `ControlStack`, `CallStack`,
+  and `LocalStorage`.
+- `wasm/module.goose`: binary module decoder and `root struct Module`.
+- `wasm/validate.goose`: single-pass bytecode validator, `JumpEntry` table
+  builder, binary search lookup (`find_jump_entry`), and public `parse_module`.
+- `wasm/wasi.goose`: sandboxed WASI Preview 1 host calls with strict file
+  descriptor validation, atomic `defer` rollback on `fd_read`/`fd_write` faults,
+  OS CSPRNG `random_get`, real `args_get`/`environ_get` serialization, and
+  fail-closed `NOSYS` for sockets and `poll_oneoff`.
+- `wasm/interp.goose`: stackless bytecode interpreter (`root struct Instance`),
+  fuel metering, `O(1)` structured branches via `ControlFrame` jump targets,
+  truncated-toward-zero signed `div_s` and `rem_s`, full IEEE-754 `f32`/`f64`
+  operations, reference ops, bulk ops, and 128-bit SIMD.
+- `wasm/instance.goose`: `instantiate`, fuel helpers (`set_fuel`,
+  `remaining_fuel`), typed export invocation (`call`), and memory/output
+  inspection helpers.
+- `shim/simd.c`: C11 memory copy/fill/init helpers, unaligned little-endian
+  readers/writers, exact IEEE-754 unary and min/max operations, trapping and
+  saturating float-to-int conversions, and OS CSPRNG bindings.
 
 ## Data flow and instruction execution
 
-When a binary module is instantiated via `gosling::instantiate(mod)`:
+Instantiating a validated module via `gosling::instantiate(inst, mod, limits)`:
 
-1. `new_vm` allocates the runtime state containing linear memory, function table, globals, value stack, control stack, and local variable storage.
-2. Active data segments are copied into linear memory at their specified constant expression offsets.
-3. Active element segments populate the function reference table at their specified offsets.
-4. If a `start` function is declared in section 8, it executes immediately.
+1. Verifies `mod.validated` and resets execution stacks, fuel counters, and
+   captured stdout/stderr while preserving host-configured stdin, args, env, and
+   RNG mode on `inst.wasi`.
+2. Allocates linear memory and table storage under `limits`, failing closed if
+   the module minimum exceeds `limits`.
+3. Resolves constant and `global.get` initializers for globals.
+4. Copies active data and element segments once with bounds checks and marks
+   active/declarative segments as dropped on `inst` without mutating `mod`.
+5. Executes the module `start` function when present.
 
-When calling an exported function via `gosling::call(inst, "func_name", args)`:
+Calling an exported function via `gosling::call(inst, mod, export_name, args)`:
 
-1. The export table is queried for a matching exported function index.
-2. Arguments are pushed onto the value stack.
-3. `execute_function` allocates a `CallFrame` and assigns function parameters and local variables into the `LocalStorage` pool.
-4. An initial function body control block is pushed to `ControlStack`.
-5. The interpreter reads opcodes from the function's bytecode slice, evaluates instructions, performs bounds checks on memory and table accesses, and pushes results onto `ValueStack`.
-6. Upon function return (`OP_END` or `OP_RETURN`), results are moved from the stack into the caller's result buffer, and the call frame is popped.
+1. Resolves the export and checks argument count and `ValType` against
+   `mod.types`.
+2. Saves the initial `ValueStack` height with a `defer` rollback guard and
+   pushes arguments.
+3. Enters `execute_function`, which decrements `inst.fuel_remaining` on each
+   instruction step when fuel is enabled and traps with `TrapCode.OutOfFuel` at
+   zero.
+4. Handles structured blocks (`block`, `loop`, `if`, `else`, `br`, `br_if`,
+   `br_table`) with precomputed `else_ip` and `end_ip` offsets from
+   `mod.jump_table`.
+5. On any trap, `unwind_instance_to_depth` restores `call_stack`, `cs`, `vs`,
+   and `locals` cleanly so subsequent calls on the same `Instance` remain safe.
+6. On normal return, pops the declared result count into the caller's bounded
+   `Val[..8]` buffer.

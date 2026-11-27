@@ -19,6 +19,7 @@ scratch/
 vendor/
 
 # goose-crap build artifacts and test binaries
+.lit/cache/
 *.gcrap-cov
 *.gcrap-cov.raw
 *.gcrap-baseline.json

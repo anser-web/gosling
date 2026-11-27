@@ -1,29 +1,23 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lemon4ksan
 
-// Bounded Value, Call, and Control Frame Stacks for zero-allocation execution.
+// Resizable, limit-bounded Value, Call, Control Frame, and Local storage stacks.
 // Conforms strictly to W3C WebAssembly Core Specification Section 4.4 & 4.5.
 namespace gosling;
 
 import std;
-import wasm.types;
-
-const MAX_VALUE_STACK: i64 = 2048;
-const MAX_CALL_FRAMES: i64 = 256;
-const MAX_CONTROL_FRAMES: i64 = 256;
-const MAX_LOCALS: i64 = 512;
+import .types;
 
 // Value Stack
 struct ValueStack {
-    data: Val[2048] = [Val { .. }; 2048],
-    top: i64 = 0,
+    max_cap: i64      = 16384,
+    top:     i64      = 0,
+    data:    Val[>..] = [],
 }
 
-fn new_value_stack() -> ValueStack {
-    return ValueStack {
-        data: [Val { .. }; 2048],
-        top: 0,
-    };
+fn init_value_stack(vs: ValueStack&, max_cap: i64 = 16384) {
+    vs.max_cap = max(max_cap, 1);
+    vs.top = 0;
 }
 
 inline fn is_empty(vs: const ValueStack&) -> bool {
@@ -35,10 +29,14 @@ inline fn len(vs: const ValueStack&) -> i64 {
 }
 
 inline fn push(vs: ValueStack&, v: Val) -> TrapCode {
-    guard vs.top < MAX_VALUE_STACK else {
+    guard vs.top < vs.max_cap else {
         return TrapCode.ValueStackExhausted;
     }
-    vs.data[vs.top] = v;
+    if vs.top == vs.data.len {
+        vs.data.push(v);
+    } else {
+        vs.data[vs.top] = v;
+    }
     vs.top += 1;
     return TrapCode.None;
 }
@@ -59,30 +57,29 @@ inline fn peek(vs: const ValueStack&) -> Val, TrapCode {
 }
 
 inline fn reset(vs: ValueStack&, height: i64 = 0) {
-    vs.top = if height < 0 { 0 } else if height > MAX_VALUE_STACK { MAX_VALUE_STACK } else { height };
+    vs.top = max(0, min(height, vs.data.len));
 }
 
 // Control-flow Block / Loop / If Frame
 struct ControlFrame {
-    is_loop: bool = false,
-    start_ip: i64 = 0,
-    end_ip: i64 = 0,
-    else_ip: i64 = -1,
-    value_stack_height: i64 = 0,
-    result_type: ValType = ValType.EmptyBlock,
-    arity: u32 = 0,
+    is_loop:            bool = false,
+    start_ip:           i64  = 0,
+    end_ip:             i64  = 0,
+    else_ip:            i64  = -1,
+    value_stack_height: i64  = 0,
+    params_arity:       u32  = 0,
+    arity:              u32  = 0,
 }
 
 struct ControlStack {
-    frames: ControlFrame[256] = [ControlFrame { .. }; 256],
-    top: i64 = 0,
+    max_cap: i64               = 1024,
+    top:     i64               = 0,
+    frames:  ControlFrame[>..] = [],
 }
 
-fn new_control_stack() -> ControlStack {
-    return ControlStack {
-        frames: [ControlFrame { .. }; 256],
-        top: 0,
-    };
+fn init_control_stack(cs: ControlStack&, max_cap: i64 = 1024) {
+    cs.max_cap = max(max_cap, 1);
+    cs.top = 0;
 }
 
 inline fn is_empty(cs: const ControlStack&) -> bool {
@@ -94,10 +91,14 @@ inline fn len(cs: const ControlStack&) -> i64 {
 }
 
 inline fn push(cs: ControlStack&, frame: ControlFrame) -> TrapCode {
-    guard cs.top < MAX_CONTROL_FRAMES else {
+    guard cs.top < cs.max_cap else {
         return TrapCode.CallStackExhausted;
     }
-    cs.frames[cs.top] = frame;
+    if cs.top == cs.frames.len {
+        cs.frames.push(frame);
+    } else {
+        cs.frames[cs.top] = frame;
+    }
     cs.top += 1;
     return TrapCode.None;
 }
@@ -119,31 +120,30 @@ inline fn peek(cs: const ControlStack&, depth: i64 = 0) -> ControlFrame, TrapCod
 }
 
 inline fn unwind_to(cs: ControlStack&, target_top: i64) {
-    cs.top = if target_top < 0 { 0 } else if target_top > cs.top { cs.top } else { target_top };
+    cs.top = max(0, min(target_top, cs.top));
 }
 
 // Function Call Activation Frame
 struct CallFrame {
-    func_idx: u32 = 0,
-    ip: i64 = 0,
-    return_ip: i64 = 0,
-    local_base: i64 = 0,
-    local_count: i64 = 0,
-    value_stack_base: i64 = 0,
+    func_idx:           u32 = 0,
+    ip:                 i64 = 0,
+    return_ip:          i64 = 0,
+    local_base:         i64 = 0,
+    local_count:        i64 = 0,
+    value_stack_base:   i64 = 0,
     control_stack_base: i64 = 0,
-    result_count: u32 = 0,
+    result_count:       u32 = 0,
 }
 
 struct CallStack {
-    frames: CallFrame[256] = [CallFrame { .. }; 256],
-    top: i64 = 0,
+    max_cap: i64            = 1024,
+    top:     i64            = 0,
+    frames:  CallFrame[>..] = [],
 }
 
-fn new_call_stack() -> CallStack {
-    return CallStack {
-        frames: [CallFrame { .. }; 256],
-        top: 0,
-    };
+fn init_call_stack(cs: CallStack&, max_cap: i64 = 1024) {
+    cs.max_cap = max(max_cap, 1);
+    cs.top = 0;
 }
 
 inline fn is_empty(cs: const CallStack&) -> bool {
@@ -155,10 +155,14 @@ inline fn len(cs: const CallStack&) -> i64 {
 }
 
 inline fn push(cs: CallStack&, frame: CallFrame) -> TrapCode {
-    guard cs.top < MAX_CALL_FRAMES else {
+    guard cs.top < cs.max_cap else {
         return TrapCode.CallStackExhausted;
     }
-    cs.frames[cs.top] = frame;
+    if cs.top == cs.frames.len {
+        cs.frames.push(frame);
+    } else {
+        cs.frames[cs.top] = frame;
+    }
     cs.top += 1;
     return TrapCode.None;
 }
@@ -179,39 +183,46 @@ inline fn peek(cs: const CallStack&) -> CallFrame, TrapCode {
 }
 
 inline fn unwind_to(cs: CallStack&, target_top: i64) {
-    cs.top = if target_top < 0 { 0 } else if target_top > cs.top { cs.top } else { target_top };
+    cs.top = max(0, min(target_top, cs.top));
 }
 
 // Local variable storage pool
 struct LocalStorage {
-    locals: Val[512] = [Val { .. }; 512],
-    top: i64 = 0,
+    max_cap: i64      = 32768,
+    top:     i64      = 0,
+    locals:  Val[>..] = [],
 }
 
-fn new_local_storage() -> LocalStorage {
-    return LocalStorage {
-        locals: [Val { .. }; 512],
-        top: 0,
-    };
+fn init_local_storage(storage: LocalStorage&, max_cap: i64 = 32768) {
+    storage.max_cap = max(max_cap, 1);
+    storage.top = 0;
+}
+
+fn reserve_locals(storage: LocalStorage&, new_top: i64) -> TrapCode {
+    guard new_top >= 0 && new_top <= storage.max_cap else {
+        return TrapCode.CallStackExhausted;
+    }
+    if new_top > storage.locals.len {
+        storage.locals.resize(new_top, Val { .. });
+    }
+    return TrapCode.None;
 }
 
 inline fn get_local(storage: const LocalStorage&, base: i64, local_idx: u32, max_count: i64) -> Val, TrapCode {
-    let offset = base + local_idx;
-    guard local_idx < max_count && offset < storage.top && offset >= 0 else {
+    let idx = local_idx as i64;
+    let offset = base + idx;
+    guard idx < max_count && offset >= 0 && offset < storage.top else {
         return Val { .. }, TrapCode.InvalidLocalIndex;
     }
     return storage.locals[offset], TrapCode.None;
 }
 
-inline fn set_local(storage: LocalStorage&, base: i64, local_idx: u32, max_count: i64, v: Val) -> TrapCode {
-    let offset = base + local_idx;
-    guard local_idx < max_count && offset < storage.top && offset >= 0 else {
+inline fn set_local(storage: LocalStorage&, base: i64, local_idx: u32, max_count: i64, val: Val) -> TrapCode {
+    let idx = local_idx as i64;
+    let offset = base + idx;
+    guard idx < max_count && offset >= 0 && offset < storage.top else {
         return TrapCode.InvalidLocalIndex;
     }
-    storage.locals[offset] = v;
+    storage.locals[offset] = val;
     return TrapCode.None;
-}
-
-inline fn unwind_to(storage: LocalStorage&, target_top: i64) {
-    storage.top = if target_top < 0 { 0 } else if target_top > storage.top { storage.top } else { target_top };
 }

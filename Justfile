@@ -6,21 +6,29 @@ set windows-shell := ["powershell.exe", "-NoLogo", "-ExecutionPolicy", "Bypass",
 default:
     @just --list
 
-# Typecheck core libraries, examples, and all test suites
-check:
-    python tools/test_runner.py --check-only
+# Typecheck core libraries, examples, and all test suites via goose-lit
+check target=".":
+    goose-lit check "{{ target }}"
 
-# Run test suites matching a pattern (defaults to all)
-test pattern="*":
-    python tools/test_runner.py --pattern "{{pattern}}"
+# Run test suites matching a pattern (defaults to all tests) via goose-lit
+test pattern="tests":
+    goose-lit "{{ pattern }}"
+
+# Run native Goose LIT test suites
+lit pattern="tests":
+    goose-lit "{{ pattern }}"
+
+# Run static G-CRAP complexity radar
+crap target="." threshold="25.0":
+    goose-lit crap "{{ target }}" --threshold {{ threshold }}
 
 # Format all Goose source files
 fmt:
-    goose format .
+    goose format core.goose gosling.goose core wasm tests examples
 
 # Verify Goose source formatting without modifying files
 fmt-check:
-    goose format --check .
+    goose format --check core.goose gosling.goose core wasm tests examples
 
 # Check SPDX Apache-2.0 license headers
 license-check:

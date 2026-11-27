@@ -4,101 +4,64 @@ Guidelines and invariants for agents working in the `gosling` repository.
 
 ## Commit conventions and releases
 
-Releases are automated via Google's `release-please` workflow on `main`.
+Releases run through Google's `release-please` workflow on `main`.
 
-- Follow the Conventional Commits specification for all commit messages:
-  - `feat:` for new capabilities.
-  - `fix:` for bug fixes.
-  - `refactor:` for code restructuring without behavioral changes.
-  - `perf:` for performance optimizations.
-  - `style:` for formatting or whitespace changes.
-  - `test:` for adding or adjusting test suites.
-  - `chore:` for toolchain, workflow, or build adjustments.
-- **Breaking changes**:
-  - `release-please` detects breaking changes purely from commit metadata.
-  - Mark breaking changes with an exclamation mark after type or scope:
-    ```git
-    feat!: change signature of new_runtime
-    refactor(vm)!: drop deprecated execution options
-    ```
-  - Or include a dedicated footer in the commit body:
-    ```git
-    BREAKING CHANGE: Module.find_export now returns a tuple instead of an index.
-    ```
-- Version tracking resides in `version.txt`. Do not bump `version.txt` by hand during feature branches; let `release-please` manage version bumps and `CHANGELOG.md` updates through its Release PR.
+- Follow Conventional Commits for all commit messages (`feat:`, `fix:`, `refactor:`, `perf:`, `style:`, `test:`, `chore:`).
+- Mark breaking changes with `!` (`feat!: ...`, `refactor(vm)!: ...`) or a `BREAKING CHANGE:` footer.
+- Do not bump `version.txt` or `CHANGELOG.md` by hand on feature branches; `release-please` handles version bumps through its Release PR.
 
 ## Continuous integration and testing
 
 - **Trigger policy**:
-  - Test suites in `.github/workflows/ci.yml` run only on pull requests (`pull_request`), not on direct pushes to `main`.
-  - On `push` to `main`, only the `release-please` workflow executes.
+  - `.github/workflows/ci.yml` runs on `pull_request` to `main`.
+  - On `push` to `main`, only `release-please` runs.
 - **Local verification**:
-  - Always run the full typecheck validation before opening a PR or finalizing a commit:
-    ```powershell
-    powershell -ExecutionPolicy Bypass -File .\scripts\test_all.ps1 -CheckOnly
+  - Run these checks and observe exit code 0 before finalizing changes:
+    ```bash
+    goose-lit check .
+    goose-lit tests
+    just fmt-check
+    just shims
+    python tools/licensing.py --check
+    ruff check tools/
     ```
-  - Core libraries (`core.goose`, `gosling.goose`) and all test suites must pass without errors or warnings.
+  - All test suites in `tests/*_test.goose` use `import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";` and include `// RUN:` directives for `goose-lit`.
 
 ## Pragmatic systems engineering principles
 
-Adapted engineering invariants to preserve zero-allocation WebAssembly execution performance:
-
-- **Boundary discipline (validate once at module ingress)**:
-  - Validate and decode raw `.wasm` binary bytes (sections, LEB128 varints, type signatures, and control-flow frames) into typed, bounded structures upon module load and validation.
-  - Internal interpreter dispatch loops and hot-path execution state machines must operate on validated types and bounded stacks without redundant allocations.
-  - Keep bytecode decoding, type validation, and instruction evaluation in pure, deterministic functions without side effects where possible.
-- **Minimal diffs and laziness**:
+- **Boundary discipline (validate once at ingress)**:
+  - Decode and validate raw `.wasm` binary bytes in `wasm/module.goose` and `wasm/validate.goose` before instantiation.
+  - Keep `Module` immutable after validation; store per-instance mutable state (`mem`, `tbl`, `globals`, `data_dropped`, `elem_dropped`, stacks, `wasi`, fuel) inside `root struct Instance`.
+- **Fail-closed sandbox limits**:
+  - Enforce `SandboxLimits` ceilings on memory pages, table elements, stacks, and instruction fuel without silent clamping.
+  - Compute linear memory effective addresses in `u64` to prevent 32-bit base + offset wraparound.
+- **Minimal diffs**:
   - Implement the smallest self-contained change that solves the issue.
-  - Do not refactor adjacent code or reorganize modules unless directly required by the task.
-  - If code is already clear, local, and performs without dynamic allocations, leave it alone.
+  - Do not refactor unrelated modules unless requested.
 - **Specification-first testing**:
-  - Test bytecode behavior and binary decoding conformance against W3C WebAssembly Core Specification (1.0 / 2.0) and WASI vectors, not internal private helper implementations.
-  - Write failing behavioral test vectors before fixing VM or decoder bugs when reproducible.
-  - Do not introduce mock harnesses that obscure real bytecode execution dynamics.
+  - Test binary decoding, validation, instruction semantics, and WASI behavior against W3C WebAssembly 1.0/2.0 and WASI Preview 1 vectors.
 - **Idempotent lifecycle operations**:
-  - Instance resets, trap handling, stack unwinds, and linear memory resets must produce identical safe states whether called once, repeated, or executed after a mid-flight trap.
-- **Prohibited anti-patterns**:
-  - Never split performance-critical interpreter dispatch loops, LEB128 decoders, or SIMD handlers into micro-functions solely to satisfy arbitrary cyclomatic complexity metrics. Locality and compiler inlining take priority over shallow function counts.
-  - Avoid premature deduplication (DRY) across independent subsystem boundaries where structural similarities exist but specifications differ.
-  - Never initiate a radical rewrite of working subsystems from first principles without explicit user instruction.
+  - Trap unwinding (`unwind_instance_to_depth`), instance re-instantiation, and `defer` rollback paths must leave `Instance` in a clean, reusable state.
 
 ## Goose language rules
 
+- **Package imports**:
+  - Use `import core;` inside `gosling.goose` and `wasm/*.goose`, and sibling `import .<mod>;` inside `wasm/*.goose`.
+  - Never put `import core from ".";` in `gosling.goose` or duplicate `import core from "..";` in `tests/*.goose`.
 - **Extern declarations (Goose §7.10)**:
   - Write extern symbol names after the signature:
     ```goose
-    extern fn native_fast_u64toa(val: u64, dst: u8[:]) -> i32 = "gosling_fast_u64toa";
+    extern fn native_os_random(dst: u8[:]) -> i32 = "gosling_os_random";
     ```
-  - Never use the deprecated prefix syntax `extern "symbol" fn`.
+- **Arithmetic**:
+  - Goose `%` is Euclidean. Implement Wasm `div_s` / `rem_s` with unsigned magnitudes so results truncate toward zero.
+  - Avoid redundant widening casts so `goose check` stays warning-free.
 - **Formatting**:
-  - Run `goose format` on any modified `.goose` files before committing:
-    ```bash
-    goose format <file.goose|dir...>
-    ```
-  - Check formatting compliance with:
-    ```bash
-    goose format --check .
-    ```
-- **Hot path performance**:
-  - Maintain zero dynamic memory allocation on bytecode decoding, validation, and instruction execution hot paths.
-  - Use bounded inline buffers, slices (`u8[:]`), fixed-capacity value/call stacks, and SIMD primitives.
+  - Run `just fmt` and verify `just fmt-check` passes with exit code 0.
 
-## Documentation and style
+## Documentation and communication style
 
-- Write documentation, comments, and commit messages concisely and factually without AI buzzwords, corporate fluff, or melodrama.
-- Headings must use sentence case (`Commit conventions and releases`, not `Commit Conventions And Releases`).
-- Use straight quotes (`'` and `"`) instead of curly quotes.
-
-## Communication and anti-AI tone
-
-When communicating with users, drafting pull request descriptions, or writing reviews:
-
-- **Zero sycophancy**: Never open with conversational pleasantries, validation, or filler (`Certainly!`, `Great idea!`, `I'd be glad to help`). Start directly with the factual answer or action taken.
-- **No concluding platitudes**: Do not add polite sign-offs (`Let me know if you need anything else!`, `Hope this helps!`). Conclude when the technical point is made.
-- **Banned AI vocabulary**: Avoid inflated adjectives and AI hallmarks:
-  - Do not use: `crucial`, `robust`, `comprehensive`, `seamlessly`, `vital`, `testament`, `delve`, `meticulously`, `pivotal`, `game-changer`, `plethora`, `tapestry`, `leverage`.
-- **Formatting and punctuation**:
-  - Headings must use sentence case, not Title Case.
-  - Do not use em dashes (`—`) as decorative pauses or conversational asides; use hyphens, commas, or parentheses.
-  - Avoid repetitive bold-colon list structures (`- **Item**: explanation`) when normal sentences or tables are cleaner.
-- **File and symbol references**: Link all file paths with clickable `file:///` markdown links and use backticks for types, functions, and identifiers.
+- Keep prose plain and factual without AI buzzwords (`crucial`, `robust`, `comprehensive`, `seamlessly`, `vital`, `testament`, `delve`, `meticulously`, `pivotal`, `game-changer`, `plethora`, `tapestry`, `leverage`).
+- Use sentence case for headings, straight quotes (`'` and `"`), and hyphens or parentheses instead of em dashes.
+- Validate Markdown files with `goosemarklint` (`fmt` and `check`).
+- Link files with clickable `file:///` links and format code identifiers in backticks.

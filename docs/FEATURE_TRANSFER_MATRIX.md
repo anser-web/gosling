@@ -1,6 +1,8 @@
 # WebAssembly implementation feature transfer matrix
 
-Comparative architectural analysis of WebAssembly virtual machines (Wasm3, WAMR, Wazero, Wasmtime, Gosling) and feature transfer roadmap for the Goose-native Gosling runtime.
+Comparative architectural analysis of WebAssembly virtual machines (Wasm3, WAMR,
+Wazero, Wasmtime, Gosling) and feature transfer roadmap for the Goose-native
+Gosling runtime.
 
 ## 1. Executive overview
 
@@ -51,39 +53,54 @@ Comparative architectural analysis of WebAssembly virtual machines (Wasm3, WAMR,
 
 ## 3. High-value features to transfer into Gosling
 
-Based on codebase analysis of Wasm3, WAMR, and Wazero, the following architectural patterns are selected for transfer into Gosling.
+Based on codebase analysis of Wasm3, WAMR, and Wazero, the following
+architectural patterns are selected for transfer into Gosling.
 
 ### 3.1 Direct-threaded meta-code and virtual register slots (from Wasm3)
 
-**Problem in standard stack interpreters**:
-In a pure stack interpreter, an instruction like `i32.add` must pop two items from the operand stack, compute the sum, and push the result back. This produces 3 memory loads/stores, index updates, and bounds checks for every arithmetic operation.
+**Problem in standard stack interpreters**: In a pure stack interpreter, an
+instruction like `i32.add` must pop two items from the operand stack, compute
+the sum, and push the result back. This produces 3 memory loads/stores, index
+updates, and bounds checks for every arithmetic operation.
 
-**Wasm3 approach**:
-Wasm3 compiles Wasm stack bytecode into an array of function pointers (or computed goto labels) followed by immediate arguments representing operand stack slot offsets:
+**Wasm3 approach**: Wasm3 compiles Wasm stack bytecode into an array of function
+pointers (or computed goto labels) followed by immediate arguments representing
+operand stack slot offsets:
 
 ```c
 // Wasm3 metacode instruction layout:
 // [Opcode Pointer] [Slot Destination] [Slot Left] [Slot Right]
 ```
 
-When compiling, Wasm3 tracks stack height statically and replaces stack push/pop sequences with virtual register slot references.
+When compiling, Wasm3 tracks stack height statically and replaces stack push/pop
+sequences with virtual register slot references.
 
 **Transfer strategy for Gosling**:
-1. Keep the zero-allocation invariant: the metacode buffer is allocated once per module or function in a fixed pool.
-2. In the decoding/validation pass, translate Wasm stack bytecodes into a flat array of 32-bit token words:
-   * Upper 8 bits: Internal opcode ID.
-   * Lower 24 bits: Packed source and destination slot indices (`dst: u8, src1: u8, src2: u8`).
-3. In the execution loop, operands are indexed directly from `vm.vs.slots[dst] = vm.vs.slots[src1] + vm.vs.slots[src2]`, bypassing all stack pointer adjustments.
+
+1. Keep the zero-allocation invariant: the metacode buffer is allocated once per
+   module or function in a fixed pool.
+2. In the decoding/validation pass, translate Wasm stack bytecodes into a flat
+   array of 32-bit token words:
+   - Upper 8 bits: Internal opcode ID.
+   - Lower 24 bits: Packed source and destination slot indices
+     (`dst: u8, src1: u8, src2: u8`).
+3. In the execution loop, operands are indexed directly from
+   `vm.vs.slots[dst] = vm.vs.slots[src1] + vm.vs.slots[src2]`, bypassing all
+   stack pointer adjustments.
 
 ### 3.2 Non-recursive call stack model (from WAMR & Wasm3)
 
-**Problem**:
-Gosling's initial execution engine relied on Goose `recursive fn execute_function`. This creates two major issues:
-* Host call stack overflow when guest Wasm code contains deep recursion.
-* Inability to suspend execution at a host call boundary without unwinding or using stackful fibers.
+**Problem**: Gosling's initial execution engine relied on Goose
+`recursive fn execute_function`. This creates two major issues:
+
+- Host call stack overflow when guest Wasm code contains deep recursion.
+- Inability to suspend execution at a host call boundary without unwinding or
+  using stackful fibers.
 
 **Transfer strategy for Gosling**:
+
 1. Flatten call frames into an explicit pool-backed `CallStack` structure:
+
    ```goose
    type Frame = struct {
        func_idx: u32,
@@ -92,62 +109,90 @@ Gosling's initial execution engine relied on Goose `recursive fn execute_functio
        local_count: u32
    };
    ```
-2. Replace `OP_CALL` recursive invocation with pushing a `Frame` onto `vm.cs.frames` and updating `frame.pc`.
+
+2. Replace `OP_CALL` recursive invocation with pushing a `Frame` onto
+   `vm.cs.frames` and updating `frame.pc`.
+
 3. Replace `OP_RETURN` with popping the frame and restoring the caller's PC.
-4. This directly unlocks coroutine suspension (`coro fn`) because the entire execution context is an ordinary Goose struct.
+
+4. This directly unlocks coroutine suspension (`coro fn`) because the entire
+   execution context is an ordinary Goose struct.
 
 ### 3.3 Hardware-assisted bounds checking with guard pages (from WAMR & Wasmtime)
 
-**Problem**:
-Every linear memory access (`i32.load`, `i64.store`, etc.) currently performs:
+**Problem**: Every linear memory access (`i32.load`, `i64.store`, etc.) now
+does:
+
 ```goose
 if offset + 4 > vm.memory.size {
     return TrapCode.OutOfBoundsMemory;
 }
 ```
+
 This adds branching overhead on every single memory access in guest code.
 
 **Transfer strategy for Gosling**:
-1. On 64-bit host systems (Windows x86_64, Linux amd64, AArch64), linear memory can be reserved with 4 GB of virtual address space plus 2 MB of guard pages using `VirtualAlloc(MEM_RESERVE)` or `mmap(PROT_NONE)`.
+
+1. On 64-bit host systems (Windows x86_64, Linux amd64, AArch64), linear memory
+   can be reserved with 4 GB of virtual address space plus 2 MB of guard pages
+   using `VirtualAlloc(MEM_RESERVE)` or `mmap(PROT_NONE)`.
 2. Committed pages match the current Wasm page count (`memory.grow`).
-3. Out-of-bounds accesses trigger hardware memory protection faults (Structured Exception Handling on Windows, `SIGSEGV` on Linux), caught by Gosling's native boundary handler and translated directly to `TrapCode.OutOfBoundsMemory`.
-4. Software bounds check branches are completely eliminated from the interpreter hot path for 32-bit offsets.
+3. Out-of-bounds accesses trigger hardware memory protection faults (Structured
+   Exception Handling on Windows, `SIGSEGV` on Linux), caught by Gosling's
+   native boundary handler and translated directly to
+   `TrapCode.OutOfBoundsMemory`.
+4. Software bounds check branches are completely eliminated from the interpreter
+   hot path for 32-bit offsets.
 
 ### 3.4 W3C Stack-Switching continuations (from Wasm3 experimental branch)
 
-**Wasm3 approach**:
-Wasm3 implements `M3Continuation` holding captured native frames, safepoint indices, and bound arguments.
+**Wasm3 approach**: Wasm3 implements `M3Continuation` holding captured native
+frames, safepoint indices, and bound arguments.
 
 **Transfer strategy for Gosling**:
-1. Gosling avoids native C frame capture entirely because Gosling's execution engine is stackless.
-2. A Wasm continuation in Gosling is simply a saved index into the pre-allocated coroutine pool.
-3. `suspend` stores the current PC and stack base into the continuation descriptor and yields a `WasmWait.Continuation` event.
+
+1. Gosling avoids native C frame capture entirely because Gosling's execution
+   engine is stackless.
+2. A Wasm continuation in Gosling is a saved index into the pre-allocated
+   coroutine pool.
+3. `suspend` stores the current PC and stack base into the continuation
+   descriptor and yields a `WasmWait.Continuation` event.
 4. `resume` restores the descriptor and continues the switch loop.
 
 ### 3.5 Fast WASI layer with async poll integration (from Wasm3 and Wazero)
 
 **Transfer strategy for Gosling**:
+
 1. WASI Preview 1 system calls are divided into two categories:
-   * **Synchronous metadata calls**: `fd_seek`, `fd_tell`, `environ_get`, `clock_time_get` execute synchronously with zero yield overhead.
-   * **Asynchronous I/O calls**: `fd_read`, `fd_write`, `poll_oneoff`, `sock_recv`, `sock_send` yield `WasmWait.IoPoll` to the host reactor when the underlying non-blocking socket returns `EAGAIN` / `WSAEWOULDBLOCK`.
-2. This allows WASI guest applications (compiled from Rust or C) to achieve millions of concurrent network connections inside `goose-wing` without modification.
+   - **Synchronous metadata calls**: `fd_seek`, `fd_tell`, `environ_get`,
+     `clock_time_get` execute synchronously with zero yield overhead.
+   - **Asynchronous I/O calls**: `fd_read`, `fd_write`, `poll_oneoff`,
+     `sock_recv`, `sock_send` yield `WasmWait.IoPoll` to the host reactor when
+     the underlying non-blocking socket returns `EAGAIN` / `WSAEWOULDBLOCK`.
+2. This allows WASI guest applications (compiled from Rust or C) to achieve
+   millions of concurrent network connections inside `goose-wing` without
+   modification.
 
 ## 4. Architectural patterns explicitly rejected
 
-To preserve Goose engineering invariants and zero-allocation performance, the following patterns from other runtimes are rejected:
+To preserve Goose engineering invariants and zero-allocation performance, the
+following patterns from other runtimes are rejected:
 
-1. **Stackful fibers (Wasmtime)**:
-   * *Reason*: Allocating 1-8 MB virtual stacks per task contradicts Goose's stack model (§2.1-§2.3), wastes address space, and requires non-portable assembly context switches.
-2. **Heavy JIT compilation (Cranelift / LLVM)**:
-   * *Reason*: High compilation latency, large memory footprint, and incompatibility with embedded or security-hardened environments requiring `W^X` memory protection.
-3. **Bytecode rewriting (Binaryen Asyncify)**:
-   * *Reason*: Code bloat, overhead on all call paths, and loss of deterministic execution timing.
-4. **WASI Preview 2 / Component Model**:
-   * *Reason*: Canonical ABI adds multiple layers of marshalling, string copying, and dynamic type descriptors. Gosling preserves raw binary slice interoperability.
+1. Stackful fibers (Wasmtime): allocating 1-8 MB virtual stacks per task
+   contradicts Goose's stack model (§2.1-§2.3), wastes address space, and
+   requires non-portable assembly context switches.
+2. Heavy JIT compilation (Cranelift / LLVM): high compilation latency, large
+   memory footprint, and incompatibility with embedded or security-hardened
+   environments requiring `W^X` memory protection.
+3. Bytecode rewriting (Binaryen Asyncify): code bloat, overhead on all call
+   paths, and loss of deterministic execution timing.
+4. WASI Preview 2 / Component Model: Canonical ABI adds multiple layers of
+   marshalling, string copying, and dynamic type descriptors. Gosling preserves
+   raw binary slice interoperability.
 
 ## 5. Implementation phases
 
-```
+```text
 Phase 1: Conformance & Call Stack Flattening
 - Remove recursive fn in interpreter
 - Implement pool-backed CallStack (cs) and ValueStack (vs)

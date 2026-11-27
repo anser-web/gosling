@@ -1,18 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lemon4ksan
 
-// Example demonstrating zero-allocation WebAssembly execution in Goose:
-// Compiles an iterative factorial function in WebAssembly bytecode, instantiates
-// the Gosling virtual machine, and computes factorials.
+// Example demonstrating sandboxed WebAssembly execution in Goose:
+// Parses an iterative factorial Wasm module, instantiates a Gosling sandbox,
+// and computes factorials 1..10.
 import std;
-import core from "..";
 import gosling from "..";
 
 fn main() {
     print("=== Gosling WebAssembly Runtime Factorial Example ===\n");
 
-    // Handcrafted Wasm module binary:
-    // Exports "factorial(n: i32) -> i32"
     let wasm_bytes: u8[..128] = [
         // Magic & Version (\0asm, version 1)
         0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00,
@@ -50,17 +47,17 @@ fn main() {
         0x0B,             // end function
     ];
 
-    let mod, err = gosling::parse_module(wasm_bytes[..]);
+    var mod = gosling::Module { .. };
+    let err = gosling::parse_module(mod, wasm_bytes[..]);
     guard err == gosling::WasmError.Ok else {
-        print("Failed to parse module: ");
-        print(gosling::wasm_error_name(err));
-        print("\n");
+        print("Failed to parse module: ", gosling::wasm_error_name(err), "\n");
         return;
     }
 
-    var inst, inst_err = gosling::instantiate(mod);
+    var inst = gosling::Instance { .. };
+    let inst_err = gosling::instantiate(inst, mod);
     guard inst_err == gosling::TrapCode.None else {
-        print("Failed to instantiate module!\n");
+        print("Failed to instantiate module: ", gosling::trap_code_name(inst_err), "\n");
         return;
     }
 
@@ -69,21 +66,13 @@ fn main() {
 
     for n in 1..11 {
         let args: gosling::Val[1] = [gosling::val_i32(n as! i32)];
-        let results, call_err = gosling::call(inst, "factorial", args[..]);
+        let results, call_err = gosling::call(inst, mod, "factorial", args[..]);
         guard call_err == gosling::TrapCode.None else {
-            print("Execution trapped!\n");
+            print("Execution trapped: ", gosling::trap_code_name(call_err), "\n");
             return;
         }
 
         let ans = gosling::as_i32(results[0]);
-        var out_buf: u8[..32] = [];
-        core::format_i64_dec(n, out_buf);
-        out_buf.push('!');
-        out_buf.push(' ');
-        out_buf.push('=');
-        out_buf.push(' ');
-        core::format_i64_dec(ans, out_buf);
-        out_buf.push('\n');
-        print(out_buf[..]);
+        print(n, "! = ", ans, "\n");
     }
 }
