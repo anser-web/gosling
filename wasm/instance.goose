@@ -17,6 +17,15 @@ import .state;
 import .interp_cold;
 import .exec;
 
+// Optional host-provided import overrides for memory/table limits and deferred `start` execution.
+struct HostImportOverrides {
+    mem_limits:  Limits = Limits { .. },
+    tbl0_limits: Limits = Limits { .. },
+    has_mem:     bool   = false,
+    has_tbl0:    bool   = false,
+    run_start:   bool   = true,
+}
+
 // Instantiates a validated `Module` into `inst` under `limits`, binding values for imported globals
 // in module import order (missing entries fall back to zero-initialized defaults).
 // Preserves host-configured `inst.wasi` stdin/args/env/rng settings while clearing prior outputs.
@@ -24,7 +33,8 @@ fn instantiate_with_globals(
     inst:           Instance&,
     mod:            const Module&,
     import_globals: const Val[:],
-    limits:         SandboxLimits = SandboxLimits { .. },
+    limits:         SandboxLimits       = SandboxLimits { .. },
+    overrides:      HostImportOverrides = HostImportOverrides { .. },
 ) -> TrapCode {
     guard mod.validated else { return TrapCode.InvalidCodeBody; }
 
@@ -42,7 +52,11 @@ fn instantiate_with_globals(
     inst.vs.max_cap = max(limits.max_value_stack, 1);
 
     if mod.memories.len > 0 {
-        let m = mod.memories[0].limits;
+        let m = if mod.import_mem_cnt > 0 && overrides.has_mem {
+            overrides.mem_limits
+        } else {
+            mod.memories[0].limits
+        };
         guard init_memory(inst.mem, m.min, m.max, m.has_max, limits.max_memory_pages) else {
             return TrapCode.MemoryOutOfBounds;
         }
@@ -53,8 +67,13 @@ fn instantiate_with_globals(
     if mod.tables.len > 0 {
         for ti in mod.tables.len {
             let t = mod.tables[ti];
+            let tl = if ti == 0 && mod.import_table_cnt > 0 && overrides.has_tbl0 {
+                overrides.tbl0_limits
+            } else {
+                t.limits
+            };
             guard inst_init_table(
-                inst, ti as! u32, t.elem_type, t.limits.min, t.limits.max, t.limits.has_max, limits.max_table_elements,
+                inst, ti as! u32, t.elem_type, tl.min, tl.max, tl.has_max, limits.max_table_elements,
             ) else {
                 return TrapCode.TableOutOfBounds;
             }
@@ -131,7 +150,7 @@ fn instantiate_with_globals(
         }
     }
 
-    if mod.start_func_idx >= 0 {
+    if overrides.run_start && mod.start_func_idx >= 0 {
         let trap_s = execute_ir_entry(inst, mod, mod.start_func_idx as! u32);
         guard trap_s == TrapCode.None else { return trap_s; }
     }

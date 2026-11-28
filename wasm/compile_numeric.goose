@@ -16,7 +16,7 @@ import .ir_builder;
 fn compile_i32_binop(mod: Module&, st: CompState&, op: u8) -> WasmError {
     let a, b, ok = pop2_typed(st, ValType.I32, ValType.I32);
     guard ok else { return WasmError.TypeValidationFailed; }
-    if cur_unreach(st) {
+    if cur_dead(st) {
         guard push_vslot(st, VSlot { kind: VK_TEMP, vt: ValType.I32, .. }) else { return WasmError.ValidationFailed; }
         return WasmError.Ok;
     }
@@ -124,7 +124,7 @@ fn compile_i32_binop(mod: Module&, st: CompState&, op: u8) -> WasmError {
 fn compile_i32_cmp(mod: Module&, st: CompState&, op: u8) -> WasmError {
     let a, b, ok = pop2_typed(st, ValType.I32, ValType.I32);
     guard ok else { return WasmError.TypeValidationFailed; }
-    if cur_unreach(st) {
+    if cur_dead(st) {
         guard push_vslot(st, VSlot { kind: VK_TEMP, vt: ValType.I32, .. }) else { return WasmError.ValidationFailed; }
         return WasmError.Ok;
     }
@@ -188,7 +188,7 @@ fn compile_i32_cmp(mod: Module&, st: CompState&, op: u8) -> WasmError {
 fn compile_i64_binop(mod: Module&, st: CompState&, op: u8) -> WasmError {
     let a, b, ok = pop2_typed(st, ValType.I64, ValType.I64);
     guard ok else { return WasmError.TypeValidationFailed; }
-    if cur_unreach(st) {
+    if cur_dead(st) {
         guard push_vslot(st, VSlot { kind: VK_TEMP, vt: ValType.I64, .. }) else { return WasmError.ValidationFailed; }
         return WasmError.Ok;
     }
@@ -244,7 +244,7 @@ fn compile_i64_binop(mod: Module&, st: CompState&, op: u8) -> WasmError {
 fn compile_f64_cmp(mod: Module&, st: CompState&, op: u8) -> WasmError {
     let a, b, ok = pop2_typed(st, ValType.F64, ValType.F64);
     guard ok else { return WasmError.TypeValidationFailed; }
-    if cur_unreach(st) {
+    if cur_dead(st) {
         guard push_vslot(st, VSlot { kind: VK_TEMP, vt: ValType.I32, .. }) else { return WasmError.ValidationFailed; }
         return WasmError.Ok;
     }
@@ -280,7 +280,7 @@ fn compile_f64_cmp(mod: Module&, st: CompState&, op: u8) -> WasmError {
 fn compile_f64_binop(mod: Module&, st: CompState&, op: u8) -> WasmError {
     let a, b, ok = pop2_typed(st, ValType.F64, ValType.F64);
     guard ok else { return WasmError.TypeValidationFailed; }
-    if cur_unreach(st) {
+    if cur_dead(st) {
         guard push_vslot(st, VSlot { kind: VK_TEMP, vt: ValType.F64, .. }) else { return WasmError.ValidationFailed; }
         return WasmError.Ok;
     }
@@ -351,7 +351,7 @@ fn compile_conv_op(mod: Module&, st: CompState&, op: u8) -> WasmError {
     };
     let a, ok = pop_typed(st, in_vt);
     guard ok else { return WasmError.TypeValidationFailed; }
-    if cur_unreach(st) {
+    if cur_dead(st) {
         guard push_vslot(st, VSlot { kind: VK_TEMP, vt: out_vt, .. }) else { return WasmError.ValidationFailed; }
         return WasmError.Ok;
     }

@@ -45,6 +45,7 @@ struct CompCtrl {
     has_single_res: bool    = false,
     has_else:       bool    = false,
     unreachable:    bool    = false,
+    dead:           bool    = false,
     fixup_head:     i32     = -1,
 }
 
@@ -74,6 +75,7 @@ root struct CompState {
     vstack:            VSlot[>..<]    = [],
     ctrl:              CompCtrl[>..<] = [],
     fixups:            JumpFixup[>..] = [],
+    br_depths:         u32[>..]       = [],
 }
 
 fn reset_comp_state(
@@ -105,6 +107,7 @@ fn reset_comp_state(
     if st.vstack.len > 0 { st.vstack.clear(); }
     if st.ctrl.len > 0 { st.ctrl.clear(); }
     if st.fixups.len > 0 { st.fixups.clear(); }
+    if st.br_depths.len > 0 { st.br_depths.clear(); }
 }
 
 // Resolves local `li`'s `ValType` in O(1) via inline 64-slot cache, falling back to `local_decls`.
@@ -194,6 +197,12 @@ checkfree inline fn cur_unreach(st: const CompState&) -> bool {
     return st.ctrl[st.ctrl.len - 1].unreachable;
 }
 
+checkfree inline fn cur_dead(st: const CompState&) -> bool {
+    guard st.ctrl.len > 0 else { return false; }
+    let cf = st.ctrl[st.ctrl.len - 1];
+    return cf.dead || cf.unreachable;
+}
+
 checkfree inline fn cur_base_depth(st: const CompState&) -> i64 {
     guard st.ctrl.len > 0 else { return 0; }
     return st.ctrl[st.ctrl.len - 1].base_depth;
@@ -260,7 +269,7 @@ fn add_const64(mod: Module&, val: u64) -> u32 {
 }
 
 inline fn emit_ir(mod: Module&, st: CompState&, ins: IrInstr) -> i64 {
-    if cur_unreach(st) { return -1; }
+    if cur_dead(st) { return -1; }
     let idx = mod.ir.len;
     mod.ir.push(ins);
     clear_peephole(st);
@@ -268,7 +277,7 @@ inline fn emit_ir(mod: Module&, st: CompState&, ins: IrInstr) -> i64 {
 }
 
 inline fn emit_dst_ir(mod: Module&, st: CompState&, ins: IrInstr, is_cmp: bool = false) -> i64 {
-    if cur_unreach(st) { return -1; }
+    if cur_dead(st) { return -1; }
     let idx = mod.ir.len;
     mod.ir.push(ins);
     touch_reg(st, ins.r0);
@@ -344,7 +353,7 @@ fn finish_fused(mod: Module&, st: CompState&, ins: IrInstr, vt: ValType) -> Wasm
 }
 
 fn emit_move_to(mod: Module&, st: CompState&, dst: u8, v: VSlot) {
-    if cur_unreach(st) { return; }
+    if cur_dead(st) { return; }
     touch_reg(st, dst);
     if (v.kind == VK_TEMP || v.kind == VK_LOCAL) && v.reg == dst { return; }
     match v.kind {
@@ -370,7 +379,7 @@ fn emit_move_to(mod: Module&, st: CompState&, dst: u8, v: VSlot) {
 }
 
 fn ensure_in_reg(mod: Module&, st: CompState&, v: VSlot, depth: i64) -> u8 {
-    if cur_unreach(st) { return 0; }
+    if cur_dead(st) { return 0; }
     if v.kind == VK_LOCAL || v.kind == VK_TEMP { return v.reg; }
     let slot = home_slot(st, depth);
     emit_move_to(mod, st, slot, v);
@@ -390,7 +399,7 @@ fn emit_unary_op(
     guard ok else { return WasmError.TypeValidationFailed; }
     let depth = st.vstack.len;
     let r_a = ensure_in_reg(mod, st, a, depth);
-    let dst = if cur_unreach(st) { 0 } else { home_slot(st, depth) };
+    let dst = if cur_dead(st) { 0 } else { home_slot(st, depth) };
     return emit_push(mod, st, IrInstr { op: op, r0: dst, r1: r_a, imm: imm, .. }, out_vt, is_cmp);
 }
 
@@ -409,7 +418,7 @@ fn emit_binary_op(
     let depth = st.vstack.len;
     let r_a = ensure_in_reg(mod, st, a, depth);
     let r_b = ensure_in_reg(mod, st, b, depth + 1);
-    let dst = if cur_unreach(st) { 0 } else { home_slot(st, depth) };
+    let dst = if cur_dead(st) { 0 } else { home_slot(st, depth) };
     return emit_push(mod, st, IrInstr { op: op, r0: dst, r1: r_a, r2: r_b, imm: imm }, out_vt, is_cmp);
 }
 
@@ -418,7 +427,7 @@ fn emit_bulk3(mod: Module&, st: CompState&, imm: u32, t1: ValType = ValType.I32,
     let src_v, ok2 = pop_typed(st, t2);
     let dst_v, ok3 = pop_typed(st, t1);
     guard ok1 && ok2 && ok3 else { return WasmError.TypeValidationFailed; }
-    if !cur_unreach(st) {
+    if !cur_dead(st) {
         let base_d = st.vstack.len;
         let r_dst = ensure_in_reg(mod, st, dst_v, base_d);
         let r_src = ensure_in_reg(mod, st, src_v, base_d + 1);
@@ -504,8 +513,14 @@ fn preserve_all_locals(mod: Module&, st: CompState&, limit: i64) -> bool {
 }
 
 // Materializes top `count` entries of `vstack` into `home_slot(target_base + 0..count-1)`.
-fn materialize_range_to_base(mod: Module&, st: CompState&, target_base: i64, count: i64) -> bool {
-    if cur_unreach(st) { return true; }
+fn materialize_range_to_base(
+    mod:          Module&,
+    st:           CompState&,
+    target_base:  i64,
+    count:        i64,
+    mutate_stack: bool = true,
+) -> bool {
+    if cur_dead(st) { return true; }
     let vlen = st.vstack.len;
     guard count >= 0 && vlen >= count else { return false; }
     let src_start = vlen - count;
@@ -517,7 +532,9 @@ fn materialize_range_to_base(mod: Module&, st: CompState&, target_base: i64, cou
             let v = st.vstack[idx];
             if !(v.kind == VK_TEMP && v.reg == dst) {
                 emit_move_to(mod, st, dst, v);
-                st.vstack[idx] = VSlot { kind: VK_TEMP, vt: v.vt, reg: dst, .. };
+                if mutate_stack {
+                    st.vstack[idx] = VSlot { kind: VK_TEMP, vt: v.vt, reg: dst, .. };
+                }
             }
         }
         return true;
@@ -563,7 +580,7 @@ fn patch_fixups(mod: Module&, st: CompState&, ctrl_idx: i64, target_pc: u32) {
 }
 
 fn emit_return_epilogue(mod: Module&, st: CompState&, res_count: i64, fuel: u8) -> bool {
-    if cur_unreach(st) { return true; }
+    if cur_dead(st) { return true; }
     let vlen = st.vstack.len;
     guard res_count >= 0 && vlen >= res_count else { return false; }
     if res_count == 0 {
@@ -610,10 +627,10 @@ fn push_call_results(mod: const Module&, st: CompState&, ft: FuncType, call_base
     let rs_i: i64 = ft.result_start;
     let r_end = rs_i + ft.result_len;
     guard rs_i >= 0 && rs_i <= r_end && r_end <= mod.type_vals.len else { return WasmError.ValidationFailed; }
-    let unreach = cur_unreach(st);
+    let dead = cur_dead(st);
     for vt, j in mod.type_vals[rs_i..r_end] {
-        let r_slot = if unreach { 0 } else { call_base + (j as! u8) };
-        if !unreach { touch_reg(st, r_slot); }
+        let r_slot = if dead { 0 } else { call_base + (j as! u8) };
+        if !dead { touch_reg(st, r_slot); }
         guard push_vslot(st, VSlot { kind: VK_TEMP, vt: vt, reg: r_slot, .. }) else {
             return WasmError.ValidationFailed;
         }

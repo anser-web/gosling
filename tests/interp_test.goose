@@ -50,6 +50,7 @@ fn add_test_data(mod: gosling::Module&, payload: const u8[:], is_passive: bool) 
         is_passive: is_passive,
         ..
     });
+    mod.data_count = mod.data_segments.len;
 }
 
 fn test_value_and_control_stacks(t: lit::T&) {

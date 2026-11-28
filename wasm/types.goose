@@ -37,22 +37,23 @@ fn parse_val_type(byte_val: u8) -> ValType, bool {
 
 // Configurable resource ceilings enforced at module parse and sandbox execution time.
 struct SandboxLimits {
-    max_memory_pages:   u32  = 256,      // 16 MiB default (up to 65536 = 4 GiB)
-    max_table_elements: u32  = 4096,
-    max_types:          u32  = 4096,
-    max_functions:      u32  = 16384,
-    max_imports:        u32  = 512,
-    max_exports:        u32  = 4096,
-    max_globals:        u32  = 4096,
-    max_data_segments:  u32  = 4096,
-    max_elem_segments:  u32  = 1024,
-    max_locals_per_fn:  u32  = 4096,
-    max_call_depth:     i64  = 1024,
-    max_value_stack:    i64  = 16384,
-    max_control_depth:  i64  = 1024,
-    max_total_locals:   i64  = 32768,
-    initial_fuel:       u64  = 10000000, // 10M instructions default
-    enable_fuel:        bool = true,
+    max_memory_pages:     u32  = 256,    // 16 MiB default (up to 65536 = 4 GiB)
+    max_table_elements:   u32  = 4096,
+    max_types:            u32  = 4096,
+    max_functions:        u32  = 16384,
+    max_imports:          u32  = 512,
+    max_exports:          u32  = 4096,
+    max_globals:          u32  = 4096,
+    max_data_segments:    u32  = 4096,
+    max_elem_segments:    u32  = 1024,
+    max_locals_per_fn:    u32  = 4096,
+    max_br_table_targets: u32  = 65536,
+    max_call_depth:       i64  = 1024,
+    max_value_stack:      i64  = 16384,
+    max_control_depth:    i64  = 1024,
+    max_total_locals:     i64  = 32768,
+    initial_fuel:         u64  = 10000000, // 10M instructions default
+    enable_fuel:          bool = true,
 }
 
 struct Limits {

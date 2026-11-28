@@ -295,11 +295,15 @@ struct IrInstr {
     r2:  u8   = 0,
 }
 
-// Compact activation record for the flat register-machine call stack.
+// Compact 12-byte activation record for the flat register-machine call stack.
+// Explicit 3-byte padding matches C `gosling_jit_frame` (`sizeof == 12`) and JIT `rbp * 12` stride.
 struct FastCallFrame {
     return_pc: u32 = 0,
     prev_fp:   u32 = 0,
     ret_slot:  u8  = 0,
+    pad0:      u8  = 0,
+    pad1:      u8  = 0,
+    pad2:      u8  = 0,
 }
 
 // Jump table descriptor for `br_table` referencing a contiguous span in `Module.br_targets`.
