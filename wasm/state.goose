@@ -490,7 +490,7 @@ inline fn charge_fuel(fuel: u64&, cost: u8, fuel_on: bool) -> bool {
     return true;
 }
 
-fn ensure_reg_capacity(inst: Instance&, mod: const Module&, logical_needed: i64, frame_base: i64) -> TrapCode {
+inline fn ensure_reg_capacity(inst: Instance&, mod: const Module&, logical_needed: i64, frame_base: i64) -> TrapCode {
     let max_regs = inst.limits.max_total_locals + inst.limits.max_value_stack;
     guard logical_needed <= max_regs else { return TrapCode.ValueStackExhausted; }
     let req_len = max(logical_needed, frame_base + MAX_FRAME_SLOTS + 8);

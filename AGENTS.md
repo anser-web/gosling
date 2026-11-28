@@ -99,18 +99,25 @@ a new data structure, run `python tools/goose_evolve.py analyze` (or
    fixed structs (`for x in xs` instead of `for &x in xs`, `=` instead of `.=`)?
 5. **Single-pass fusion**: Can two passes over the same slice be merged into
    one pass with intrusive `u32` fixups and `defer`-based rollback?
+6. **Avoid `root struct` ABI explosion**: Goose expands every field of a
+   `root struct&` parameter into separate C function arguments (e.g. `Module&`
+   passes 42 pointers on the stack). Never pass a large `root struct&` into
+   hot non-inline helpers; pass narrow slices, a plain `struct` slice view
+   (1 pointer), or convert scratch containers into plain `struct` with at most
+   one trailing `T[>..]` field.
 
 ### Anti-pattern -> Goose-Native pattern catalog
 
 | C/Rust/Go default | Goose-Native replacement |
 | :--- | :--- |
+| Passing `root struct&` to hot non-inline fn | Pass narrow slices, plain `struct` view (1 ptr), or `inline fn` wrapper |
 | Linear scan over 4-8 cache slots | `u8` bitmasks (`valid`/`dirty`/`pinned`) + `ctz()` + `u8[256]` slot map |
 | 30-100 arm `match` predicate on `enum` | Static `u64[4]` bitset LUT (`(LUT[tag >> 6] >> (tag & 63)) & 1`) |
-| Local `var tmp: T[>..] = []` in fn | Stack `var tmp: T[..N] = []` or reused `root struct` scratch field |
+| Local `var tmp: T[>..] = []` in fn | Stack `var tmp: T[..N] = []` or intrusive fixups in output `imm` slots |
 | Graph/list with pointers or handles | `root struct` SoA arrays + `u32` intrusive index chains |
 | `while i < s.len` or `u64` loop index | `for &x, i in s` / `i64` index + entry `guard` + `checkfree fn` |
 | Runtime closure / function pointer | Compile-time `<T, F>` trailing block or flat `step() -> StepEvent` |
-| Byte-by-byte `buf.push(b)` in hot emitter | Local `u8[..16]` batch / `u64` pack or hoisted slice window |
+| Byte-by-byte `buf.push(b)` in hot emitter | `inline fn` emitters so Goose caches `stk->top`/`hdr->len` per op |
 | Checking bounds inside inner loop | Hoist invariant bound proof before loop (host `guard` or JIT preheader) |
 
 Use the `goose-evolve` skill (`.agents/skills/goose-evolve/SKILL.md`)

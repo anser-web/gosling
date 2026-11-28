@@ -14,6 +14,14 @@ import .ir;
 import .module;
 import .state;
 
+// Reads a 64-bit constant with zero-check `c256` fast path for indices < 256.
+checkfree inline fn interp_const64(c256: const u64[:], consts: const u64[:], idx: u32) -> u64 {
+    let i: i64 = idx;
+    if i < 256 && c256.len == 256 { return c256[idx as! u8]; }
+    guard i >= 0 && i < consts.len else { return 0; }
+    return consts[i];
+}
+
 // Hot register-machine IR loop operating strictly on plain slices and local scalars.
 // Uses a 256-slot active frame slice `fregs` with `u8` register indices so Goose BCE
 // elides 100% of register bounds checks, and overflow-free 1-comparison `i64` memory checks.
@@ -510,12 +518,21 @@ fn run_ir_loop(
                     let c: u64 = ins.r0;
                     if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                     lfuel -= c;
-                    let desc = br_tables[ins.imm];
+                    let bi: i64 = ins.imm;
+                    guard bi >= 0 && bi < br_tables.len else {
+                        pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; }
+                        return TrapCode.InvalidCodeBody, RUN_TRAP;
+                    }
+                    let desc = br_tables[bi];
                     let idx = fregs[ins.r1] as! u32;
                     let st_i:  i64 = desc.start;
                     let idx_i: i64 = idx;
                     let def_i: i64 = desc.default_pc;
                     let slot = if idx < desc.count { st_i + idx_i } else { def_i };
+                    guard slot >= 0 && slot < br_targets.len else {
+                        pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; }
+                        return TrapCode.InvalidCodeBody, RUN_TRAP;
+                    }
                     lpc = br_targets[slot];
                 },
 
@@ -531,7 +548,12 @@ fn run_ir_loop(
                         pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; }
                         return TrapCode.CallStackExhausted, RUN_TRAP;
                     }
-                    let callee = funcs[ins.imm];
+                    let fi: i64 = ins.imm;
+                    guard fi >= 0 && fi < funcs.len else {
+                        pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; }
+                        return TrapCode.InvalidFunctionIndex, RUN_TRAP;
+                    }
+                    let callee = funcs[fi];
                     let r0_i: i64 = ins.r0;
                     let new_fp = cur_fp + r0_i;
                     guard new_fp >= 0 && new_fp <= regs.len - MAX_FRAME_SLOTS else {
@@ -685,7 +707,7 @@ fn run_ir_loop(
                 // ---- Moves, constants, globals, select, references -------------
                 Mov => { fregs[ins.r0] = fregs[ins.r1]; },
                 ConstU32 => { fregs[ins.r0] = ins.imm; },
-                Const64 => { fregs[ins.r0] = consts[ins.imm]; },
+                Const64 => { fregs[ins.r0] = interp_const64(c256, consts, ins.imm); },
                 Select => {
                     let rc = ins.imm as! u8;
                     let c = fregs[rc] as! u32;
@@ -693,8 +715,22 @@ fn run_ir_loop(
                     let v2 = fregs[ins.r2];
                     fregs[ins.r0] = if c != 0 { v1 } else { v2 };
                 },
-                GlobalGet => { fregs[ins.r0] = globals[ins.imm]; },
-                GlobalSet => { globals[ins.imm] = fregs[ins.r1]; },
+                GlobalGet => {
+                    let gi: i64 = ins.imm;
+                    guard gi >= 0 && gi < globals.len else {
+                        pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; }
+                        return TrapCode.InvalidGlobalIndex, RUN_TRAP;
+                    }
+                    fregs[ins.r0] = globals[gi];
+                },
+                GlobalSet => {
+                    let gi: i64 = ins.imm;
+                    guard gi >= 0 && gi < globals.len else {
+                        pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; }
+                        return TrapCode.InvalidGlobalIndex, RUN_TRAP;
+                    }
+                    globals[gi] = fregs[ins.r1];
+                },
                 RefNull => { fregs[ins.r0] = REF_NULL_BITS; },
                 RefIsNull => {
                     let v = fregs[ins.r1] as! u32;
@@ -1022,7 +1058,7 @@ fn run_ir_loop(
                 I64Add => { fregs[ins.r0] = fregs[ins.r1] + fregs[ins.r2]; },
                 I64Sub => { fregs[ins.r0] = fregs[ins.r1] - fregs[ins.r2]; },
                 I64Mul => { fregs[ins.r0] = fregs[ins.r1] * fregs[ins.r2]; },
-                I64MulConst => { fregs[ins.r0] = fregs[ins.r1] * consts[ins.imm]; },
+                I64MulConst => { fregs[ins.r0] = fregs[ins.r1] * interp_const64(c256, consts, ins.imm); },
                 I64XorMulConst => {
                     let ci = ins.imm as! u8;
                     fregs[ins.r0] = (fregs[ins.r1] ^ fregs[ins.r2]) * c256[ci];
@@ -1136,17 +1172,17 @@ fn run_ir_loop(
                 },
                 F64AddConst => {
                     let a = binary::f64_of_bits(fregs[ins.r1]);
-                    let b = binary::f64_of_bits(consts[ins.imm]);
+                    let b = binary::f64_of_bits(interp_const64(c256, consts, ins.imm));
                     fregs[ins.r0] = binary::bits_of_f64(a + b);
                 },
                 F64SubConst => {
                     let a = binary::f64_of_bits(fregs[ins.r1]);
-                    let b = binary::f64_of_bits(consts[ins.imm]);
+                    let b = binary::f64_of_bits(interp_const64(c256, consts, ins.imm));
                     fregs[ins.r0] = binary::bits_of_f64(a - b);
                 },
                 F64MulConst => {
                     let a = binary::f64_of_bits(fregs[ins.r1]);
-                    let b = binary::f64_of_bits(consts[ins.imm]);
+                    let b = binary::f64_of_bits(interp_const64(c256, consts, ins.imm));
                     fregs[ins.r0] = binary::bits_of_f64(a * b);
                 },
                 F64MulAdd => {
@@ -1176,7 +1212,7 @@ fn run_ir_loop(
                 },
                 F64CmpConst => {
                     let a = binary::f64_of_bits(fregs[ins.r1]);
-                    let b = binary::f64_of_bits(consts[ins.imm]);
+                    let b = binary::f64_of_bits(interp_const64(c256, consts, ins.imm));
                     let sub_c: u32 = ins.r2;
                     let r = if sub_c == FCMP_EQ { a == b }
                         else if sub_c == FCMP_NE { a != b }

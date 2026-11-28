@@ -111,12 +111,10 @@ fn dispatch_import_regs(inst: Instance&, mod: const Module&, imp_idx: u32, base:
 
 fn init_ref_locals_for_fn(inst: Instance&, mod: const Module&, fn_body: const FunctionBody&, fp: i64) {
     var cur = fp + fn_body.param_count;
-    let l_start = fn_body.local_start as i64;
-    let l_len = fn_body.local_decl_len as i64;
-    guard l_start >= 0 && l_len >= 0 && l_start <= mod.local_decls.len - l_len else { return; }
-    let decls = mod.local_decls[l_start..l_start + l_len];
-    for g in l_len {
-        let grp = decls[g];
+    let l_start: i64 = fn_body.local_start;
+    let l_end = l_start + fn_body.local_decl_len;
+    guard l_start >= 0 && l_start <= l_end && l_end <= mod.local_decls.len else { return; }
+    for &grp in mod.local_decls[l_start..l_end] {
         let def_bits: u64 = if grp.val_type == ValType.FuncRef || grp.val_type == ValType.ExternRef {
             REF_NULL_BITS
         } else {
@@ -136,20 +134,20 @@ fn init_ref_locals_for_fn(inst: Instance&, mod: const Module&, fn_body: const Fu
 fn init_ext_frame_for_fn(inst: Instance&, mod: const Module&, fn_body: const FunctionBody&, fp: i64) {
     let p_cnt: i64 = fn_body.param_count;
     let ext_base = fp + MAX_FRAME_SLOTS;
-    guard fp >= 0 && ext_base + p_cnt <= inst.regs.len else { return; }
-    for i in p_cnt {
-        inst.regs[ext_base + i] = inst.regs[fp + i];
-        if mod.uses_v128 && ext_base + i < inst.v128_hi.len && fp + i < inst.v128_hi.len {
-            inst.v128_hi[ext_base + i] = inst.v128_hi[fp + i];
-        }
+    let fp_end = fp + p_cnt;
+    let ext_end = ext_base + p_cnt;
+    guard fp >= 0 && fp <= fp_end && fp_end <= inst.regs.len && ext_base >= 0 && ext_base <= ext_end && ext_end <= inst.regs.len else {
+        return;
+    }
+    inst.regs[ext_base..ext_end].move_from(inst.regs[fp..fp_end]);
+    if mod.uses_v128 && fp_end <= inst.v128_hi.len && ext_end <= inst.v128_hi.len {
+        inst.v128_hi[ext_base..ext_end].move_from(inst.v128_hi[fp..fp_end]);
     }
     var cur = ext_base + p_cnt;
-    let l_start = fn_body.local_start as i64;
-    let l_len = fn_body.local_decl_len as i64;
-    guard l_start >= 0 && l_len >= 0 && l_start <= mod.local_decls.len - l_len else { return; }
-    let decls = mod.local_decls[l_start..l_start + l_len];
-    for g in l_len {
-        let grp = decls[g];
+    let l_start: i64 = fn_body.local_start;
+    let l_end = l_start + fn_body.local_decl_len;
+    guard l_start >= 0 && l_start <= l_end && l_end <= mod.local_decls.len else { return; }
+    for &grp in mod.local_decls[l_start..l_end] {
         let def_bits: u64 = if grp.val_type == ValType.FuncRef || grp.val_type == ValType.ExternRef {
             REF_NULL_BITS
         } else {
@@ -229,9 +227,12 @@ fn charge_bulk_fuel(exec: ExecState&, count: u32) -> bool {
 // Executes Wasm 3.0 Wide Arithmetic (`i64.add128`, `i64.sub128`, `i64.mul_wide_s`, `i64.mul_wide_u`).
 fn exec_cold_wide_arith(regs: u64[:], fp: i64, ins: IrInstr) -> TrapCode {
     guard fp >= 0 && fp <= regs.len - MAX_FRAME_SLOTS else { return TrapCode.ValueStackExhausted; }
-    let dst0: i64 = ins.r0;
-    guard dst0 + 1 < MAX_FRAME_SLOTS else { return TrapCode.ValueStackExhausted; }
     let fregs = regs[fp..fp + MAX_FRAME_SLOTS];
+    let dst0: i64 = ins.r0;
+    let dst1 = dst0 + 1;
+    guard fregs.len == MAX_FRAME_SLOTS && dst0 >= 0 && dst0 < fregs.len && dst1 >= 0 && dst1 < fregs.len else {
+        return TrapCode.ValueStackExhausted;
+    }
     let sub = ins.imm >> 16;
 
     if sub == OP_FC_I64_ADD128 || sub == OP_FC_I64_SUB128 {
@@ -243,12 +244,12 @@ fn exec_cold_wide_arith(regs: u64[:], fp: i64, ins: IrInstr) -> TrapCode {
             let lo = a_lo + b_lo;
             let carry: u64 = if lo < a_lo { 1 } else { 0 };
             fregs[dst0] = lo;
-            fregs[dst0 + 1] = a_hi + b_hi + carry;
+            fregs[dst1] = a_hi + b_hi + carry;
         } else {
             let lo = a_lo - b_lo;
             let borrow: u64 = if a_lo < b_lo { 1 } else { 0 };
             fregs[dst0] = lo;
-            fregs[dst0 + 1] = a_hi - b_hi - borrow;
+            fregs[dst1] = a_hi - b_hi - borrow;
         }
         return TrapCode.None;
     }
@@ -258,7 +259,7 @@ fn exec_cold_wide_arith(regs: u64[:], fp: i64, ins: IrInstr) -> TrapCode {
     let lo, hi_u = core::mul_wide_u64(ua, ub);
     if sub == OP_FC_I64_MUL_WIDE_U {
         fregs[dst0] = lo;
-        fregs[dst0 + 1] = hi_u;
+        fregs[dst1] = hi_u;
         return TrapCode.None;
     }
     if sub == OP_FC_I64_MUL_WIDE_S {
@@ -266,7 +267,7 @@ fn exec_cold_wide_arith(regs: u64[:], fp: i64, ins: IrInstr) -> TrapCode {
         if (ua as! i64) < 0 { hi -= ub; }
         if (ub as! i64) < 0 { hi -= ua; }
         fregs[dst0] = lo;
-        fregs[dst0 + 1] = hi;
+        fregs[dst1] = hi;
         return TrapCode.None;
     }
     return TrapCode.UnsupportedOpcode;
@@ -361,14 +362,13 @@ fn exec_cold_bulk(inst: Instance&, mod: const Module&, exec: ExecState&, fp: i64
             else {
                 return TrapCode.TableOutOfBounds;
             }
-            let base:  i64 = (seg.elem_start as i64) + src_offset;
-            let cnt_i: i64 = count;
-            guard base >= 0 && cnt_i >= 0 && base <= mod.elem_funcs.len - cnt_i else {
+            let base: i64 = (seg.elem_start as i64) + src_offset;
+            let end = base + count;
+            guard base >= 0 && base <= end && end <= mod.elem_funcs.len else {
                 return TrapCode.TableOutOfBounds;
             }
-            let ef_slice = mod.elem_funcs[base..base + cnt_i];
-            for i in cnt_i {
-                let t_set = inst_table_set(inst, tbl_idx, dst + (i as! u32), ef_slice[i]);
+            for fn_idx, i in mod.elem_funcs[base..end] {
+                let t_set = inst_table_set(inst, tbl_idx, dst + (i as! u32), fn_idx);
                 guard t_set == TrapCode.None else { return t_set; }
             }
             return TrapCode.None;
@@ -473,9 +473,9 @@ fn enter_tail_callee(
     let cb_i: i64 = call_base;
     if target_func < mod.import_func_count {
         let ii: i64 = target_func;
-        guard ii < mod.import_funcs.len else { return true, fail_exec(exec, TrapCode.InvalidFunctionIndex); }
+        guard ii >= 0 && ii < mod.import_funcs.len else { return true, fail_exec(exec, TrapCode.InvalidFunctionIndex); }
         let ti: i64 = mod.import_funcs[ii].type_idx;
-        guard ti < mod.types.len else { return true, fail_exec(exec, TrapCode.InvalidTypeIndex); }
+        guard ti >= 0 && ti < mod.types.len else { return true, fail_exec(exec, TrapCode.InvalidTypeIndex); }
         let ft = mod.types[ti];
         let p_cnt: i64 = ft.param_len;
         let r_cnt: i64 = ft.result_len;
@@ -568,16 +568,19 @@ fn exec_cold_mem_idx(inst: Instance&, fp: i64, ins: IrInstr) -> TrapCode {
     let f_end = fp + MAX_FRAME_SLOTS;
     guard fp >= 0 && fp <= f_end && f_end <= inst.regs.len else { return TrapCode.ValueStackExhausted; }
     let fregs = inst.regs[fp..f_end];
+    guard fregs.len == MAX_FRAME_SLOTS else { return TrapCode.ValueStackExhausted; }
     let eff = (fregs[ins.r1] as! u32) as u64 + ins.imm;
     if ins.op == IrOp.MemLoadIdx {
         let mem_idx: u32 = ins.r2 >> 6;
         let kind:    u8  = ins.r2 & 0x3F;
         if kind == MEM_KIND_V128_LOAD {
             guard f_end <= inst.v128_hi.len else { return TrapCode.ValueStackExhausted; }
+            let fhi = inst.v128_hi[fp..f_end];
+            guard fhi.len == MAX_FRAME_SLOTS else { return TrapCode.ValueStackExhausted; }
             let lo, hi, tr_v = inst_memory_v128_load(inst, mem_idx, eff);
             guard tr_v == TrapCode.None else { return tr_v; }
             fregs[ins.r0] = lo;
-            inst.v128_hi[fp..f_end][ins.r0] = hi;
+            fhi[ins.r0] = hi;
             return TrapCode.None;
         }
         let v, tr_l = inst_memory_load(inst, mem_idx, kind, eff);
@@ -589,7 +592,9 @@ fn exec_cold_mem_idx(inst: Instance&, fp: i64, ins: IrInstr) -> TrapCode {
     let kind:    u8  = ins.r0 & 0x3F;
     if kind == MEM_KIND_V128_STORE {
         guard f_end <= inst.v128_hi.len else { return TrapCode.ValueStackExhausted; }
-        return inst_memory_v128_store(inst, mem_idx, eff, fregs[ins.r2], inst.v128_hi[fp..f_end][ins.r2]);
+        let fhi = inst.v128_hi[fp..f_end];
+        guard fhi.len == MAX_FRAME_SLOTS else { return TrapCode.ValueStackExhausted; }
+        return inst_memory_v128_store(inst, mem_idx, eff, fregs[ins.r2], fhi[ins.r2]);
     }
     return inst_memory_store(inst, mem_idx, kind, eff, fregs[ins.r2]);
 }

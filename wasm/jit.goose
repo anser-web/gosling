@@ -371,7 +371,7 @@ fn jit_compile_module(jit: JitModule&, mod: const Module&) -> bool {
 
 // Advances a Sans-IO execution cursor using the compiled x86-64 JIT backend
 // (falls back transparently to the interpreter if `!jit.ready`).
-fn jit_step(inst: Instance&, mod: const Module&, jit: const JitModule&, exec: ExecState&) -> StepEvent {
+inline fn jit_step(inst: Instance&, mod: const Module&, jit: const JitModule&, exec: ExecState&) -> StepEvent {
     if !jit.ready || jit.code_base == 0 {
         return step(inst, mod, exec);
     }
