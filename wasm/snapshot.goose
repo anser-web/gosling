@@ -25,6 +25,7 @@ root struct InstanceSnapshot {
     tbl2:           Table         = Table { .. },
     tbl3:           Table         = Table { .. },
     globals:        u64[>..]      = [],
+    globals_hi:     u64[>..]      = [],
     data_dropped:   bool[>..]     = [],
     elem_dropped:   bool[>..]     = [],
     wasi:           WasiContext   = WasiContext { .. },
@@ -97,6 +98,7 @@ fn snapshot_instance(snap: InstanceSnapshot&, inst: const Instance&) -> bool {
     copy_table_state(snap.tbl2, inst.tbl2);
     copy_table_state(snap.tbl3, inst.tbl3);
     copy_u64_arena(snap.globals, inst.globals[..]);
+    copy_u64_arena(snap.globals_hi, inst.globals_hi[..]);
     copy_bool_arena(snap.data_dropped, inst.data_dropped[..]);
     copy_bool_arena(snap.elem_dropped, inst.elem_dropped[..]);
     snap.wasi = inst.wasi;
@@ -121,6 +123,7 @@ fn restore_instance(inst: Instance&, snap: const InstanceSnapshot&) -> bool {
     copy_table_state(inst.tbl2, snap.tbl2);
     copy_table_state(inst.tbl3, snap.tbl3);
     copy_u64_arena(inst.globals, snap.globals[..]);
+    copy_u64_arena(inst.globals_hi, snap.globals_hi[..]);
     copy_bool_arena(inst.data_dropped, snap.data_dropped[..]);
     copy_bool_arena(inst.elem_dropped, snap.elem_dropped[..]);
     inst.wasi = snap.wasi;
@@ -187,6 +190,7 @@ fn fork_instance(
     clamp_table_limit(dst.tbl3, limits.max_table_elements);
 
     copy_u64_arena(dst.globals, src.globals[..]);
+    copy_u64_arena(dst.globals_hi, src.globals_hi[..]);
     copy_bool_arena(dst.data_dropped, src.data_dropped[..]);
     copy_bool_arena(dst.elem_dropped, src.elem_dropped[..]);
     dst.wasi = src.wasi;

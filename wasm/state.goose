@@ -120,6 +120,7 @@ root struct Instance {
     tbl2:            Table              = Table { .. },
     tbl3:            Table              = Table { .. },
     globals:         u64[>..]           = [],
+    globals_hi:      u64[>..]           = [],
     regs:            u64[>..]           = [],
     v128_hi:         u64[>..]           = [],
     fast_frames:     FastCallFrame[>..] = [],

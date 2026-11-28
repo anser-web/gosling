@@ -283,6 +283,15 @@ fn evaluate_constant_expr(data: const u8[:], cursor: i64&) -> Val, i32, bool {
             guard ok_f else { return Val { .. }, -1, false; }
             result = val_funcref(f);
         },
+        0xFD => {
+            let sub_op, ok_s = decode_u32_leb(data, cursor);
+            let p = cursor;
+            guard ok_s && sub_op == 0x0C && p >= 0 && p <= data.len - 16 else { return Val { .. }, -1, false; }
+            let lo = core::read_le_u64(data, p);
+            let hi = core::read_le_u64(data, p + 8);
+            cursor = p + 16;
+            result = Val { kind: ValType.V128, bits: lo, bits_hi: hi };
+        },
         _ => { return Val { .. }, -1, false; },
     }
 

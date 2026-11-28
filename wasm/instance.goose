@@ -93,26 +93,33 @@ fn instantiate_with_globals(
     }
 
     if inst.globals.len > 0 { inst.globals.clear(); }
+    if inst.globals_hi.len > 0 { inst.globals_hi.clear(); }
     var imp_g_pos: i64 = 0;
     for &g in mod.globals {
         var val_bits: u64 = 0;
+        var val_hi:   u64 = 0;
         if g.is_import {
             if imp_g_pos < import_globals.len {
                 let iv = import_globals[imp_g_pos];
                 guard iv.kind == g.global_type.val_type else { return TrapCode.TypeMismatch; }
                 val_bits = iv.bits;
+                val_hi = iv.bits_hi;
                 imp_g_pos += 1;
             } else {
                 val_bits = g.init_val.bits;
+                val_hi = g.init_val.bits_hi;
             }
         } else if g.init_global_idx >= 0 {
             let gi: i64 = g.init_global_idx;
             guard gi >= 0 && gi < inst.globals.len else { return TrapCode.InvalidGlobalIndex; }
             val_bits = inst.globals[gi];
+            if gi < inst.globals_hi.len { val_hi = inst.globals_hi[gi]; }
         } else {
             val_bits = g.init_val.bits;
+            val_hi = g.init_val.bits_hi;
         }
         inst.globals.push(val_bits);
+        if mod.uses_v128 { inst.globals_hi.push(val_hi); }
     }
 
     // Active/declarative segments become dropped after instantiation; passive segments stay live.
@@ -327,7 +334,8 @@ fn get_export_global(inst: const Instance&, mod: const Module&, export_name: con
     let gi: i64 = exp.index;
     guard gi >= 0 && gi < inst.globals.len && gi < mod.globals.len else { return Val { .. }, false; }
     let vt = mod.globals[gi].global_type.val_type;
-    return Val { kind: vt, bits: inst.globals[gi], bits_hi: 0 }, true;
+    let hi = if vt == ValType.V128 && gi < inst.globals_hi.len { inst.globals_hi[gi] } else { 0 };
+    return Val { kind: vt, bits: inst.globals[gi], bits_hi: hi }, true;
 }
 
 // Returns a bounds-checked read-only slice of linear memory 0.

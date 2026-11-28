@@ -643,19 +643,23 @@ fn emit_return_epilogue(
             emit_move_to(ir, const64, st, 0, v);
             let _ = emit_ir(ir, st, IrInstr { op: IrOp.Ret1, r1: 0, r2: fuel, .. });
         } else {
-            emit_move_to(ir, const64, st, 0, v);
-            let _ = emit_ir(ir, st, IrInstr { op: IrOp.Ret0, r2: fuel, .. });
+            let src = home_slot(st, vlen - 1);
+            emit_move_to(ir, const64, st, src, v);
+            let _ = emit_ir(ir, st, IrInstr { op: IrOp.RetV128, r0: 1, r1: src, r2: fuel, .. });
         }
         return true;
     }
     guard res_count <= 255 else { return false; }
     let src_start = vlen - res_count;
+    var has_v128 = false;
     for j in res_count {
         let idx = src_start + j;
         guard idx >= 0 && idx < st.vstack.len else { return false; }
+        if st.vstack[idx].vt == ValType.V128 { has_v128 = true; }
         emit_move_to(ir, const64, st, home_slot(st, idx), st.vstack[idx]);
     }
-    let _ = emit_ir(ir, st, IrInstr { op: IrOp.RetN, r0: res_count as! u8, r1: home_slot(st, src_start), r2: fuel, .. });
+    let ret_op = if has_v128 { IrOp.RetV128 } else { IrOp.RetN };
+    let _ = emit_ir(ir, st, IrInstr { op: ret_op, r0: res_count as! u8, r1: home_slot(st, src_start), r2: fuel, .. });
     return true;
 }
 

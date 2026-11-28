@@ -128,6 +128,35 @@ def inspect_wasm_imports(wasm_path: Path) -> tuple[bool, list[tuple[str, str]]]:
     return has_ext, imports
 
 
+def _encode_v128_val(v: dict, is_expected: bool) -> tuple[str, bool]:
+    lt = v.get("lane_type")
+    vals = v.get("value")
+    if lt is None or vals is None:
+        return ("v128:any", True) if is_expected else ("", False)
+    if not isinstance(vals, list):
+        return "", False
+    if is_expected and any("nan" in str(x) for x in vals):
+        if lt == "f32" and len(vals) == 4:
+            parts = [str(x) if "nan" in str(x) else str(int(str(x)) & 0xFFFFFFFF) for x in vals]
+            return "v128f32:" + ",".join(parts), True
+        if lt == "f64" and len(vals) == 2:
+            parts = [
+                str(x) if "nan" in str(x) else str(int(str(x)) & 0xFFFFFFFFFFFFFFFF) for x in vals
+            ]
+            return "v128f64:" + ",".join(parts), True
+        return "", False
+    width_bits = {"i8": 8, "i16": 16, "i32": 32, "f32": 32, "i64": 64, "f64": 64}.get(lt, 0)
+    if width_bits == 0 or len(vals) * width_bits != 128:
+        return "", False
+    mask = (1 << width_bits) - 1
+    bits128 = 0
+    for i, x in enumerate(vals):
+        bits128 |= (int(str(x)) & mask) << (i * width_bits)
+    lo = bits128 & 0xFFFFFFFFFFFFFFFF
+    hi = (bits128 >> 64) & 0xFFFFFFFFFFFFFFFF
+    return f"v128:{lo},{hi}", True
+
+
 def encode_val(v: dict, is_expected: bool) -> tuple[str, bool]:
     """Encodes a W3C JSON value object into `type:value` for spec_runner.
     Returns (encoded_str, is_supported).
@@ -135,7 +164,7 @@ def encode_val(v: dict, is_expected: bool) -> tuple[str, bool]:
     vt = v.get("type", "")
     raw = v.get("value")
     if vt == "v128":
-        return "", False
+        return _encode_v128_val(v, is_expected)
     if vt in ("i32", "i64"):
         s = str(raw)
         n = int(s)
@@ -356,13 +385,6 @@ def run_suite(
     timeout_sec: int,
 ) -> SuiteStats:
     stats = SuiteStats(suite=suite_label)
-    if json_path.stem.startswith("simd_"):
-        data = json.loads(json_path.read_text(encoding="utf-8"))
-        n = len(data.get("commands", []))
-        stats.skipped += n
-        stats.skip_reasons["simd-proposal"] = n
-        return stats
-
     manifest, line_desc = build_manifest(json_path, suite_label, stats)
     if not manifest:
         return stats

@@ -407,7 +407,13 @@ fn compile_select(mod: Module&, st: CompState&, code: const u8[:], ip: i64&, is_
     let r_v2 = ensure_in_reg(mod.ir, mod.const64, st, v2, base_d + 1);
     let r_c = ensure_in_reg(mod.ir, mod.const64, st, c_v, base_d + 2);
     let dst = home_slot(st, base_d);
-    return emit_push(mod.ir, st, IrInstr { op: IrOp.Select, r0: dst, r1: r_v1, r2: r_v2, imm: r_c }, res_vt);
+    let sel_op = if res_vt == ValType.V128 {
+        mod.uses_v128 = true;
+        IrOp.SelectV128
+    } else {
+        IrOp.Select
+    };
+    return emit_push(mod.ir, st, IrInstr { op: sel_op, r0: dst, r1: r_v1, r2: r_v2, imm: r_c }, res_vt);
 }
 
 fn compile_local_set_tee(
@@ -581,7 +587,13 @@ fn compile_non_ctrl_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&
             guard ok_g && gi < mod.globals.len else { return WasmError.ValidationFailed; }
             let gvt = mod.globals[gi].global_type.val_type;
             let dst = if cur_dead(st) { 0 } else { home_slot(st, st.vstack.len) };
-            return emit_push(mod.ir, st, IrInstr { op: IrOp.GlobalGet, r0: dst, imm: g_idx, .. }, gvt);
+            let gop = if gvt == ValType.V128 {
+                mod.uses_v128 = true;
+                IrOp.GlobalGetV128
+            } else {
+                IrOp.GlobalGet
+            };
+            return emit_push(mod.ir, st, IrInstr { op: gop, r0: dst, imm: g_idx, .. }, gvt);
         },
         OP_GLOBAL_SET => {
             let g_idx, ok_g = decode_u32_leb(code, ip);
@@ -594,7 +606,13 @@ fn compile_non_ctrl_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&
             guard ok else { return WasmError.TypeValidationFailed; }
             if !cur_dead(st) {
                 let r_v = ensure_in_reg(mod.ir, mod.const64, st, val, st.vstack.len);
-                let _ = emit_ir(mod.ir, st, IrInstr { op: IrOp.GlobalSet, r1: r_v, imm: g_idx, .. });
+                let gop = if gvt == ValType.V128 {
+                    mod.uses_v128 = true;
+                    IrOp.GlobalSetV128
+                } else {
+                    IrOp.GlobalSet
+                };
+                let _ = emit_ir(mod.ir, st, IrInstr { op: gop, r1: r_v, imm: g_idx, .. });
             }
             return WasmError.Ok;
         },

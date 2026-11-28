@@ -495,9 +495,39 @@ fn step_exec(
                 let tr_w = exec_cold_wide_arith(inst.regs[..], abs_fp, ins);
                 guard tr_w == TrapCode.None else { return fail_exec(exec, tr_w); }
             },
-            V128Load, V128Store, V128Const, SimdOp, SimdShuffle, SimdBitselect => {
+            V128Load, V128Store, V128Const, SimdMem, SimdOp, SimdShuffle, SimdBitselect,
+            SelectV128, GlobalGetV128, GlobalSetV128 => {
                 let tr_s = exec_cold_simd(inst, mod, abs_fp, ins);
                 guard tr_s == TrapCode.None else { return fail_exec(exec, tr_s); }
+            },
+            RetV128 => {
+                if !charge_fuel(exec.fuel, ins.r2, exec.fuel_on) {
+                    exec.pc -= 1;
+                    inst.fuel_remaining = 0;
+                    return StepEvent { kind: StepKind.OutOfFuel, trap: TrapCode.OutOfFuel, .. };
+                }
+                let cnt: i64 = ins.r0;
+                let src_base = abs_fp + ins.r1;
+                if exec.csp <= 0 {
+                    guard copy_v128_regs(inst, exec.base_fp, src_base, cnt) else {
+                        return fail_exec(exec, TrapCode.ValueStackExhausted);
+                    }
+                    inst.fuel_remaining = exec.fuel;
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Done, .. };
+                }
+                exec.csp -= 1;
+                let fidx = exec.base_csp + exec.csp;
+                guard fidx >= 0 && fidx < inst.fast_frames.len else {
+                    return fail_exec(exec, TrapCode.CallStackExhausted);
+                }
+                let fr = inst.fast_frames[fidx];
+                let dst_base = exec.base_fp + fr.prev_fp + fr.ret_slot;
+                guard copy_v128_regs(inst, dst_base, src_base, cnt) else {
+                    return fail_exec(exec, TrapCode.ValueStackExhausted);
+                }
+                exec.fp = fr.prev_fp;
+                exec.pc = fr.return_pc;
             },
             I32Popcnt, I64Popcnt => {
                 guard abs_fp >= 0 && abs_fp <= f_end && f_end <= inst.regs.len else {
@@ -516,6 +546,26 @@ fn step_exec(
     }
     exec.active = false;
     return StepEvent { kind: StepKind.Done, .. };
+}
+
+fn copy_v128_regs(inst: Instance&, dst_base: i64, src_base: i64, cnt: i64) -> bool {
+    guard cnt >= 0 && src_base >= 0 && dst_base >= 0 else { return false; }
+    let src_end = src_base + cnt;
+    let dst_end = dst_base + cnt;
+    guard src_base <= src_end && src_end <= inst.regs.len && dst_base <= dst_end && dst_end <= inst.regs.len else {
+        return false;
+    }
+    guard src_end <= inst.v128_hi.len && dst_end <= inst.v128_hi.len else { return false; }
+    if cnt > 0 && dst_base != src_base {
+        inst.regs[dst_base..dst_end].move_from(inst.regs[src_base..src_end]);
+        guard src_base >= 0 && src_base <= src_end && src_end <= inst.v128_hi.len
+            && dst_base >= 0 && dst_base <= dst_end && dst_end <= inst.v128_hi.len
+        else {
+            return false;
+        }
+        inst.v128_hi[dst_base..dst_end].move_from(inst.v128_hi[src_base..src_end]);
+    }
+    return true;
 }
 
 // Advances a Sans-IO execution cursor using the register-IR interpreter backend.

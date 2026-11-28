@@ -16,12 +16,16 @@ const EXP_EXACT:    u8 = 0;
 const EXP_NAN_CAN:  u8 = 1;
 const EXP_NAN_ARIT: u8 = 2;
 const EXP_ANY_REF:  u8 = 3;
+const EXP_V128_ANY: u8 = 4;
+const EXP_V128_F32: u8 = 5;
+const EXP_V128_F64: u8 = 6;
 
 struct ExpectedVal {
-    kind:    gosling::ValType = gosling::ValType.I32,
-    mode:    u8               = EXP_EXACT,
-    bits:    u64              = 0,
-    bits_hi: u64              = 0,
+    kind:       gosling::ValType = gosling::ValType.I32,
+    mode:       u8               = EXP_EXACT,
+    bits:       u64              = 0,
+    bits_hi:    u64              = 0,
+    lane_modes: u8[4]            = [0, 0, 0, 0],
 }
 
 fn spec_sandbox_limits() -> gosling::SandboxLimits {
@@ -111,15 +115,98 @@ fn parse_expected_val(spec: const u8[:]) -> ExpectedVal, bool {
         let vt = if ty == "funcref" { gosling::ValType.FuncRef } else { gosling::ValType.ExternRef };
         return ExpectedVal { kind: vt, mode: EXP_ANY_REF, .. }, true;
     }
+    if ty == "v128" && val_s == "any" {
+        return ExpectedVal { kind: gosling::ValType.V128, mode: EXP_V128_ANY, .. }, true;
+    }
+    if ty == "v128f32" {
+        let lanes = split(val_s, ',');
+        guard lanes.len == 4 else { return ExpectedVal { .. }, false; }
+        var ev = ExpectedVal { kind: gosling::ValType.V128, mode: EXP_V128_F32, .. };
+        var lo: u64 = 0;
+        var hi: u64 = 0;
+        for i in 4 {
+            let ls = lanes[i];
+            if ls == "nan:canonical" {
+                ev.lane_modes[i] = EXP_NAN_CAN;
+            } else if ls == "nan:arithmetic" {
+                ev.lane_modes[i] = EXP_NAN_ARIT;
+            } else {
+                let u, ok_u = parse_uint(ls, 10);
+                guard ok_u else { return ExpectedVal { .. }, false; }
+                let u32v: u64 = u & 0xFFFFFFFF;
+                if i < 2 { lo |= u32v << ((i as u64) * 32); } else { hi |= u32v << (((i - 2) as u64) * 32); }
+            }
+        }
+        ev.bits = lo;
+        ev.bits_hi = hi;
+        return ev, true;
+    }
+    if ty == "v128f64" {
+        let lanes = split(val_s, ',');
+        guard lanes.len == 2 else { return ExpectedVal { .. }, false; }
+        var ev = ExpectedVal { kind: gosling::ValType.V128, mode: EXP_V128_F64, .. };
+        for i in 2 {
+            let ls = lanes[i];
+            if ls == "nan:canonical" {
+                ev.lane_modes[i] = EXP_NAN_CAN;
+            } else if ls == "nan:arithmetic" {
+                ev.lane_modes[i] = EXP_NAN_ARIT;
+            } else {
+                let u, ok_u = parse_uint(ls, 10);
+                guard ok_u else { return ExpectedVal { .. }, false; }
+                if i == 0 { ev.bits = u; } else { ev.bits_hi = u; }
+            }
+        }
+        return ev, true;
+    }
     let v, ok_v = parse_val_arg(spec);
     guard ok_v else { return ExpectedVal { .. }, false; }
-    return ExpectedVal { kind: v.kind, mode: EXP_EXACT, bits: v.bits, bits_hi: v.bits_hi }, true;
+    return ExpectedVal { kind: v.kind, mode: EXP_EXACT, bits: v.bits, bits_hi: v.bits_hi, .. }, true;
 }
 
 // W3C WebAssembly Core Spec Section 4.3.3 exact, canonical NaN, arithmetic NaN, and ref checks.
 fn check_val_match(actual: const gosling::Val&, exp: const ExpectedVal&) -> bool {
     guard actual.kind == exp.kind else { return false; }
     if exp.mode == EXP_ANY_REF { return actual.bits != gosling::REF_NULL_BITS; }
+    if exp.mode == EXP_V128_ANY { return true; }
+    if exp.mode == EXP_V128_F32 {
+        for i in 4 {
+            let act_u: u32 = if i < 2 {
+                ((actual.bits >> ((i as u64) * 32)) & 0xFFFFFFFF) as! u32
+            } else {
+                ((actual.bits_hi >> (((i - 2) as u64) * 32)) & 0xFFFFFFFF) as! u32
+            };
+            let lm = exp.lane_modes[i];
+            if lm == EXP_NAN_CAN {
+                guard (act_u & 0x7FFFFFFF) == 0x7FC00000 else { return false; }
+            } else if lm == EXP_NAN_ARIT {
+                guard (act_u & 0x7FC00000) == 0x7FC00000 else { return false; }
+            } else {
+                let exp_u: u32 = if i < 2 {
+                    ((exp.bits >> ((i as u64) * 32)) & 0xFFFFFFFF) as! u32
+                } else {
+                    ((exp.bits_hi >> (((i - 2) as u64) * 32)) & 0xFFFFFFFF) as! u32
+                };
+                guard act_u == exp_u else { return false; }
+            }
+        }
+        return true;
+    }
+    if exp.mode == EXP_V128_F64 {
+        for i in 2 {
+            let act_u: u64 = if i == 0 { actual.bits } else { actual.bits_hi };
+            let lm = exp.lane_modes[i];
+            if lm == EXP_NAN_CAN {
+                guard (act_u & 0x7FFFFFFFFFFFFFFF) == 0x7FF8000000000000 else { return false; }
+            } else if lm == EXP_NAN_ARIT {
+                guard (act_u & 0x7FF8000000000000) == 0x7FF8000000000000 else { return false; }
+            } else {
+                let exp_u: u64 = if i == 0 { exp.bits } else { exp.bits_hi };
+                guard act_u == exp_u else { return false; }
+            }
+        }
+        return true;
+    }
     if exp.mode == EXP_NAN_CAN {
         if exp.kind == gosling::ValType.F32 { return ((actual.bits as! u32) & 0x7FFFFFFF) == 0x7FC00000; }
         return (actual.bits & 0x7FFFFFFFFFFFFFFF) == 0x7FF8000000000000;

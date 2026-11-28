@@ -64,7 +64,9 @@ fn validate_function(mod: Module&, st: CompState&, fn_idx: i64) -> WasmError {
         return WasmError.ValidationFailed;
     }
     for &decl in mod.local_decls[ld_start..ld_end] {
-        if decl.val_type == ValType.FuncRef || decl.val_type == ValType.ExternRef { has_ref = true; }
+        if decl.val_type == ValType.FuncRef || decl.val_type == ValType.ExternRef || decl.val_type == ValType.V128 {
+            has_ref = true;
+        }
         if decl.val_type == ValType.V128 { mod.uses_v128 = true; }
         let take = min(decl.count as i64, st.local_fast.len - fast_i);
         for _ in take {
@@ -186,6 +188,12 @@ fn validate_module(mod: Module&) -> WasmError {
     if mod.br_tables.len > 0 { mod.br_tables.clear(); }
     if mod.br_targets.len > 0 { mod.br_targets.clear(); }
     mod.uses_v128 = false;
+    for &g in mod.globals {
+        if g.global_type.val_type == ValType.V128 { mod.uses_v128 = true; }
+    }
+    for vt in mod.type_vals {
+        if vt == ValType.V128 { mod.uses_v128 = true; }
+    }
 
     var st = CompState { .. };
     for f_idx in mod.funcs.len {
