@@ -11,17 +11,90 @@ import .types;
 import .memory;
 
 // WASI errno codes (WASI Preview 1 specification)
-const WASI_ERRNO_SUCCESS: i32 = 0;
-const WASI_ERRNO_BADF:    i32 = 8;
-const WASI_ERRNO_FAULT:   i32 = 21;
-const WASI_ERRNO_INVAL:   i32 = 28;
-const WASI_ERRNO_IO:      i32 = 29;
-const WASI_ERRNO_NOSYS:   i32 = 52;
-const WASI_ERRNO_SPIPE:   i32 = 70;
+const WASI_ERRNO_SUCCESS:    i32 = 0;
+const WASI_ERRNO_ACCES:      i32 = 2;
+const WASI_ERRNO_BADF:       i32 = 8;
+const WASI_ERRNO_EXIST:      i32 = 20;
+const WASI_ERRNO_FAULT:      i32 = 21;
+const WASI_ERRNO_FBIG:       i32 = 22;
+const WASI_ERRNO_INVAL:      i32 = 28;
+const WASI_ERRNO_IO:         i32 = 29;
+const WASI_ERRNO_ISDIR:      i32 = 31;
+const WASI_ERRNO_NOENT:      i32 = 44;
+const WASI_ERRNO_NOSPC:      i32 = 51;
+const WASI_ERRNO_NOSYS:      i32 = 52;
+const WASI_ERRNO_NOTDIR:     i32 = 54;
+const WASI_ERRNO_PERM:       i32 = 63;
+const WASI_ERRNO_ROFS:       i32 = 69;
+const WASI_ERRNO_SPIPE:      i32 = 70;
+const WASI_ERRNO_NOTCAPABLE: i32 = 76;
 
-const WASI_FILETYPE_CHARACTER_DEVICE: u8  = 2;
-const WASI_RIGHT_FD_READ:             u64 = 0x00000002;
-const WASI_RIGHT_FD_WRITE:            u64 = 0x00000040;
+const WASI_FILETYPE_UNKNOWN:          u8 = 0;
+const WASI_FILETYPE_CHARACTER_DEVICE: u8 = 2;
+const WASI_FILETYPE_DIRECTORY:        u8 = 3;
+const WASI_FILETYPE_REGULAR_FILE:     u8 = 4;
+
+const WASI_RIGHT_FD_READ:           u64 = 0x00000002;
+const WASI_RIGHT_FD_SEEK:           u64 = 0x00000004;
+const WASI_RIGHT_FD_TELL:           u64 = 0x00000020;
+const WASI_RIGHT_FD_WRITE:          u64 = 0x00000040;
+const WASI_RIGHT_PATH_CREATE_FILE:  u64 = 0x00000400;
+const WASI_RIGHT_PATH_OPEN:         u64 = 0x00002000;
+const WASI_RIGHT_FD_READDIR:        u64 = 0x00004000;
+const WASI_RIGHT_PATH_FILESTAT_GET: u64 = 0x00040000;
+const WASI_RIGHT_FD_FILESTAT_GET:   u64 = 0x00200000;
+
+const WASI_OFLAG_CREAT:     u32 = 0x01;
+const WASI_OFLAG_DIRECTORY: u32 = 0x02;
+const WASI_OFLAG_EXCL:      u32 = 0x04;
+const WASI_OFLAG_TRUNC:     u32 = 0x08;
+
+const WASI_WHENCE_SET: i32 = 0;
+const WASI_WHENCE_CUR: i32 = 1;
+const WASI_WHENCE_END: i32 = 2;
+
+const WASI_PREOPENTYPE_DIR: u8  = 0;
+const WASI_VFS_FIRST_FD:    i32 = 3;
+const WASI_VFS_MAX_BYTES:   i64 = 1048576;
+
+struct VfsPreopen {
+    guest_path: u8[..64] = [],
+    fd:         i32      = 0,
+    active:     bool     = false,
+}
+
+struct VfsFile {
+    inode:     u64      = 0,
+    rel_path:  u8[..96] = [],
+    dir_fd:    i32      = 0,
+    data_off:  u32      = 0,
+    data_len:  u32      = 0,
+    data_cap:  u32      = 0,
+    read_only: bool     = true,
+    active:    bool     = false,
+}
+
+struct VfsOpenFd {
+    cursor:   u64  = 0,
+    fd:       i32  = 0,
+    file_idx: i32  = -1,
+    dir_fd:   i32  = -1,
+    is_dir:   bool = false,
+    writable: bool = false,
+    active:   bool = false,
+}
+
+// Sandboxed in-memory WASI virtual filesystem owned explicitly by `Instance`.
+// Zero OS filesystem calls; bounded by `max_bytes` and fixed descriptor tables.
+struct WasiVfs {
+    max_bytes:  i64             = WASI_VFS_MAX_BYTES,
+    next_inode: u64             = 1,
+    preopens:   VfsPreopen[..8] = [],
+    files:      VfsFile[..32]   = [],
+    open_fds:   VfsOpenFd[..32] = [],
+    next_fd:    i32             = WASI_VFS_FIRST_FD,
+    data:       u8[>..]         = [],
+}
 
 struct WasiContext {
     exit_code:         i32          = 0,

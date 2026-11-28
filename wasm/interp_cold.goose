@@ -16,14 +16,15 @@ import .table;
 import .module;
 import .wasi;
 import .state;
+import .vfs;
 
 // Dispatches an imported WASI Preview 1 host function directly from/to register slots.
 fn dispatch_import_regs(inst: Instance&, mod: const Module&, imp_idx: u32, base: i64) -> TrapCode {
     guard imp_idx < mod.import_funcs.len else { return TrapCode.InvalidFunctionIndex; }
     let imp = mod.import_funcs[imp_idx as i64];
     guard imp.module_name[..] == "wasi_snapshot_preview1" else { return TrapCode.HostTrap; }
-    guard base >= 0 && base <= inst.regs.len - 6 else { return TrapCode.ValueStackExhausted; }
-    let r = inst.regs[base..base + 6];
+    guard base >= 0 && base <= inst.regs.len - 9 else { return TrapCode.ValueStackExhausted; }
+    let r = inst.regs[base..base + 9];
 
     let a0 = (r[0] as! u32) as! i32;
     let a1 = (r[1] as! u32) as! i32;
@@ -38,7 +39,49 @@ fn dispatch_import_regs(inst: Instance&, mod: const Module&, imp_idx: u32, base:
         return TrapCode.WasiExit;
     }
     let ret: i32 = if name == "fd_write" {
-        wasi_fd_write(inst.wasi, inst.mem, a0, a1, a2, a3)
+        if a0 >= WASI_VFS_FIRST_FD {
+            wasi_vfs_fd_write(inst.vfs, inst.mem, a0, a1, a2, a3)
+        } else {
+            wasi_fd_write(inst.wasi, inst.mem, a0, a1, a2, a3)
+        }
+    } else if name == "fd_read" {
+        if a0 >= WASI_VFS_FIRST_FD {
+            wasi_vfs_fd_read(inst.vfs, inst.mem, a0, a1, a2, a3)
+        } else {
+            wasi_fd_read(inst.wasi, inst.mem, a0, a1, a2, a3)
+        }
+    } else if name == "fd_seek" {
+        if a0 >= WASI_VFS_FIRST_FD {
+            wasi_vfs_fd_seek(inst.vfs, inst.mem, a0, r[1] as! i64, a2, a3)
+        } else {
+            wasi_fd_seek(a0, r[1] as! i64, a2, a3)
+        }
+    } else if name == "fd_close" {
+        if a0 >= WASI_VFS_FIRST_FD {
+            wasi_vfs_fd_close(inst.vfs, a0)
+        } else {
+            wasi_fd_close(a0)
+        }
+    } else if name == "fd_fdstat_get" {
+        if a0 >= WASI_VFS_FIRST_FD {
+            wasi_vfs_fd_fdstat_get(inst.vfs, inst.mem, a0, a1)
+        } else {
+            wasi_fd_fdstat_get(inst.mem, a0, a1)
+        }
+    } else if name == "fd_prestat_get" {
+        wasi_fd_prestat_get(inst.vfs, inst.mem, a0, a1)
+    } else if name == "fd_prestat_dir_name" {
+        wasi_fd_prestat_dir_name(inst.vfs, inst.mem, a0, a1, a2)
+    } else if name == "path_open" {
+        let a7 = (r[7] as! u32) as! i32;
+        let a8 = (r[8] as! u32) as! i32;
+        wasi_path_open(inst.vfs, inst.mem, a0, a1, a2, a3, a4, r[5], r[6], a7, a8)
+    } else if name == "fd_filestat_get" {
+        wasi_fd_filestat_get(inst.vfs, inst.mem, a0, a1)
+    } else if name == "path_filestat_get" {
+        wasi_path_filestat_get(inst.vfs, inst.mem, a0, a1, a2, a3, a4)
+    } else if name == "fd_readdir" {
+        wasi_fd_readdir(inst.vfs, inst.mem, a0, a1, a2, r[3], a4)
     } else if name == "clock_time_get" {
         wasi_clock_time_get(inst.mem, a0, r[1] as! i64, a2)
     } else if name == "random_get" {
@@ -51,14 +94,6 @@ fn dispatch_import_regs(inst: Instance&, mod: const Module&, imp_idx: u32, base:
         wasi_args_sizes_get(inst.wasi, inst.mem, a0, a1)
     } else if name == "args_get" {
         wasi_args_get(inst.wasi, inst.mem, a0, a1)
-    } else if name == "fd_fdstat_get" {
-        wasi_fd_fdstat_get(inst.mem, a0, a1)
-    } else if name == "fd_read" {
-        wasi_fd_read(inst.wasi, inst.mem, a0, a1, a2, a3)
-    } else if name == "fd_close" {
-        wasi_fd_close(a0)
-    } else if name == "fd_seek" {
-        wasi_fd_seek(a0, r[1] as! i64, a2, a3)
     } else if name == "poll_oneoff" {
         wasi_poll_oneoff(a0, a1, a2, a3)
     } else if name == "sock_recv" {

@@ -123,6 +123,7 @@ root struct Instance {
     elem_dropped:    bool[>..]          = [],
     vs:              ValueStack         = ValueStack { .. },
     wasi:            WasiContext        = WasiContext { .. },
+    vfs:             WasiVfs            = WasiVfs { .. },
     fuel_remaining:  u64                = 0,
     fuel_enabled:    bool               = true,
     is_instantiated: bool               = false,
