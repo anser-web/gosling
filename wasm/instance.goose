@@ -51,17 +51,19 @@ fn instantiate_with_globals(
     if inst.vs.top > 0 { inst.vs.top = 0; }
     inst.vs.max_cap = max(limits.max_value_stack, 1);
 
-    if mod.memories.len > 0 {
-        let m = if mod.import_mem_cnt > 0 && overrides.has_mem {
-            overrides.mem_limits
+    for mi in 4 {
+        if mi < mod.memories.len {
+            let m = if mi == 0 && mod.import_mem_cnt > 0 && overrides.has_mem {
+                overrides.mem_limits
+            } else {
+                mod.memories[mi].limits
+            };
+            guard inst_init_memory(inst, mi as! u32, m.min, m.max, m.has_max, limits.max_memory_pages) else {
+                return TrapCode.MemoryOutOfBounds;
+            }
         } else {
-            mod.memories[0].limits
-        };
-        guard init_memory(inst.mem, m.min, m.max, m.has_max, limits.max_memory_pages) else {
-            return TrapCode.MemoryOutOfBounds;
+            let _ = inst_init_memory(inst, mi as! u32, 0, 0, false, limits.max_memory_pages);
         }
-    } else {
-        let _ = init_memory(inst.mem, 0, 0, false, limits.max_memory_pages);
     }
 
     if mod.tables.len > 0 {
@@ -118,7 +120,7 @@ fn instantiate_with_globals(
             } else {
                 seg.offset
             };
-            let trap_d = memory_init(inst.mem, off, data_segment_slice(mod, seg));
+            let trap_d = inst_memory_init(inst, seg.mem_idx, off, data_segment_slice(mod, seg));
             guard trap_d == TrapCode.None else { return trap_d; }
             inst.data_dropped.push(true);
         } else {
@@ -281,7 +283,7 @@ fn call(
                 guard tr_i == TrapCode.None else { return results, tr_i; }
             },
             MemoryGrow => {
-                let prev = memory_grow(inst.mem, ev.grow_delta);
+                let prev = inst_memory_grow(inst, ev.grow_mem_idx, ev.grow_delta);
                 if ev.grow_dst >= 0 && ev.grow_dst < inst.regs.len {
                     inst.regs[ev.grow_dst] = prev as! u32;
                 }
@@ -300,12 +302,14 @@ fn get_export_global(inst: const Instance&, mod: const Module&, export_name: con
     return Val { kind: vt, bits: inst.globals[exp.index as i64], bits_hi: 0 }, true;
 }
 
-// Returns a bounds-checked read-only slice of linear memory.
+// Returns a bounds-checked read-only slice of linear memory 0.
 fn get_memory_slice(inst: const Instance&, addr: u32, count: u32) -> const u8[:], bool {
-    let a = addr as u64;
-    let c = count as u64;
-    guard check_bounds(inst.mem, a, c) else { return "", false; }
-    return inst.mem.bytes[(a as i64)..((a + c) as i64)], true;
+    return inst_memory_slice(inst, 0, addr, count);
+}
+
+// Returns a bounds-checked read-only slice of linear memory `mem_idx` (0..3).
+fn get_memory_slice_idx(inst: const Instance&, mem_idx: u32, addr: u32, count: u32) -> const u8[:], bool {
+    return inst_memory_slice(inst, mem_idx, addr, count);
 }
 
 fn captured_stdout(inst: const Instance&) -> const u8[:] {

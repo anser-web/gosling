@@ -133,8 +133,10 @@ fn validate_function(mod: Module&, st: CompState&, fn_idx: i64) -> WasmError {
 // Validates module resource limits, section consistency, and compiles every function body to IR.
 fn validate_module(mod: Module&) -> WasmError {
     if mod.data_count >= 0 && mod.data_segments.len != mod.data_count { return WasmError.SectionSizeMismatch; }
-    if mod.memories.len > 0 && mod.memories[0].limits.min > mod.limits.max_memory_pages {
-        return WasmError.MemoryLimitExceeded;
+    for &m in mod.memories {
+        if m.limits.min > mod.limits.max_memory_pages {
+            return WasmError.MemoryLimitExceeded;
+        }
     }
     for &tbl in mod.tables {
         if tbl.limits.min > mod.limits.max_table_elements {

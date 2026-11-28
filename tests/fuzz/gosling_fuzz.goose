@@ -383,6 +383,10 @@ fn main() {
     let _ = gosling::inst_init_table(g_inst, 1, gosling::ValType.ExternRef, 4, 8, true, 128);
     let _ = gosling::inst_init_table(g_inst, 2, gosling::ValType.FuncRef, 4, 8, true, 128);
     let _ = gosling::inst_init_table(g_inst, 3, gosling::ValType.FuncRef, 4, 8, true, 128);
+    let _ = gosling::inst_init_memory(g_inst, 0, 1, 4, true, 4);
+    let _ = gosling::inst_init_memory(g_inst, 1, 1, 4, true, 4);
+    let _ = gosling::inst_init_memory(g_inst, 2, 1, 4, true, 4);
+    let _ = gosling::inst_init_memory(g_inst, 3, 1, 4, true, 4);
     g_inst.v128_hi.resize(512, 0);
     g_inst.regs.resize(1024, 0);
     g_inst.data_dropped.resize(32, false);

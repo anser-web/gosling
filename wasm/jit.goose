@@ -236,7 +236,7 @@ fn jit_call(
                 guard tr_i == TrapCode.None else { return results, tr_i; }
             },
             MemoryGrow => {
-                let prev = memory_grow(inst.mem, ev.grow_delta);
+                let prev = inst_memory_grow(inst, ev.grow_mem_idx, ev.grow_delta);
                 let dst = ev.grow_dst;
                 if dst >= 0 && dst < inst.regs.len {
                     inst.regs[dst] = prev as! u32;

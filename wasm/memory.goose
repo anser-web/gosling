@@ -211,3 +211,74 @@ fn memory_init(mem: Memory&, dst: u32, data_bytes: const u8[:]) -> TrapCode {
     gosling_mem_init(mem.bytes[..], dst, data_bytes, data_bytes.len);
     return TrapCode.None;
 }
+
+const MEM_KIND_V128_LOAD:  u8 = 14;
+const MEM_KIND_V128_STORE: u8 = 9;
+
+fn load_v128(mem: const Memory&, addr: u64) -> u64, u64, TrapCode {
+    guard check_bounds(mem, addr, 16) else { return 0, 0, TrapCode.MemoryOutOfBounds; }
+    let lo = core::read_le_u64(mem.bytes[..], addr as! i64);
+    let hi = core::read_le_u64(mem.bytes[..], (addr + 8) as! i64);
+    return lo, hi, TrapCode.None;
+}
+
+fn store_v128(mem: Memory&, addr: u64, lo: u64, hi: u64) -> TrapCode {
+    guard check_bounds(mem, addr, 16) else { return TrapCode.MemoryOutOfBounds; }
+    core::write_le_u64_at(mem.bytes[..], addr as! i64, lo);
+    core::write_le_u64_at(mem.bytes[..], (addr + 8) as! i64, hi);
+    return TrapCode.None;
+}
+
+// Dispatches scalar load by compact kind `op - OP_I32_LOAD` (0..13) for multi-memory cold paths.
+fn mem_load_by_kind(mem: const Memory&, kind: u8, addr: u64) -> u64, TrapCode {
+    match kind {
+        0, 2, 13 => {
+            let v, tr = load_u32_le(mem, addr);
+            return v, tr;
+        },
+        1, 3 => { return load_u64_le(mem, addr); },
+        4 => {
+            let v, tr = load_i8_s(mem, addr);
+            return v as! u32, tr;
+        },
+        5, 9 => {
+            let v, tr = load_u8(mem, addr);
+            return v, tr;
+        },
+        6 => {
+            let v, tr = load_i16_s(mem, addr);
+            return v as! u32, tr;
+        },
+        7, 11 => {
+            let v, tr = load_u16_le(mem, addr);
+            return v, tr;
+        },
+        8 => {
+            let v, tr = load_i8_s(mem, addr);
+            let s: i64 = v;
+            return s as! u64, tr;
+        },
+        10 => {
+            let v, tr = load_i16_s(mem, addr);
+            let s: i64 = v;
+            return s as! u64, tr;
+        },
+        12 => {
+            let v, tr = load_i32(mem, addr);
+            let s: i64 = v;
+            return s as! u64, tr;
+        },
+        _ => { return 0, TrapCode.UnsupportedOpcode; },
+    }
+}
+
+// Dispatches scalar store by compact kind `op - OP_I32_STORE` (0..8) for multi-memory cold paths.
+fn mem_store_by_kind(mem: Memory&, kind: u8, addr: u64, val: u64) -> TrapCode {
+    return match kind {
+        0, 2, 8 => store_u32_le(mem, addr, val as! u32),
+        1, 3 => store_u64_le(mem, addr, val),
+        4, 6 => store_u8(mem, addr, (val & 0xFF) as! u8),
+        5, 7 => store_u16_le(mem, addr, (val & 0xFFFF) as! u16),
+        _ => TrapCode.UnsupportedOpcode,
+    };
+}

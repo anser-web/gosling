@@ -12,6 +12,7 @@ import .memory;
 import .stack;
 import .module;
 import .state;
+import .simd_exec;
 import .interp_cold;
 import .interp;
 
@@ -47,11 +48,6 @@ fn jit_code_to_trap(code: i32) -> TrapCode {
         8 => TrapCode.InvalidGlobalIndex,
         _ => TrapCode.HostTrap,
     };
-}
-
-inline fn fail_exec(exec: ExecState&, trap: TrapCode) -> StepEvent {
-    exec.active = false;
-    return StepEvent { kind: StepKind.Trap, trap: trap, .. };
 }
 
 // Prepares a resumable Sans-IO execution cursor for `raw_func_idx`.
@@ -189,13 +185,14 @@ fn enter_cold_callee(
     return TrapCode.None;
 }
 
-// Handles cold `CallIndirect`. Returns `(done_stepping, event)`.
+// Handles cold `CallIndirect` (`is_tail == false`) and `ReturnCallIndirect` (`is_tail == true`).
 fn exec_cold_call_indirect(
-    inst:   Instance&,
-    mod:    const Module&,
-    exec:   ExecState&,
-    abs_fp: i64,
-    ins:    IrInstr,
+    inst:    Instance&,
+    mod:     const Module&,
+    exec:    ExecState&,
+    abs_fp:  i64,
+    ins:     IrInstr,
+    is_tail: bool,
 ) -> bool, StepEvent {
     if !charge_fuel(exec.fuel, ins.r2, exec.fuel_on) {
         exec.pc -= 1;
@@ -228,6 +225,9 @@ fn exec_cold_call_indirect(
         return true, fail_exec(exec, TrapCode.IndirectCallTypeMismatch);
     }
 
+    if is_tail {
+        return enter_tail_callee(inst, mod, exec, abs_fp, target_func, ins.r0);
+    }
     if target_func < mod.import_func_count {
         inst.fuel_remaining = exec.fuel;
         return true, StepEvent {
@@ -386,7 +386,20 @@ fn step_exec(
                 };
             },
             CallIndirect => {
-                let stop, ev = exec_cold_call_indirect(inst, mod, exec, abs_fp, ins);
+                let stop, ev = exec_cold_call_indirect(inst, mod, exec, abs_fp, ins, false);
+                if stop { return ev; }
+            },
+            ReturnCall => {
+                if !charge_fuel(exec.fuel, ins.r1, exec.fuel_on) {
+                    exec.pc -= 1;
+                    inst.fuel_remaining = 0;
+                    return StepEvent { kind: StepKind.OutOfFuel, trap: TrapCode.OutOfFuel, .. };
+                }
+                let stop, ev = enter_tail_callee(inst, mod, exec, abs_fp, ins.imm, ins.r0);
+                if stop { return ev; }
+            },
+            ReturnCallIndirect => {
+                let stop, ev = exec_cold_call_indirect(inst, mod, exec, abs_fp, ins, true);
                 if stop { return ev; }
             },
             CallExt => {
@@ -404,21 +417,33 @@ fn step_exec(
                 let tr = exec_cold_ext_local(inst, mod, abs_fp, ins, ins.op == IrOp.LocalSetExt);
                 guard tr == TrapCode.None else { return fail_exec(exec, tr); }
             },
-            MemoryGrow => {
+            MemoryGrow, MemoryGrowIdx => {
                 guard abs_fp >= 0 && abs_fp <= f_end && f_end <= inst.regs.len else {
                     return fail_exec(exec, TrapCode.ValueStackExhausted);
                 }
                 let fregs = inst.regs[abs_fp..f_end];
                 let delta = fregs[ins.r1] as! u32;
+                let mem_idx: u32 = if ins.op == IrOp.MemoryGrowIdx { ins.imm } else { 0 };
                 if exec.intercept_grow {
                     return StepEvent {
-                        kind:       StepKind.MemoryGrow,
-                        grow_delta: delta,
-                        grow_dst:   abs_fp + ins.r0,
+                        kind:         StepKind.MemoryGrow,
+                        grow_delta:   delta,
+                        grow_dst:     abs_fp + ins.r0,
+                        grow_mem_idx: mem_idx,
                         ..
                     };
                 }
-                fregs[ins.r0] = memory_grow(inst.mem, delta) as! u32;
+                fregs[ins.r0] = inst_memory_grow(inst, mem_idx, delta) as! u32;
+            },
+            MemorySizeIdx => {
+                guard abs_fp >= 0 && abs_fp <= f_end && f_end <= inst.regs.len else {
+                    return fail_exec(exec, TrapCode.ValueStackExhausted);
+                }
+                inst.regs[abs_fp..f_end][ins.r0] = inst_memory_size(inst, ins.imm);
+            },
+            MemLoadIdx, MemStoreIdx => {
+                let tr_m = exec_cold_mem_idx(inst, abs_fp, ins);
+                guard tr_m == TrapCode.None else { return fail_exec(exec, tr_m); }
             },
             TableGet => {
                 guard abs_fp >= 0 && abs_fp <= f_end && f_end <= inst.regs.len else {
@@ -446,10 +471,19 @@ fn step_exec(
                 guard tr_c == TrapCode.None else { return fail_exec(exec, tr_c); }
             },
             BulkOp => {
-                let tr_b = exec_cold_bulk(inst, mod, abs_fp, ins);
+                let tr_b = exec_cold_bulk(inst, mod, exec, abs_fp, ins);
+                if tr_b == TrapCode.OutOfFuel {
+                    exec.pc -= 1;
+                    inst.fuel_remaining = 0;
+                    return StepEvent { kind: StepKind.OutOfFuel, trap: TrapCode.OutOfFuel, .. };
+                }
                 guard tr_b == TrapCode.None else { return fail_exec(exec, tr_b); }
             },
-            V128Load, V128Store, V128Const, SimdOp => {
+            WideArith => {
+                let tr_w = exec_cold_wide_arith(inst.regs[..], abs_fp, ins);
+                guard tr_w == TrapCode.None else { return fail_exec(exec, tr_w); }
+            },
+            V128Load, V128Store, V128Const, SimdOp, SimdShuffle, SimdBitselect => {
                 let tr_s = exec_cold_simd(inst, mod, abs_fp, ins);
                 guard tr_s == TrapCode.None else { return fail_exec(exec, tr_s); }
             },
@@ -493,7 +527,7 @@ fn execute_ir_entry(inst: Instance&, mod: const Module&, raw_func_idx: u32) -> T
                 guard tr_i == TrapCode.None else { return tr_i; }
             },
             MemoryGrow => {
-                let prev = memory_grow(inst.mem, ev.grow_delta);
+                let prev = inst_memory_grow(inst, ev.grow_mem_idx, ev.grow_delta);
                 if ev.grow_dst >= 0 && ev.grow_dst < inst.regs.len {
                     inst.regs[ev.grow_dst] = prev as! u32;
                 }

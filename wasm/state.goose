@@ -32,12 +32,13 @@ enum StepKind {
 }
 
 struct StepEvent {
-    kind:       StepKind = StepKind.Done,
-    trap:       TrapCode = TrapCode.None,
-    import_idx: u32      = 0,
-    args_base:  i64      = 0,
-    grow_delta: u32      = 0,
-    grow_dst:   i64      = 0,
+    kind:         StepKind = StepKind.Done,
+    trap:         TrapCode = TrapCode.None,
+    import_idx:   u32      = 0,
+    args_base:    i64      = 0,
+    grow_delta:   u32      = 0,
+    grow_dst:     i64      = 0,
+    grow_mem_idx: u32      = 0,
 }
 
 // Resumable Sans-IO execution cursor. Isolates `base_fp` and `base_csp` for re-entrant calls.
@@ -111,6 +112,9 @@ fn externref_free(t: ExternRefTable&, handle: u32) -> bool {
 root struct Instance {
     limits:          SandboxLimits      = SandboxLimits { .. },
     mem:             Memory             = Memory { .. },
+    mem1:            Memory             = Memory { .. },
+    mem2:            Memory             = Memory { .. },
+    mem3:            Memory             = Memory { .. },
     tbl:             Table              = Table { .. },
     tbl1:            Table              = Table { .. },
     tbl2:            Table              = Table { .. },
@@ -240,6 +244,155 @@ fn inst_table_copy(inst: Instance&, dst_t: u32, src_t: u32, dst: u32, src: u32, 
         guard tr_s == TrapCode.None else { return tr_s; }
     }
     return TrapCode.None;
+}
+
+fn inst_init_memory(
+    inst:           Instance&,
+    mem_idx:        u32,
+    min_pages:      u32,
+    max_pages:      u32,
+    has_max:        bool,
+    hard_max_pages: u32,
+) -> bool {
+    return match mem_idx {
+        0 => init_memory(inst.mem, min_pages, max_pages, has_max, hard_max_pages),
+        1 => init_memory(inst.mem1, min_pages, max_pages, has_max, hard_max_pages),
+        2 => init_memory(inst.mem2, min_pages, max_pages, has_max, hard_max_pages),
+        3 => init_memory(inst.mem3, min_pages, max_pages, has_max, hard_max_pages),
+        _ => false,
+    };
+}
+
+fn inst_memory_size(inst: const Instance&, mem_idx: u32) -> u32 {
+    return match mem_idx {
+        0 => memory_size(inst.mem),
+        1 => memory_size(inst.mem1),
+        2 => memory_size(inst.mem2),
+        3 => memory_size(inst.mem3),
+        _ => 0,
+    };
+}
+
+fn inst_memory_grow(inst: Instance&, mem_idx: u32, delta: u32) -> i32 {
+    return match mem_idx {
+        0 => memory_grow(inst.mem, delta),
+        1 => memory_grow(inst.mem1, delta),
+        2 => memory_grow(inst.mem2, delta),
+        3 => memory_grow(inst.mem3, delta),
+        _ => -1,
+    };
+}
+
+fn inst_memory_check_bounds(inst: const Instance&, mem_idx: u32, off: u64, size: u64) -> bool {
+    return match mem_idx {
+        0 => check_bounds(inst.mem, off, size),
+        1 => check_bounds(inst.mem1, off, size),
+        2 => check_bounds(inst.mem2, off, size),
+        3 => check_bounds(inst.mem3, off, size),
+        _ => false,
+    };
+}
+
+fn inst_memory_fill(inst: Instance&, mem_idx: u32, dst: u32, val: u8, cnt: u32) -> TrapCode {
+    return match mem_idx {
+        0 => memory_fill(inst.mem, dst, val, cnt),
+        1 => memory_fill(inst.mem1, dst, val, cnt),
+        2 => memory_fill(inst.mem2, dst, val, cnt),
+        3 => memory_fill(inst.mem3, dst, val, cnt),
+        _ => TrapCode.InvalidMemoryIndex,
+    };
+}
+
+fn inst_memory_init(inst: Instance&, mem_idx: u32, dst: u32, data_bytes: const u8[:]) -> TrapCode {
+    return match mem_idx {
+        0 => memory_init(inst.mem, dst, data_bytes),
+        1 => memory_init(inst.mem1, dst, data_bytes),
+        2 => memory_init(inst.mem2, dst, data_bytes),
+        3 => memory_init(inst.mem3, dst, data_bytes),
+        _ => TrapCode.InvalidMemoryIndex,
+    };
+}
+
+fn inst_memory_slice(inst: const Instance&, mem_idx: u32, off: u32, cnt: u32) -> const u8[:], bool {
+    let a = off as u64;
+    let c = cnt as u64;
+    guard inst_memory_check_bounds(inst, mem_idx, a, c) else { return "", false; }
+    let s = a as i64;
+    let e = (a + c) as i64;
+    match mem_idx {
+        0 => { return inst.mem.bytes[s..e], true; },
+        1 => { return inst.mem1.bytes[s..e], true; },
+        2 => { return inst.mem2.bytes[s..e], true; },
+        3 => { return inst.mem3.bytes[s..e], true; },
+        _ => { return "", false; },
+    }
+}
+
+fn inst_memory_copy(inst: Instance&, dst_m: u32, src_m: u32, dst: u32, src: u32, cnt: u32) -> TrapCode {
+    if dst_m == src_m {
+        return match dst_m {
+            0 => memory_copy(inst.mem, dst, src, cnt),
+            1 => memory_copy(inst.mem1, dst, src, cnt),
+            2 => memory_copy(inst.mem2, dst, src, cnt),
+            3 => memory_copy(inst.mem3, dst, src, cnt),
+            _ => TrapCode.InvalidMemoryIndex,
+        };
+    }
+    guard inst_memory_check_bounds(inst, dst_m, dst, cnt)
+        && inst_memory_check_bounds(inst, src_m, src, cnt)
+    else {
+        return TrapCode.MemoryOutOfBounds;
+    }
+    guard cnt > 0 else { return TrapCode.None; }
+    let s = src as i64;
+    let e = ((src as u64) + cnt) as i64;
+    return match src_m {
+        0 => inst_memory_init(inst, dst_m, dst, inst.mem.bytes[s..e]),
+        1 => inst_memory_init(inst, dst_m, dst, inst.mem1.bytes[s..e]),
+        2 => inst_memory_init(inst, dst_m, dst, inst.mem2.bytes[s..e]),
+        3 => inst_memory_init(inst, dst_m, dst, inst.mem3.bytes[s..e]),
+        _ => TrapCode.InvalidMemoryIndex,
+    };
+}
+
+fn inst_memory_load(inst: const Instance&, mem_idx: u32, kind: u8, addr: u64) -> u64, TrapCode {
+    match mem_idx {
+        0 => { return mem_load_by_kind(inst.mem, kind, addr); },
+        1 => { return mem_load_by_kind(inst.mem1, kind, addr); },
+        2 => { return mem_load_by_kind(inst.mem2, kind, addr); },
+        3 => { return mem_load_by_kind(inst.mem3, kind, addr); },
+        _ => { return 0, TrapCode.InvalidMemoryIndex; },
+    }
+}
+
+fn inst_memory_store(inst: Instance&, mem_idx: u32, kind: u8, addr: u64, val: u64) -> TrapCode {
+    return match mem_idx {
+        0 => mem_store_by_kind(inst.mem, kind, addr, val),
+        1 => mem_store_by_kind(inst.mem1, kind, addr, val),
+        2 => mem_store_by_kind(inst.mem2, kind, addr, val),
+        3 => mem_store_by_kind(inst.mem3, kind, addr, val),
+        _ => TrapCode.InvalidMemoryIndex,
+    };
+}
+
+fn inst_memory_v128_load(inst: const Instance&, mem_idx: u32, addr: u64) -> u64, u64, TrapCode {
+    match mem_idx {
+        0 => { return load_v128(inst.mem, addr); },
+        1 => { return load_v128(inst.mem1, addr); },
+        2 => { return load_v128(inst.mem2, addr); },
+        3 => { return load_v128(inst.mem3, addr); },
+        _ => { return 0, 0, TrapCode.InvalidMemoryIndex; },
+    }
+}
+
+fn inst_memory_v128_store(inst: Instance&, mem_idx: u32, addr: u64, lo: u64, hi: u64) -> TrapCode {
+    return match mem_idx {
+        0 => store_v128(inst.mem, addr, lo, hi),
+        1 => store_v128(inst.mem1, addr, lo, hi),
+        2 => store_v128(inst.mem2, addr, lo, hi),
+        3 => store_v128(inst.mem3, addr, lo, hi),
+        _ => TrapCode.InvalidMemoryIndex,
+    };
 }
 
 // Truncated-toward-zero signed 32-bit division and remainder (W3C Wasm Section 4.3.2).

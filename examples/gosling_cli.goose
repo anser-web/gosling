@@ -70,7 +70,7 @@ fn run_inspect(path: const u8[:]) {
     if mod.exports.len > 0 {
         print("Exports:\n");
         for &exp, i in mod.exports {
-            print("  [", i, "] ", exp.name[..], " -> ", kind_name(exp.kind), " #", exp.index, "\n");
+            print("  [", i, "] ", gosling::export_name_slice(mod, exp), " -> ", kind_name(exp.kind), " #", exp.index, "\n");
         }
     }
 }

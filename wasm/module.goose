@@ -99,7 +99,7 @@ root struct Module {
     validated:         bool                = false,
     uses_v128:         bool                = false,
     tables:            TableType[..4]      = [],
-    memories:          MemoryType[..1]     = [],
+    memories:          MemoryType[..4]     = [],
     raw_wasm:          u8[>..]             = [],
     types:             FuncType[>..]       = [],
     type_vals:         ValType[>..]        = [],

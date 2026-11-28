@@ -14,163 +14,11 @@ import .module;
 import .ir_builder;
 import .compile_ctrl;
 import .compile_numeric;
-
-fn compile_fc_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> WasmError {
-    let sub_op, ok_so = decode_u32_leb(code, ip);
-    guard ok_so else { return WasmError.ValidationFailed; }
-
-    if sub_op <= OP_FC_I64_TRUNC_SAT_F64_U {
-        let in_vt = if sub_op == OP_FC_I32_TRUNC_SAT_F32_S || sub_op == OP_FC_I32_TRUNC_SAT_F32_U
-            || sub_op == OP_FC_I64_TRUNC_SAT_F32_S || sub_op == OP_FC_I64_TRUNC_SAT_F32_U
-        {
-            ValType.F32
-        } else {
-            ValType.F64
-        };
-        let out_vt = if sub_op <= OP_FC_I32_TRUNC_SAT_F64_U { ValType.I32 } else { ValType.I64 };
-        return emit_unary_op(mod, st, IrOp.ConvCold, in_vt, out_vt, 200 + sub_op);
-    }
-    match sub_op {
-        OP_FC_MEMORY_INIT => {
-            let data_idx, ok_di = decode_u32_leb(code, ip);
-            let p = ip;
-            guard ok_di && p >= 0 && p < code.len && code[p] == 0x00 else { return WasmError.ValidationFailed; }
-            ip = p + 1;
-            guard mod.data_count >= 0 && mod.memories.len > 0 && data_idx < mod.data_segments.len
-                && data_idx <= 0x00FFFFFF
-            else {
-                return WasmError.ValidationFailed;
-            }
-            return emit_bulk3(mod, st, (sub_op << 24) | data_idx);
-        },
-        OP_FC_DATA_DROP => {
-            let data_idx, ok_di = decode_u32_leb(code, ip);
-            guard ok_di && mod.data_count >= 0 && data_idx < mod.data_segments.len && data_idx <= 0x00FFFFFF else {
-                return WasmError.ValidationFailed;
-            }
-            let _ = emit_ir(mod, st, IrInstr { op: IrOp.BulkOp, imm: (sub_op << 24) | data_idx, .. });
-            return WasmError.Ok;
-        },
-        OP_FC_MEMORY_COPY => {
-            let p = ip;
-            guard p >= 0 && p <= code.len - 2 && code[p] == 0x00 && code[p + 1] == 0x00 else {
-                return WasmError.ValidationFailed;
-            }
-            ip = p + 2;
-            guard mod.memories.len > 0 else { return WasmError.ValidationFailed; }
-            return emit_bulk3(mod, st, sub_op << 24);
-        },
-        OP_FC_MEMORY_FILL => {
-            let p = ip;
-            guard p >= 0 && p < code.len && code[p] == 0x00 else { return WasmError.ValidationFailed; }
-            ip = p + 1;
-            guard mod.memories.len > 0 else { return WasmError.ValidationFailed; }
-            return emit_bulk3(mod, st, sub_op << 24);
-        },
-        OP_FC_TABLE_INIT => {
-            let elem_idx, ok_ei = decode_u32_leb(code, ip);
-            let tbl_idx, ok_ti = decode_u32_leb(code, ip);
-            guard ok_ei && ok_ti && elem_idx < mod.elem_segments.len && elem_idx <= 0x000FFFFF
-                && tbl_idx < mod.tables.len
-            else {
-                return WasmError.ValidationFailed;
-            }
-            guard mod.elem_segments[elem_idx as i64].elem_type == mod.tables[tbl_idx as i64].elem_type else {
-                return WasmError.TypeValidationFailed;
-            }
-            return emit_bulk3(mod, st, (sub_op << 24) | ((tbl_idx & 0xF) << 20) | elem_idx);
-        },
-        OP_FC_ELEM_DROP => {
-            let elem_idx, ok_ei = decode_u32_leb(code, ip);
-            guard ok_ei && elem_idx < mod.elem_segments.len && elem_idx <= 0x00FFFFFF else {
-                return WasmError.ValidationFailed;
-            }
-            let _ = emit_ir(mod, st, IrInstr { op: IrOp.BulkOp, imm: (sub_op << 24) | elem_idx, .. });
-            return WasmError.Ok;
-        },
-        OP_FC_TABLE_COPY => {
-            let dst_t, ok_dt = decode_u32_leb(code, ip);
-            let src_t, ok_st = decode_u32_leb(code, ip);
-            let dt_i: i64 = dst_t;
-            let st_i: i64 = src_t;
-            guard ok_dt && ok_st && dt_i < mod.tables.len && st_i < mod.tables.len else {
-                return WasmError.ValidationFailed;
-            }
-            guard mod.tables[dt_i].elem_type == mod.tables[st_i].elem_type else {
-                return WasmError.TypeValidationFailed;
-            }
-            return emit_bulk3(mod, st, (sub_op << 24) | (dst_t << 4) | src_t);
-        },
-        OP_FC_TABLE_GROW, OP_FC_TABLE_SIZE, OP_FC_TABLE_FILL => {
-            let tbl_idx, ok_ti = decode_u32_leb(code, ip);
-            let ti: i64 = tbl_idx;
-            guard ok_ti && ti < mod.tables.len else { return WasmError.ValidationFailed; }
-            let elem_vt = mod.tables[ti].elem_type;
-            if sub_op == OP_FC_TABLE_SIZE {
-                let dst = if cur_dead(st) { 0 } else { home_slot(st, st.vstack.len) };
-                return emit_push(mod, st, IrInstr { op: IrOp.BulkOp, r0: dst, imm: (sub_op << 24) | tbl_idx, .. }, ValType.I32);
-            }
-            if sub_op == OP_FC_TABLE_GROW {
-                return emit_binary_op(mod, st, IrOp.BulkOp, elem_vt, ValType.I32, ValType.I32, (sub_op << 24) | tbl_idx);
-            }
-            return emit_bulk3(mod, st, (sub_op << 24) | tbl_idx, ValType.I32, elem_vt);
-        },
-        _ => { return WasmError.ValidationFailed; },
-    }
-}
-
-fn compile_fd_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> WasmError {
-    let sub_op, ok_so = decode_u32_leb(code, ip);
-    guard ok_so else { return WasmError.ValidationFailed; }
-    mod.uses_v128 = true;
-
-    if sub_op == OP_SIMD_V128_LOAD || sub_op == OP_SIMD_V128_STORE {
-        guard mod.memories.len > 0 else { return WasmError.ValidationFailed; }
-        let align, ok_a = decode_u32_leb(code, ip);
-        let offset, ok_o = decode_u32_leb(code, ip);
-        guard ok_a && ok_o && align <= 4 else { return WasmError.ValidationFailed; }
-        if sub_op == OP_SIMD_V128_LOAD {
-            return emit_unary_op(mod, st, IrOp.V128Load, ValType.I32, ValType.V128, offset);
-        }
-        let base_v, val_v, ok = pop2_typed(st, ValType.I32, ValType.V128);
-        guard ok else { return WasmError.TypeValidationFailed; }
-        if !cur_dead(st) {
-            let base_d = st.vstack.len;
-            let r_base = ensure_in_reg(mod, st, base_v, base_d);
-            let r_val = ensure_in_reg(mod, st, val_v, base_d + 1);
-            let _ = emit_ir(mod, st, IrInstr { op: IrOp.V128Store, r1: r_base, r2: r_val, imm: offset, .. });
-        }
-        return WasmError.Ok;
-    }
-    if sub_op == OP_SIMD_V128_CONST {
-        let p = ip;
-        guard p >= 0 && p <= code.len - 16 else { return WasmError.ValidationFailed; }
-        let lo = core::read_le_u64(code, p);
-        let hi = core::read_le_u64(code, p + 8);
-        ip = p + 16;
-        guard push_vslot(st, VSlot { kind: VK_CONST128, vt: ValType.V128, bits: lo, bits_hi: hi, .. }) else {
-            return WasmError.ValidationFailed;
-        }
-        return WasmError.Ok;
-    }
-    return match sub_op {
-        OP_SIMD_I8X16_SPLAT, OP_SIMD_I16X8_SPLAT, OP_SIMD_I32X4_SPLAT =>
-            emit_unary_op(mod, st, IrOp.SimdOp, ValType.I32, ValType.V128, sub_op),
-        OP_SIMD_I64X2_SPLAT => emit_unary_op(mod, st, IrOp.SimdOp, ValType.I64, ValType.V128, sub_op),
-        OP_SIMD_V128_NOT => emit_unary_op(mod, st, IrOp.SimdOp, ValType.V128, ValType.V128, sub_op),
-        OP_SIMD_I8X16_BITMASK => emit_unary_op(mod, st, IrOp.SimdOp, ValType.V128, ValType.I32, sub_op),
-        OP_SIMD_I8X16_EQ, OP_SIMD_I8X16_NE, OP_SIMD_V128_AND, OP_SIMD_V128_ANDNOT, OP_SIMD_V128_OR, OP_SIMD_V128_XOR,
-        OP_SIMD_I8X16_ADD, OP_SIMD_I8X16_SUB, OP_SIMD_I32X4_ADD, OP_SIMD_I32X4_SUB, OP_SIMD_I64X2_ADD,
-        OP_SIMD_I64X2_SUB => emit_binary_op(mod, st, IrOp.SimdOp, ValType.V128, ValType.V128, ValType.V128, sub_op),
-        _ => WasmError.ValidationFailed,
-    };
-}
+import .compile_simd;
 
 fn compile_memory_op(mod: Module&, st: CompState&, op: u8, code: const u8[:], ip: i64&) -> WasmError {
-    guard mod.memories.len > 0 else { return WasmError.ValidationFailed; }
-    let align, ok_a = decode_u32_leb(code, ip);
-    let offset, ok_o = decode_u32_leb(code, ip);
-    guard ok_a && ok_o && align <= mem_natural_align_log2(op) else { return WasmError.ValidationFailed; }
+    let mem_idx, offset, ok_ma = decode_memarg(mod, code, ip, mem_natural_align_log2(op));
+    guard ok_ma else { return WasmError.ValidationFailed; }
 
     let lidx = st.last_dst_ir;
     if op >= OP_I32_STORE && op <= OP_I64_STORE32 {
@@ -184,6 +32,13 @@ fn compile_memory_op(mod: Module&, st: CompState&, op: u8, code: const u8[:], ip
         guard ok else { return WasmError.TypeValidationFailed; }
         guard !cur_dead(st) else { return WasmError.Ok; }
         let base_d = st.vstack.len;
+        if mem_idx > 0 {
+            let r_base = ensure_in_reg(mod, st, base_v, base_d);
+            let r_val = ensure_in_reg(mod, st, val_v, base_d + 1);
+            let tag = (((mem_idx & 0x3) << 6) | (op - OP_I32_STORE)) as! u8;
+            let _ = emit_ir(mod, st, IrInstr { op: IrOp.MemStoreIdx, r0: tag, r1: r_base, r2: r_val, imm: offset });
+            return WasmError.Ok;
+        }
         let can_fuse_add = offset == 0 && base_v.kind == VK_TEMP && is_last_ir(lidx, mod.ir.len)
             && mod.ir[lidx].op == IrOp.I32AddImm && mod.ir[lidx].r0 == base_v.reg;
         if op == OP_I32_STORE8 && val_v.kind == VK_CONST32 {
@@ -241,6 +96,11 @@ fn compile_memory_op(mod: Module&, st: CompState&, op: u8, code: const u8[:], ip
     }
     let base_d = st.vstack.len;
     let dst = home_slot(st, base_d);
+    if mem_idx > 0 {
+        let r_base = ensure_in_reg(mod, st, base_v, base_d);
+        let tag = (((mem_idx & 0x3) << 6) | (op - OP_I32_LOAD)) as! u8;
+        return emit_push(mod, st, IrInstr { op: IrOp.MemLoadIdx, r0: dst, r1: r_base, r2: tag, imm: offset }, load_vt);
+    }
     if (op == OP_I32_LOAD8_U || op == OP_I32_LOAD || op == OP_F32_LOAD) && offset == 0
         && base_v.kind == VK_TEMP && is_last_ir(lidx, mod.ir.len)
         && mod.ir[lidx].op == IrOp.I32AddImm && mod.ir[lidx].r0 == base_v.reg
@@ -377,6 +237,101 @@ fn compile_call_indirect(mod: Module&, st: CompState&, code: const u8[:], ip: i6
         let _ = emit_ir(mod, st, IrInstr { op: IrOp.CallIndirect, r0: call_base, r1: r_elem, r2: fuel, imm: enc_imm });
     }
     return push_call_results(mod, st, ft, call_base, arg_start);
+}
+
+// Verifies callee's result types exactly match the enclosing function's return signature (`st.ctrl[0]`).
+checkfree fn validate_tail_call_results(mod: const Module&, st: const CompState&, ft: FuncType) -> bool {
+    guard st.ctrl.len > 0 else { return false; }
+    let func_f = st.ctrl[0];
+    let r_cnt: i64 = ft.result_len;
+    guard r_cnt == func_f.results_arity else { return false; }
+    let rs_i: i64 = ft.result_start;
+    let r_end = rs_i + r_cnt;
+    guard rs_i >= 0 && rs_i <= r_end && r_end <= mod.type_vals.len else { return false; }
+    for vt, j in mod.type_vals[rs_i..r_end] {
+        if vt != ctrl_result_vt(mod, func_f, j) { return false; }
+    }
+    return true;
+}
+
+fn compile_return_call(mod: Module&, st: CompState&, target_func: u32) -> WasmError {
+    guard target_func < st.total_funcs else { return WasmError.ValidationFailed; }
+    let type_idx = if target_func < mod.import_func_count {
+        let ii: i64 = target_func;
+        guard ii < mod.import_funcs.len else { return WasmError.ValidationFailed; }
+        mod.import_funcs[ii].type_idx
+    } else {
+        let fi: i64 = target_func - mod.import_func_count;
+        guard fi < mod.funcs.len else { return WasmError.ValidationFailed; }
+        mod.funcs[fi].type_idx
+    };
+    let ti: i64 = type_idx;
+    guard ti < mod.types.len else { return WasmError.ValidationFailed; }
+    let ft = mod.types[ti];
+    guard validate_tail_call_results(mod, st, ft) else { return WasmError.TypeValidationFailed; }
+    var arg_start: i64 = 0;
+    guard pop_call_params(mod, st, ft, arg_start) else { return WasmError.TypeValidationFailed; }
+
+    if !cur_dead(st) {
+        let p_cnt: i64 = ft.param_len;
+        let r_cnt: i64 = ft.result_len;
+        let call_base = home_slot(st, arg_start);
+        let cb_i: i64 = call_base;
+        guard cb_i + max(p_cnt, r_cnt) <= MAX_FRAME_SLOTS else { return WasmError.ValidationFailed; }
+        let arg_end = arg_start + p_cnt;
+        guard arg_start >= 0 && arg_start <= arg_end && arg_end <= st.vstack.len else {
+            return WasmError.ValidationFailed;
+        }
+        for j in p_cnt {
+            emit_move_to(mod, st, call_base + (j as! u8), st.vstack[arg_start + j]);
+        }
+        let fuel = ir_fuel_byte(st.block_ops);
+        st.block_ops = 0;
+        let _ = emit_ir(mod, st, IrInstr { op: IrOp.ReturnCall, r0: call_base, r1: fuel, imm: target_func, .. });
+    }
+    mark_unreachable(st);
+    return WasmError.Ok;
+}
+
+fn compile_return_call_indirect(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> WasmError {
+    let type_idx, ok_ti = decode_u32_leb(code, ip);
+    let tbl_idx, ok_tb = decode_u32_leb(code, ip);
+    let ti: i64 = type_idx;
+    let tb: i64 = tbl_idx;
+    guard ok_ti && ok_tb && ti < mod.types.len && tb < mod.tables.len else {
+        return WasmError.ValidationFailed;
+    }
+    guard mod.tables[tb].elem_type == ValType.FuncRef else { return WasmError.TypeValidationFailed; }
+    let ft = mod.types[ti];
+    guard validate_tail_call_results(mod, st, ft) else { return WasmError.TypeValidationFailed; }
+    let elem_v, ok_e = pop_typed(st, ValType.I32);
+    guard ok_e else { return WasmError.TypeValidationFailed; }
+    var arg_start: i64 = 0;
+    guard pop_call_params(mod, st, ft, arg_start) else { return WasmError.TypeValidationFailed; }
+
+    if !cur_dead(st) {
+        let p_cnt: i64 = ft.param_len;
+        let r_cnt: i64 = ft.result_len;
+        let call_base = home_slot(st, arg_start);
+        let cb_i: i64 = call_base;
+        guard cb_i + max(p_cnt, r_cnt) <= MAX_FRAME_SLOTS else { return WasmError.ValidationFailed; }
+        let r_elem = ensure_in_reg(mod, st, elem_v, st.vstack.len);
+        let arg_end = arg_start + p_cnt;
+        guard arg_start >= 0 && arg_start <= arg_end && arg_end <= st.vstack.len else {
+            return WasmError.ValidationFailed;
+        }
+        for j in p_cnt {
+            emit_move_to(mod, st, call_base + (j as! u8), st.vstack[arg_start + j]);
+        }
+        let fuel = ir_fuel_byte(st.block_ops);
+        st.block_ops = 0;
+        let enc_imm = (tbl_idx << 24) | (type_idx & 0x00FFFFFF);
+        let _ = emit_ir(
+            mod, st, IrInstr { op: IrOp.ReturnCallIndirect, r0: call_base, r1: r_elem, r2: fuel, imm: enc_imm },
+        );
+    }
+    mark_unreachable(st);
+    return WasmError.Ok;
 }
 
 fn compile_select(mod: Module&, st: CompState&, code: const u8[:], ip: i64&, is_typed: bool) -> WasmError {
@@ -554,6 +509,12 @@ fn compile_non_ctrl_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&
             return compile_call(mod, st, f_idx);
         },
         OP_CALL_INDIRECT => { return compile_call_indirect(mod, st, code, ip); },
+        OP_RETURN_CALL => {
+            let f_idx, ok_f = decode_u32_leb(code, ip);
+            guard ok_f && f_idx < st.total_funcs else { return WasmError.ValidationFailed; }
+            return compile_return_call(mod, st, f_idx);
+        },
+        OP_RETURN_CALL_INDIRECT => { return compile_return_call_indirect(mod, st, code, ip); },
         OP_DROP => {
             let _, ok = pop_any(st);
             guard ok else { return WasmError.TypeValidationFailed; }
@@ -616,16 +577,19 @@ fn compile_non_ctrl_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&
             return WasmError.Ok;
         },
         OP_MEMORY_SIZE, OP_MEMORY_GROW => {
-            let p = ip;
-            guard mod.memories.len > 0 && p >= 0 && p < code.len && code[p] == 0x00 else {
-                return WasmError.ValidationFailed;
-            }
-            ip = p + 1;
+            let mem_idx, ok_m = decode_u32_leb(code, ip);
+            guard ok_m && mem_idx < mod.memories.len else { return WasmError.ValidationFailed; }
             if op == OP_MEMORY_SIZE {
                 let dst = if cur_dead(st) { 0 } else { home_slot(st, st.vstack.len) };
-                return emit_push(mod, st, IrInstr { op: IrOp.MemorySize, r0: dst, .. }, ValType.I32);
+                if mem_idx == 0 {
+                    return emit_push(mod, st, IrInstr { op: IrOp.MemorySize, r0: dst, .. }, ValType.I32);
+                }
+                return emit_push(mod, st, IrInstr { op: IrOp.MemorySizeIdx, r0: dst, imm: mem_idx, .. }, ValType.I32);
             }
-            return emit_unary_op(mod, st, IrOp.MemoryGrow, ValType.I32, ValType.I32);
+            if mem_idx == 0 {
+                return emit_unary_op(mod, st, IrOp.MemoryGrow, ValType.I32, ValType.I32);
+            }
+            return emit_unary_op(mod, st, IrOp.MemoryGrowIdx, ValType.I32, ValType.I32, mem_idx);
         },
         OP_I32_CONST, OP_I64_CONST, OP_F32_CONST, OP_F64_CONST, OP_REF_NULL, OP_REF_FUNC => {
             return compile_const_or_ref(mod, st, code, ip, op);

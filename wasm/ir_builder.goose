@@ -229,6 +229,25 @@ fn mem_natural_align_log2(op: u8) -> u32 {
     };
 }
 
+// Decodes a Wasm 3.0 multi-memory memarg (`align_raw`, optional `mem_idx` when bit 6 set, `offset`).
+fn decode_memarg(mod: const Module&, code: const u8[:], ip: i64&, max_align: u32) -> u32, u32, bool {
+    let align_raw, ok_a = decode_u32_leb(code, ip);
+    guard ok_a && align_raw < 128 else { return 0, 0, false; }
+    let has_mem_idx = (align_raw & 0x40) != 0;
+    let align = align_raw & 0x3F;
+    guard align <= max_align else { return 0, 0, false; }
+    var mem_idx: u32 = 0;
+    if has_mem_idx {
+        let mi, ok_m = decode_u32_leb(code, ip);
+        guard ok_m else { return 0, 0, false; }
+        mem_idx = mi;
+    }
+    guard mem_idx < mod.memories.len else { return 0, 0, false; }
+    let offset, ok_o = decode_u32_leb(code, ip);
+    guard ok_o else { return 0, 0, false; }
+    return mem_idx, offset, true;
+}
+
 inline fn ir_fuel_byte(ops: u32) -> u8 {
     return min(max(ops, 1), 255) as! u8;
 }

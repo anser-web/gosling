@@ -13,10 +13,13 @@ import .wasi;
 import .state;
 
 // Reusable caller-owned snapshot of a sandboxed `Instance`.
-// Captures linear memory, all 4 tables, globals, segment drop flags, fuel, WASI, and VFS state.
+// Captures all 4 linear memories, all 4 tables, globals, segment drop flags, fuel, WASI, and VFS state.
 root struct InstanceSnapshot {
     limits:         SandboxLimits = SandboxLimits { .. },
     mem:            Memory        = Memory { .. },
+    mem1:           Memory        = Memory { .. },
+    mem2:           Memory        = Memory { .. },
+    mem3:           Memory        = Memory { .. },
     tbl:            Table         = Table { .. },
     tbl1:           Table         = Table { .. },
     tbl2:           Table         = Table { .. },
@@ -86,6 +89,9 @@ fn snapshot_instance(snap: InstanceSnapshot&, inst: const Instance&) -> bool {
     }
     snap.limits = inst.limits;
     copy_memory_state(snap.mem, inst.mem);
+    copy_memory_state(snap.mem1, inst.mem1);
+    copy_memory_state(snap.mem2, inst.mem2);
+    copy_memory_state(snap.mem3, inst.mem3);
     copy_table_state(snap.tbl, inst.tbl);
     copy_table_state(snap.tbl1, inst.tbl1);
     copy_table_state(snap.tbl2, inst.tbl2);
@@ -107,6 +113,9 @@ fn restore_instance(inst: Instance&, snap: const InstanceSnapshot&) -> bool {
     guard snap.valid else { return false; }
     inst.limits = snap.limits;
     copy_memory_state(inst.mem, snap.mem);
+    copy_memory_state(inst.mem1, snap.mem1);
+    copy_memory_state(inst.mem2, snap.mem2);
+    copy_memory_state(inst.mem3, snap.mem3);
     copy_table_state(inst.tbl, snap.tbl);
     copy_table_state(inst.tbl1, snap.tbl1);
     copy_table_state(inst.tbl2, snap.tbl2);
@@ -129,6 +138,11 @@ fn clamp_table_limit(t: Table&, hard_max: u32) {
     t.max_size = if t.has_max { min(t.max_size, hard_max) } else { hard_max };
 }
 
+fn clamp_memory_limit(m: Memory&, cap_pages: u32) {
+    m.hard_max_pages = cap_pages;
+    m.max_pages = if m.has_max { min(m.max_pages, cap_pages) } else { cap_pages };
+}
+
 // Clones a live pre-initialized `Instance` directly into `dst` under `limits`.
 // Fails closed if `src` is not instantiated or exceeds `limits.max_memory_pages` / `max_table_elements`.
 fn fork_instance(
@@ -138,7 +152,13 @@ fn fork_instance(
 ) -> bool {
     guard src.is_instantiated else { return false; }
     let cap_pages = min(limits.max_memory_pages, WASM_MAX_32BIT_PAGES);
-    guard src.mem.pages <= cap_pages else { return false; }
+    guard src.mem.pages <= cap_pages
+        && src.mem1.pages <= cap_pages
+        && src.mem2.pages <= cap_pages
+        && src.mem3.pages <= cap_pages
+    else {
+        return false;
+    }
     guard src.tbl.size <= limits.max_table_elements
         && src.tbl1.size <= limits.max_table_elements
         && src.tbl2.size <= limits.max_table_elements
@@ -149,8 +169,13 @@ fn fork_instance(
 
     dst.limits = limits;
     copy_memory_state(dst.mem, src.mem);
-    dst.mem.hard_max_pages = cap_pages;
-    dst.mem.max_pages = if dst.mem.has_max { min(dst.mem.max_pages, cap_pages) } else { cap_pages };
+    copy_memory_state(dst.mem1, src.mem1);
+    copy_memory_state(dst.mem2, src.mem2);
+    copy_memory_state(dst.mem3, src.mem3);
+    clamp_memory_limit(dst.mem, cap_pages);
+    clamp_memory_limit(dst.mem1, cap_pages);
+    clamp_memory_limit(dst.mem2, cap_pages);
+    clamp_memory_limit(dst.mem3, cap_pages);
 
     copy_table_state(dst.tbl, src.tbl);
     copy_table_state(dst.tbl1, src.tbl1);

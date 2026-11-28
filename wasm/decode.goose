@@ -48,7 +48,7 @@ fn parse_memory_entry(mod: Module&, data: const u8[:], cursor: i64&) -> WasmErro
     guard limits.min <= 65536 && (!limits.has_max || limits.max <= 65536) else {
         return WasmError.MemoryLimitExceeded;
     }
-    guard mod.memories.len < 1 else { return WasmError.TooManyMemories; }
+    guard mod.memories.len < 4 else { return WasmError.TooManyMemories; }
     mod.memories.push(MemoryType { limits: limits });
     return WasmError.Ok;
 }
