@@ -736,7 +736,7 @@ fn jit_emit_loop_preheader(c: u8[>..]&, rc: RegCache&, plan: JitLoopPlan&) {
     plan.hot_off = c.len;
 }
 
-// Records an out-of-line fuel bailout stub for a promoted loop back-edge.
+// Records an out-of-line fuel bailout or mid-loop exit stub for a promoted inner loop.
 fn jit_record_loop_bail(
     b:         JitBuilder&,
     rc:        const RegCache&,
@@ -745,6 +745,7 @@ fn jit_record_loop_bail(
     target_pc: u32,
     cost:      u8,
     need_res:  bool,
+    is_exit:   bool = false,
 ) {
     guard b.loop_bails.len < b.loop_bails.cap else { return; }
     var lb = JitLoopBail {
@@ -753,9 +754,10 @@ fn jit_record_loop_bail(
         target_pc: target_pc,
         cost:      cost,
         need_res:  need_res,
+        is_exit:   is_exit,
         ..
     };
-    var gm = rc.g_valid & rc.g_pinned & rc.g_dirty;
+    var gm = if is_exit { rc.g_valid & rc.g_dirty } else { rc.g_valid & rc.g_pinned & rc.g_dirty };
     var gc: i64 = 0;
     while gm != 0 && gc < RC_GPR_COUNT {
         let s = ctz(gm);
@@ -767,7 +769,7 @@ fn jit_record_loop_bail(
         gm &= gm - 1;
     }
     lb.g_cnt = gc as! u8;
-    var xm = rc.x_valid & rc.x_pinned & rc.x_dirty;
+    var xm = if is_exit { rc.x_valid & rc.x_dirty } else { rc.x_valid & rc.x_pinned & rc.x_dirty };
     var xc: i64 = 0;
     while xm != 0 && xc < RC_XMM_COUNT {
         let s = ctz(xm);
@@ -783,7 +785,7 @@ fn jit_record_loop_bail(
     b.loop_bails.push(lb);
 }
 
-// Emits out-of-line loop fuel bailout stubs (flushes dirty pinned regs before exiting to epilogue).
+// Emits out-of-line loop fuel bailout and mid-loop exit stubs (flushes dirty regs off the hot path).
 fn jit_emit_loop_bail_stubs(b: JitBuilder&, pc_offsets: u32[>..]&) {
     let c .= b.code;
     for &lb in b.loop_bails {
@@ -800,10 +802,17 @@ fn jit_emit_loop_bail_stubs(b: JitBuilder&, pc_offsets: u32[>..]&) {
                 rc_store_xmm(c, lb.x_vreg[i], rc_xmm_phys(lb.x_slot[i]), (lb.x_is_f64_mask & rc_bit(i)) != 0);
             }
         }
+        let rpc: i64 = lb.resume_pc;
+        if lb.is_exit {
+            if lb.need_res && rpc >= 0 && rpc < pc_offsets.len {
+                pc_offsets[rpc] = c.len as! u32;
+            }
+            jit_emit_fuel_jump(b, lb.cost, lb.resume_pc, lb.target_pc);
+            continue;
+        }
         jit_emit_exit_now(b, lb.resume_pc, JIT_TRAP_FUEL, RUN_TRAP, true);
 
         // For `BrIf*` back-edges where `resume_pc == B` (and `B > L`), emit clean resume trampoline
-        let rpc: i64 = lb.resume_pc;
         if lb.need_res && rpc >= 0 && rpc < pc_offsets.len {
             pc_offsets[rpc] = c.len as! u32;
             jit_emit_fuel_jump(b, lb.cost, lb.resume_pc, lb.target_pc);

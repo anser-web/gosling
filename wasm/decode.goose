@@ -317,7 +317,7 @@ fn parse_start_section(mod: Module&, data: const u8[:]) -> WasmError {
         mod.import_funcs[ii].type_idx
     } else {
         let fi = (idx - mod.import_func_count) as i64;
-        guard fi < mod.funcs.len else { return WasmError.TypeValidationFailed; }
+        guard fi >= 0 && fi < mod.funcs.len else { return WasmError.TypeValidationFailed; }
         mod.funcs[fi].type_idx
     };
     let ti = type_idx as i64;
@@ -377,7 +377,8 @@ fn parse_element_section(mod: Module&, data: const u8[:]) -> WasmError {
             }
         }
         if !seg.is_passive && !seg.is_declarative {
-            guard mod.tables[seg.table_idx as i64].elem_type == seg.elem_type else {
+            let ti: i64 = seg.table_idx;
+            guard ti >= 0 && ti < mod.tables.len && mod.tables[ti].elem_type == seg.elem_type else {
                 return WasmError.TypeValidationFailed;
             }
         }
@@ -559,18 +560,19 @@ fn decode_module(
     var last_rank: i32 = 0;
     var saw_code = false;
 
-    while cursor < raw.len {
+    while cursor >= 0 && cursor < raw.len {
         let sec_id = raw[cursor];
         cursor += 1;
 
         let sec_size, ok_sz = decode_u32_leb(raw, cursor);
-        guard ok_sz && cursor >= 0 && sec_size <= raw.len - cursor else {
+        let sec_abs_off = cursor;
+        let sec_end = sec_abs_off + (sec_size as i64);
+        guard ok_sz && sec_abs_off >= 0 && sec_abs_off <= sec_end && sec_end <= raw.len else {
             return if ok_sz { WasmError.UnexpectedEof } else { WasmError.InvalidLeb128 };
         }
 
-        let sec_abs_off = cursor;
-        let sec_data = raw[cursor..cursor + sec_size];
-        cursor += sec_size;
+        let sec_data = raw[sec_abs_off..sec_end];
+        cursor = sec_end;
 
         if sec_id != 0 {
             guard sec_id <= 12 else { return WasmError.MalformedSectionId; }

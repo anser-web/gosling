@@ -262,10 +262,6 @@ inline fn touch_reg(st: CompState&, reg: u8) {
     if end > st.max_reg { st.max_reg = end; }
 }
 
-inline fn is_last_ir(idx: i64, ir_len: i64) -> bool {
-    return idx >= 0 && idx == ir_len - 1;
-}
-
 inline fn clear_peephole(st: CompState&) {
     st.last_dst_ir = -1;
     st.last_cmp_ir = -1;
@@ -505,11 +501,14 @@ fn preserve_local(ir: IrInstr[>..<]&, const64: u64[>..]&, st: CompState&, local_
     let n = min(limit, st.vstack.len);
     var moved = false;
     for i in n {
+        guard i >= 0 && i < st.vstack.len else { break; }
         let v = st.vstack[i];
         if v.kind == VK_LOCAL && v.reg == local_idx {
             let dst = home_slot(st, i);
             emit_move_to(ir, const64, st, dst, v);
-            st.vstack[i] = VSlot { kind: VK_TEMP, vt: v.vt, reg: dst, .. };
+            if i < st.vstack.len {
+                st.vstack[i] = VSlot { kind: VK_TEMP, vt: v.vt, reg: dst, .. };
+            }
             moved = true;
         }
     }
@@ -521,11 +520,14 @@ fn preserve_all_locals(ir: IrInstr[>..<]&, const64: u64[>..]&, st: CompState&, l
     let n = min(limit, st.vstack.len);
     var moved = false;
     for i in n {
+        guard i >= 0 && i < st.vstack.len else { break; }
         let v = st.vstack[i];
         if v.kind == VK_LOCAL {
             let dst = home_slot(st, i);
             emit_move_to(ir, const64, st, dst, v);
-            st.vstack[i] = VSlot { kind: VK_TEMP, vt: v.vt, reg: dst, .. };
+            if i < st.vstack.len {
+                st.vstack[i] = VSlot { kind: VK_TEMP, vt: v.vt, reg: dst, .. };
+            }
             moved = true;
         }
     }
@@ -548,12 +550,12 @@ fn materialize_range_to_base(
     if src_start == target_base {
         for j in count {
             let idx = src_start + j;
-            guard idx < st.vstack.len else { return false; }
+            guard idx >= 0 && idx < st.vstack.len else { return false; }
             let dst = home_slot(st, target_base + j);
             let v = st.vstack[idx];
             if !(v.kind == VK_TEMP && v.reg == dst) {
                 emit_move_to(ir, const64, st, dst, v);
-                if mutate_stack {
+                if mutate_stack && idx < st.vstack.len {
                     st.vstack[idx] = VSlot { kind: VK_TEMP, vt: v.vt, reg: dst, .. };
                 }
             }
@@ -627,7 +629,7 @@ fn emit_return_epilogue(
     if res_count == 1 {
         let v = st.vstack[vlen - 1];
         let lidx = st.last_dst_ir;
-        if v.kind == VK_TEMP && v.vt != ValType.V128 && is_last_ir(lidx, ir.len)
+        if v.kind == VK_TEMP && v.vt != ValType.V128 && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1
             && ir[lidx].op == IrOp.I32Add && ir[lidx].r0 == v.reg
         {
             let prev = ir[lidx];
@@ -650,7 +652,7 @@ fn emit_return_epilogue(
     let src_start = vlen - res_count;
     for j in res_count {
         let idx = src_start + j;
-        guard idx < st.vstack.len else { return false; }
+        guard idx >= 0 && idx < st.vstack.len else { return false; }
         emit_move_to(ir, const64, st, home_slot(st, idx), st.vstack[idx]);
     }
     let _ = emit_ir(ir, st, IrInstr { op: IrOp.RetN, r0: res_count as! u8, r1: home_slot(st, src_start), r2: fuel, .. });

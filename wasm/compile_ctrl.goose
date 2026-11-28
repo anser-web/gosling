@@ -100,7 +100,7 @@ fn try_fuse_cmp_branch(
     fuel:   u8,
 ) -> i64 {
     let idx = st.last_cmp_ir;
-    guard !cur_dead(st) && cond.kind == VK_TEMP && is_last_ir(idx, ir.len) else { return -1; }
+    guard !cur_dead(st) && cond.kind == VK_TEMP && idx >= 0 && idx < ir.len && idx == ir.len - 1 else { return -1; }
     let prev = ir[idx];
     guard prev.r0 == cond.reg else { return -1; }
 
@@ -133,6 +133,7 @@ fn try_fuse_cmp_branch(
         };
         let super_idx = try_fuse_loop_inc_branch(ir, st, idx, fused_op, r1, r2, target, fuel);
         if super_idx >= 0 { return super_idx; }
+        guard idx < ir.len else { return -1; }
         ir[idx] = IrInstr { op: fused_op, r0: fuel, r1: r1, r2: r2, imm: target };
         clear_peephole(st);
         return idx;
@@ -203,8 +204,8 @@ fn try_fuse_cmp_branch(
 fn compile_branch(mod: Module&, st: CompState&, depth: u32, is_cond: bool) -> WasmError {
     let ctrl_top = st.ctrl.len;
     let d_i: i64 = depth;
-    guard d_i < ctrl_top else { return WasmError.ValidationFailed; }
     let t_idx = ctrl_top - 1 - d_i;
+    guard d_i >= 0 && d_i < ctrl_top && t_idx >= 0 && t_idx < st.ctrl.len else { return WasmError.ValidationFailed; }
     let tf = st.ctrl[t_idx];
     let arity = ctrl_branch_arity(tf);
     let fuel = ir_fuel_byte(st.block_ops);
@@ -264,7 +265,7 @@ fn compile_branch(mod: Module&, st: CompState&, depth: u32, is_cond: bool) -> Wa
         let target_pc = if tf.kind == CTRL_KIND_LOOP { tf.start_pc } else { 0 };
         var br_idx = try_fuse_cmp_branch(mod.ir, st, cond_v, false, target_pc, fuel);
         let tidx = st.last_tee_ir;
-        if br_idx < 0 && cond_v.kind == VK_LOCAL && is_last_ir(tidx, mod.ir.len) {
+        if br_idx < 0 && cond_v.kind == VK_LOCAL && tidx >= 0 && tidx < mod.ir.len && tidx == mod.ir.len - 1 {
             let prev_t = mod.ir[tidx];
             if prev_t.op == IrOp.I32AddImm && prev_t.r0 == cond_v.reg && prev_t.r1 == cond_v.reg
                 && prev_t.imm == 0xFFFFFFFF
@@ -322,14 +323,16 @@ fn compile_br_table(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -
 
     let idx_v, ok_iv = pop_typed(st, ValType.I32);
     guard ok_iv else { return WasmError.TypeValidationFailed; }
-    let def_tf = st.ctrl[ctrl_top - 1 - def_d];
+    let def_ti = ctrl_top - 1 - (def_d as i64);
+    guard def_ti >= 0 && def_ti < st.ctrl.len else { return WasmError.ValidationFailed; }
+    let def_tf = st.ctrl[def_ti];
     let def_arity = ctrl_branch_arity(def_tf);
     guard validate_ctrl_types(mod, st, def_tf, true, false) else { return WasmError.TypeValidationFailed; }
     var scan_ip = depths_ip;
     for _ in depths_len {
         let d, _ = decode_u32_leb(code, scan_ip);
-        let ti = ctrl_top - 1 - d;
-        guard ti >= 0 && ti < ctrl_top else { return WasmError.ValidationFailed; }
+        let ti = ctrl_top - 1 - (d as i64);
+        guard ti >= 0 && ti < st.ctrl.len else { return WasmError.ValidationFailed; }
         let tf = st.ctrl[ti];
         guard ctrl_branch_arity(tf) == def_arity else { return WasmError.TypeValidationFailed; }
         guard validate_ctrl_types(mod, st, tf, true, false) else { return WasmError.TypeValidationFailed; }
@@ -416,7 +419,9 @@ fn compile_block_open(mod: Module&, st: CompState&, code: const u8[:], ip: i64&,
         guard st.vstack.len >= cur_base_depth(st) + pa_i else { return WasmError.TypeValidationFailed; }
         base_d = st.vstack.len - pa_i;
         for j in pa_i {
-            let v = st.vstack[base_d + j];
+            let vj = base_d + j;
+            guard vj >= 0 && vj < st.vstack.len else { return WasmError.TypeValidationFailed; }
+            let v = st.vstack[vj];
             if !v.poly && v.vt != ctrl_param_vt(mod, next_ctrl, j) { return WasmError.TypeValidationFailed; }
         }
         if !dead {
@@ -468,6 +473,7 @@ fn compile_else(mod: Module&, st: CompState&) -> WasmError {
     let f = st.ctrl[cur_idx];
     guard f.kind == CTRL_KIND_IF && !f.has_else else { return WasmError.ValidationFailed; }
     guard validate_ctrl_types(mod, st, f, false, true) else { return WasmError.TypeValidationFailed; }
+    guard cur_idx >= 0 && cur_idx < st.ctrl.len else { return WasmError.ValidationFailed; }
     st.ctrl[cur_idx].has_else = true;
 
     let parent_dead = st.ctrl[cur_idx - 1].dead || st.ctrl[cur_idx - 1].unreachable;
@@ -484,10 +490,12 @@ fn compile_else(mod: Module&, st: CompState&) -> WasmError {
             let end_br = emit_ir(mod.ir, st, IrInstr { op: IrOp.Br, r0: fuel, imm: 0, .. });
             guard add_fixup(mod, st, end_br, cur_idx) else { return WasmError.ValidationFailed; }
         }
-        if f.if_br_idx >= 0 && f.if_br_idx < mod.ir.len {
-            mod.ir[f.if_br_idx].imm = mod.ir.len as! u32;
+        let if_br: i64 = f.if_br_idx;
+        if if_br >= 0 && if_br < mod.ir.len {
+            mod.ir[if_br].imm = mod.ir.len as! u32;
         }
     }
+    guard cur_idx < st.ctrl.len else { return WasmError.ValidationFailed; }
     st.ctrl[cur_idx].unreachable = false;
     st.ctrl[cur_idx].dead = parent_dead;
     let f_bd: i64 = f.base_depth;
@@ -559,8 +567,9 @@ fn compile_end(mod: Module&, st: CompState&, at_eof: bool) -> WasmError, bool {
             }
         }
         let end_pc = mod.ir.len as! u32;
-        if closed.kind == CTRL_KIND_IF && !closed.has_else && closed.if_br_idx >= 0 && closed.if_br_idx < mod.ir.len {
-            mod.ir[closed.if_br_idx].imm = end_pc;
+        let if_br: i64 = closed.if_br_idx;
+        if closed.kind == CTRL_KIND_IF && !closed.has_else && if_br >= 0 && if_br < mod.ir.len {
+            mod.ir[if_br].imm = end_pc;
         }
         patch_fixups(mod, st, cur_idx, end_pc);
     }

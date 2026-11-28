@@ -47,7 +47,7 @@ fn compile_memory_op(
             let _ = emit_ir(ir, st, IrInstr { op: IrOp.MemStoreIdx, r0: tag, r1: r_base, r2: r_val, imm: offset });
             return WasmError.Ok;
         }
-        let can_fuse_add = offset == 0 && base_v.kind == VK_TEMP && is_last_ir(lidx, ir.len)
+        let can_fuse_add = offset == 0 && base_v.kind == VK_TEMP && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1
             && ir[lidx].op == IrOp.I32AddImm && ir[lidx].r0 == base_v.reg;
         if op == OP_I32_STORE8 && val_v.kind == VK_CONST32 {
             if can_fuse_add && lidx >= 0 && lidx < ir.len {
@@ -110,7 +110,7 @@ fn compile_memory_op(
         return emit_push(ir, st, IrInstr { op: IrOp.MemLoadIdx, r0: dst, r1: r_base, r2: tag, imm: offset }, load_vt);
     }
     if (op == OP_I32_LOAD8_U || op == OP_I32_LOAD || op == OP_F32_LOAD) && offset == 0
-        && base_v.kind == VK_TEMP && is_last_ir(lidx, ir.len)
+        && base_v.kind == VK_TEMP && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1
         && ir[lidx].op == IrOp.I32AddImm && ir[lidx].r0 == base_v.reg
     {
         let prev = ir[lidx];
@@ -143,20 +143,26 @@ fn pop_call_params(mod: const Module&, st: CompState&, ft: FuncType, arg_start: 
     let p_end = ps_i + p_cnt;
     guard ps_i >= 0 && ps_i <= p_end && p_end <= mod.type_vals.len else { return false; }
     let pvals = mod.type_vals[ps_i..p_end];
+    guard pvals.len == p_cnt else { return false; }
     if !cur_unreach(st) {
         let base = cur_base_depth(st);
         let vlen = st.vstack.len;
         guard vlen >= base + p_cnt else { return false; }
         let start = vlen - p_cnt;
         guard start >= 0 && start <= vlen else { return false; }
-        for &v, j in st.vstack[start..vlen] {
+        let vslice = st.vstack[start..vlen];
+        guard vslice.len == pvals.len else { return false; }
+        for j in vslice.len {
+            let v = vslice[j];
             if !v.poly && v.vt != pvals[j] { return false; }
         }
         arg_start = start;
         return true;
     }
     for k in p_cnt {
-        let _, ok = pop_typed(st, pvals[p_cnt - 1 - k]);
+        let pidx = p_cnt - 1 - k;
+        guard pidx >= 0 && pidx < pvals.len else { return false; }
+        let _, ok = pop_typed(st, pvals[pidx]);
         guard ok else { return false; }
     }
     arg_start = st.vstack.len;
@@ -167,15 +173,15 @@ fn compile_call(mod: Module&, st: CompState&, target_func: u32) -> WasmError {
     guard target_func < st.total_funcs else { return WasmError.ValidationFailed; }
     let type_idx = if target_func < mod.import_func_count {
         let ii: i64 = target_func;
-        guard ii < mod.import_funcs.len else { return WasmError.ValidationFailed; }
+        guard ii >= 0 && ii < mod.import_funcs.len else { return WasmError.ValidationFailed; }
         mod.import_funcs[ii].type_idx
     } else {
         let fi: i64 = target_func - mod.import_func_count;
-        guard fi < mod.funcs.len else { return WasmError.ValidationFailed; }
+        guard fi >= 0 && fi < mod.funcs.len else { return WasmError.ValidationFailed; }
         mod.funcs[fi].type_idx
     };
     let ti: i64 = type_idx;
-    guard ti < mod.types.len else { return WasmError.ValidationFailed; }
+    guard ti >= 0 && ti < mod.types.len else { return WasmError.ValidationFailed; }
     let ft = mod.types[ti];
     var arg_start: i64 = 0;
     guard pop_call_params(mod, st, ft, arg_start) else { return WasmError.TypeValidationFailed; }
@@ -192,7 +198,9 @@ fn compile_call(mod: Module&, st: CompState&, target_func: u32) -> WasmError {
             return WasmError.ValidationFailed;
         }
         for j in p_cnt {
-            emit_move_to(mod.ir, mod.const64, st, call_base + (j as! u8), st.vstack[arg_start + j]);
+            let ai = arg_start + j;
+            guard ai >= 0 && ai < st.vstack.len else { return WasmError.ValidationFailed; }
+            emit_move_to(mod.ir, mod.const64, st, call_base + (j as! u8), st.vstack[ai]);
         }
         let fuel = ir_fuel_byte(st.block_ops);
         st.block_ops = 0;
@@ -201,7 +209,7 @@ fn compile_call(mod: Module&, st: CompState&, target_func: u32) -> WasmError {
         } else {
             let callee_idx = target_func - mod.import_func_count;
             let ci: i64 = callee_idx;
-            guard ci < mod.funcs.len else { return WasmError.ValidationFailed; }
+            guard ci >= 0 && ci < mod.funcs.len else { return WasmError.ValidationFailed; }
             let callee_total = p_cnt + mod.funcs[ci].total_locals;
             let call_op = if st.ext_locals || callee_total > 192 { IrOp.CallExt } else { IrOp.CallInternal };
             let _ = emit_ir(mod.ir, st, IrInstr { op: call_op, r0: call_base, r1: fuel, imm: callee_idx, .. });
@@ -215,12 +223,13 @@ fn compile_call_indirect(mod: Module&, st: CompState&, code: const u8[:], ip: i6
     let tbl_idx, ok_tb = decode_u32_leb(code, ip);
     let ti: i64 = type_idx;
     let tb: i64 = tbl_idx;
-    guard ok_ti && ok_tb && ti < mod.types.len && tb < mod.tables.len else {
+    guard ok_ti && ok_tb && ti >= 0 && ti < mod.types.len && tb >= 0 && tb < mod.tables.len else {
         return WasmError.ValidationFailed;
     }
     guard mod.tables[tb].elem_type == ValType.FuncRef else { return WasmError.TypeValidationFailed; }
     let elem_v, ok_e = pop_typed(st, ValType.I32);
     guard ok_e else { return WasmError.TypeValidationFailed; }
+    guard ti < mod.types.len else { return WasmError.ValidationFailed; }
     let ft = mod.types[ti];
     var arg_start: i64 = 0;
     guard pop_call_params(mod, st, ft, arg_start) else { return WasmError.TypeValidationFailed; }
@@ -237,7 +246,9 @@ fn compile_call_indirect(mod: Module&, st: CompState&, code: const u8[:], ip: i6
             return WasmError.ValidationFailed;
         }
         for j in p_cnt {
-            emit_move_to(mod.ir, mod.const64, st, call_base + (j as! u8), st.vstack[arg_start + j]);
+            let ai = arg_start + j;
+            guard ai >= 0 && ai < st.vstack.len else { return WasmError.ValidationFailed; }
+            emit_move_to(mod.ir, mod.const64, st, call_base + (j as! u8), st.vstack[ai]);
         }
         let fuel = ir_fuel_byte(st.block_ops);
         st.block_ops = 0;
@@ -266,15 +277,15 @@ fn compile_return_call(mod: Module&, st: CompState&, target_func: u32) -> WasmEr
     guard target_func < st.total_funcs else { return WasmError.ValidationFailed; }
     let type_idx = if target_func < mod.import_func_count {
         let ii: i64 = target_func;
-        guard ii < mod.import_funcs.len else { return WasmError.ValidationFailed; }
+        guard ii >= 0 && ii < mod.import_funcs.len else { return WasmError.ValidationFailed; }
         mod.import_funcs[ii].type_idx
     } else {
         let fi: i64 = target_func - mod.import_func_count;
-        guard fi < mod.funcs.len else { return WasmError.ValidationFailed; }
+        guard fi >= 0 && fi < mod.funcs.len else { return WasmError.ValidationFailed; }
         mod.funcs[fi].type_idx
     };
     let ti: i64 = type_idx;
-    guard ti < mod.types.len else { return WasmError.ValidationFailed; }
+    guard ti >= 0 && ti < mod.types.len else { return WasmError.ValidationFailed; }
     let ft = mod.types[ti];
     guard validate_tail_call_results(mod, st, ft) else { return WasmError.TypeValidationFailed; }
     var arg_start: i64 = 0;
@@ -291,7 +302,9 @@ fn compile_return_call(mod: Module&, st: CompState&, target_func: u32) -> WasmEr
             return WasmError.ValidationFailed;
         }
         for j in p_cnt {
-            emit_move_to(mod.ir, mod.const64, st, call_base + (j as! u8), st.vstack[arg_start + j]);
+            let ai = arg_start + j;
+            guard ai >= 0 && ai < st.vstack.len else { return WasmError.ValidationFailed; }
+            emit_move_to(mod.ir, mod.const64, st, call_base + (j as! u8), st.vstack[ai]);
         }
         let fuel = ir_fuel_byte(st.block_ops);
         st.block_ops = 0;
@@ -306,7 +319,7 @@ fn compile_return_call_indirect(mod: Module&, st: CompState&, code: const u8[:],
     let tbl_idx, ok_tb = decode_u32_leb(code, ip);
     let ti: i64 = type_idx;
     let tb: i64 = tbl_idx;
-    guard ok_ti && ok_tb && ti < mod.types.len && tb < mod.tables.len else {
+    guard ok_ti && ok_tb && ti >= 0 && ti < mod.types.len && tb >= 0 && tb < mod.tables.len else {
         return WasmError.ValidationFailed;
     }
     guard mod.tables[tb].elem_type == ValType.FuncRef else { return WasmError.TypeValidationFailed; }
@@ -329,7 +342,9 @@ fn compile_return_call_indirect(mod: Module&, st: CompState&, code: const u8[:],
             return WasmError.ValidationFailed;
         }
         for j in p_cnt {
-            emit_move_to(mod.ir, mod.const64, st, call_base + (j as! u8), st.vstack[arg_start + j]);
+            let ai = arg_start + j;
+            guard ai >= 0 && ai < st.vstack.len else { return WasmError.ValidationFailed; }
+            emit_move_to(mod.ir, mod.const64, st, call_base + (j as! u8), st.vstack[ai]);
         }
         let fuel = ir_fuel_byte(st.block_ops);
         st.block_ops = 0;
@@ -427,7 +442,7 @@ fn compile_local_set_tee(
     if !cur_dead(st) {
         let preserved = preserve_local(ir, const64, st, k, st.vstack.len);
         let lidx = st.last_dst_ir;
-        if !preserved && val.kind == VK_TEMP && is_last_ir(lidx, ir.len) && ir[lidx].r0 == val.reg {
+        if !preserved && val.kind == VK_TEMP && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1 && ir[lidx].r0 == val.reg {
             ir[lidx].r0 = k;
             st.last_dst_ir = -1;
             st.last_cmp_ir = -1;

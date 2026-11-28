@@ -22,7 +22,7 @@ fn validate_function(mod: Module&, st: CompState&, fn_idx: i64) -> WasmError {
     guard fn_idx >= 0 && fn_idx < mod.funcs.len else { return WasmError.ValidationFailed; }
     let fn_body = mod.funcs[fn_idx];
     let ti: i64 = fn_body.type_idx;
-    guard ti < mod.types.len else { return WasmError.TypeValidationFailed; }
+    guard ti >= 0 && ti < mod.types.len else { return WasmError.TypeValidationFailed; }
     let ft = mod.types[ti];
     let p_len:   i64 = ft.param_len;
     let loc_len: i64 = fn_body.total_locals;
@@ -91,7 +91,7 @@ fn validate_function(mod: Module&, st: CompState&, fn_idx: i64) -> WasmError {
     let local_decls_s = mod.local_decls[..];
     let mem_cnt = mod.memories.len;
     var ip: i64 = 0;
-    while ip < code.len {
+    while ip >= 0 && ip < code.len {
         let op = code[ip];
         ip += 1;
         st.block_ops += 1;
@@ -153,6 +153,7 @@ fn validate_function(mod: Module&, st: CompState&, fn_idx: i64) -> WasmError {
         max(st.max_reg, 1) as! u16
     };
     let ir_end = mod.ir.len as! u32;
+    guard fn_idx >= 0 && fn_idx < mod.funcs.len else { return WasmError.ValidationFailed; }
     let f .= mod.funcs[fn_idx];
     f.ir_start = ir_start;
     f.ir_len = ir_end - ir_start;

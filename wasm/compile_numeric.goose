@@ -57,7 +57,7 @@ fn compile_i32_binop(ir: IrInstr[>..<]&, const64: u64[>..]&, st: CompState&, op:
 
     let lidx = st.last_dst_ir;
     if rhs.kind == VK_CONST32 && non_trapping {
-        if op == OP_I32_ROTL && lhs.kind == VK_TEMP && is_last_ir(lidx, ir.len)
+        if op == OP_I32_ROTL && lhs.kind == VK_TEMP && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1
             && ir[lidx].r0 == lhs.reg
         {
             let prev = ir[lidx];
@@ -85,7 +85,7 @@ fn compile_i32_binop(ir: IrInstr[>..<]&, const64: u64[>..]&, st: CompState&, op:
         return emit_push(ir, st, IrInstr { op: imm_op, r0: dst, r1: r_a, imm: rhs.bits as! u32, .. }, ValType.I32);
     }
 
-    if op == OP_I32_XOR && is_last_ir(lidx, ir.len) && ir[lidx].op == IrOp.I32ShrUImm {
+    if op == OP_I32_XOR && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1 && ir[lidx].op == IrOp.I32ShrUImm {
         let prev = ir[lidx];
         let a_is_prev = lhs.kind == VK_TEMP && lhs.reg == prev.r0
             && (rhs.kind == VK_LOCAL || rhs.kind == VK_TEMP) && rhs.reg != prev.r0;
@@ -198,11 +198,11 @@ fn compile_i64_binop(ir: IrInstr[>..<]&, const64: u64[>..]&, st: CompState&, op:
     if op == OP_I64_MUL && (b.kind == VK_CONST64 || a.kind == VK_CONST64) {
         let lhs = if b.kind == VK_CONST64 { a } else { b };
         let cval = if b.kind == VK_CONST64 { b.bits } else { a.bits };
-        if lhs.kind == VK_TEMP && is_last_ir(lidx, ir.len)
+        if lhs.kind == VK_TEMP && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1
             && ir[lidx].op == IrOp.I64Xor && ir[lidx].r0 == lhs.reg
         {
             let cidx = add_const64(const64, cval);
-            if cidx < 256 {
+            if cidx < 256 && lidx < ir.len {
                 let prev = ir[lidx];
                 return finish_fused(ir, st, IrInstr {
                     op: IrOp.I64XorMulConst, r0: dst, r1: prev.r1, r2: prev.r2, imm: cidx,
@@ -300,7 +300,7 @@ fn compile_f64_binop(ir: IrInstr[>..<]&, const64: u64[>..]&, st: CompState&, op:
         return emit_push(ir, st, IrInstr { op: IrOp.F64SubConst, r0: dst, r1: r_a, imm: cidx, .. }, ValType.F64);
     }
     let lidx = st.last_dst_ir;
-    if op == OP_F64_ADD && is_last_ir(lidx, ir.len) {
+    if op == OP_F64_ADD && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1 {
         let prev = ir[lidx];
         if prev.op == IrOp.F64Mul || prev.op == IrOp.F64Sub {
             let a_is_prev = a.kind == VK_TEMP && a.reg == prev.r0 && (b.kind == VK_LOCAL || b.kind == VK_TEMP) && b.reg != prev.r0;

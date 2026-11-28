@@ -121,7 +121,7 @@ inline fn jit_emit_xmm_bin(c: u8[>..]&, rc: RegCache&, is_f64: bool, op: u8, ins
     let x1 = rc_get_xmm(c, rc, ins.r1, is_f64);
     if ins.r1 == ins.r2 {
         let xd = rc_alloc_xmm_dst(c, rc, ins.r0, is_f64, x1);
-        x64_xmm_mov_rr(c, xd, x1);
+        if xd != x1 { x64_xmm_mov_rr(c, xd, x1); }
         x64_xmm_alu(c, is_f64, op, xd, xd);
         return;
     }
@@ -129,8 +129,9 @@ inline fn jit_emit_xmm_bin(c: u8[>..]&, rc: RegCache&, is_f64: bool, op: u8, ins
     let xd = rc_alloc_xmm_dst(c, rc, ins.r0, is_f64, x1, x2);
     if xd == x1 {
         x64_xmm_alu(c, is_f64, op, xd, x2);
+    } else if xd == x2 && (op == 0x58 || op == 0x59) {
+        x64_xmm_alu(c, is_f64, op, xd, x1);
     } else if xd == x2 {
-        // Preserve exact lhs-first operand order (including NaN payload parity)
         x64_xmm_mov_rr(c, 0, x1);
         x64_xmm_alu(c, is_f64, op, 0, x2);
         x64_xmm_mov_rr(c, xd, 0);
@@ -498,6 +499,13 @@ fn jit_emit_float_and_conv(c: u8[>..]&, rc: RegCache&, ins: IrInstr) -> bool {
                 if xd != x1 { x64_xmm_mov_rr(c, xd, x1); }
                 x64_xmm_alu(c, true, op1, xd, x2);
                 x64_xmm_alu(c, true, 0x58, xd, x3);
+            } else if ins.op == IrOp.F64MulAdd && xd == x2 && xd != x3 {
+                x64_xmm_alu(c, true, 0x59, xd, x1);
+                x64_xmm_alu(c, true, 0x58, xd, x3);
+            } else if xd == x3 && xd != x1 && xd != x2 {
+                x64_xmm_mov_rr(c, 0, x1);
+                x64_xmm_alu(c, true, op1, 0, x2);
+                x64_xmm_alu(c, true, 0x58, xd, 0);
             } else {
                 x64_xmm_mov_rr(c, 0, x1);
                 x64_xmm_alu(c, true, op1, 0, x2);

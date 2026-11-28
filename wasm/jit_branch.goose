@@ -44,6 +44,14 @@ fn jit_emit_cond_branch_rc(
         return;
     }
 
+    if loop_plan.active && cur_pc != loop_plan.tail_pc && !next_is_leader
+        && b.loop_bails.len + 1 < b.loop_bails.cap
+    {
+        let exit_j = x64_jcc_rel32(c, inv_cc ^ 1);
+        jit_record_loop_bail(b, rc, exit_j, cur_pc, target_pc, cost, !cur_is_leader, true);
+        return;
+    }
+
     let skip = x64_jcc_rel32(c, inv_cc);
     rc_flush_dirty_keep(c, rc);
     if !cur_is_leader && cur_pc < pc_offsets.len {

@@ -8,18 +8,19 @@ namespace gosling;
 import std;
 
 fn decode_uleb(data: const u8[:], cursor: i64&, max_bytes: i64, last_forbid: u8) -> u64, bool {
-    guard cursor >= 0 && cursor < data.len else { return 0, false; }
-    let first = data[cursor];
+    let p = cursor;
+    guard p >= 0 && p < data.len else { return 0, false; }
+    let first = data[p];
     if (first & 0x80) == 0 {
-        cursor += 1;
+        cursor = p + 1;
         return first, true;
     }
     var result: u64 = first & 0x7F;
     var shift:  u32 = 7;
-    let base = cursor + 1;
-    let rem = min(max_bytes - 1, data.len - base);
-    for i in rem {
-        let b = data[base + i];
+    let base = p + 1;
+    let end = min(base + max_bytes - 1, data.len);
+    guard base >= 0 && base <= end && end <= data.len else { return 0, false; }
+    for b, i in data[base..end] {
         let payload = b & 0x7F;
         if i + 2 == max_bytes && ((payload & last_forbid) != 0 || (b & 0x80) != 0) {
             return 0, false;
@@ -42,10 +43,11 @@ fn decode_sleb(
     sign_mask: u8,
     ext_mask:  u8,
 ) -> i64, bool {
-    guard cursor >= 0 && cursor < data.len else { return 0, false; }
-    let first = data[cursor];
+    let p = cursor;
+    guard p >= 0 && p < data.len else { return 0, false; }
+    let first = data[p];
     if (first & 0x80) == 0 {
-        cursor += 1;
+        cursor = p + 1;
         let v = if (first & 0x40) != 0 {
             ((first as u64) | 0xFFFFFFFFFFFFFF80) as! i64
         } else {
@@ -55,10 +57,10 @@ fn decode_sleb(
     }
     var result: u64 = first & 0x7F;
     var shift:  u32 = 7;
-    let base = cursor + 1;
-    let rem = min(max_bytes - 1, data.len - base);
-    for i in rem {
-        let b = data[base + i];
+    let base = p + 1;
+    let end = min(base + max_bytes - 1, data.len);
+    guard base >= 0 && base <= end && end <= data.len else { return 0, false; }
+    for b, i in data[base..end] {
         let payload = b & 0x7F;
         if i + 2 == max_bytes {
             guard (b & 0x80) == 0 else { return 0, false; }

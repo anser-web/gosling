@@ -78,13 +78,14 @@ struct JitBailFixup {
     zero_fuel:  bool = false,
 }
 
-// Out-of-line fuel bailout for a promoted inner loop (flushes pinned dirty regs only on OutOfFuel).
+// Out-of-line fuel bailout or mid-loop exit stub for a promoted inner loop.
 struct JitLoopBail {
     disp_off:      u32   = 0,
     resume_pc:     u32   = 0,
     target_pc:     u32   = 0,
     cost:          u8    = 0,
     need_res:      bool  = false, // true when resume_pc == B (BrIf*), false when resume_pc == L
+    is_exit:       bool  = false, // true for out-of-line mid-loop exit (flush dirty regs + fuel jump)
     g_cnt:         u8    = 0,
     x_cnt:         u8    = 0,
     x_is_f64_mask: u8    = 0,
