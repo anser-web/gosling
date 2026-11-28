@@ -202,7 +202,7 @@ fn jit_emit_branch_op(
     rc:             RegCache&,
     pc_offsets:     u32[>..]&,
     lp:             const JitLoopPlan&,
-    mod:            const Module&,
+    br_tables:      const BrTableDesc[:],
     cur_pc:         u32,
     ins:            IrInstr,
     cur_is_leader:  bool,
@@ -298,11 +298,11 @@ fn jit_emit_branch_op(
         },
         BrTable => {
             let bi: i64 = ins.imm;
-            guard bi < mod.br_tables.len else { return false; }
+            guard bi < br_tables.len else { return false; }
             rc_flush_all_and_clear(c, rc);
             if cur_pc < pc_offsets.len { pc_offsets[cur_pc] = c.len as! u32; }
             jit_emit_fuel_check(b, ins.r0, cur_pc);
-            let desc = mod.br_tables[bi];
+            let desc = br_tables[bi];
             x64_load_disp(c, false, RAX, R12, jit_reg_off(ins.r1));
             x64_alu_ri(c, false, 7, RAX, desc.count as! i32);
             let in_r = x64_jcc_rel32(c, CC_B);
@@ -320,7 +320,7 @@ fn jit_emit_branch_op(
     return true;
 }
 
-fn jit_emit_misc_op(b: JitBuilder&, rc: RegCache&, mod: const Module&, cur_pc: u32, ins: IrInstr) -> bool {
+fn jit_emit_misc_op(b: JitBuilder&, rc: RegCache&, const64: const u64[:], cur_pc: u32, ins: IrInstr) -> bool {
     let c .= b.code;
     match ins.op {
         Nop => {},
@@ -351,8 +351,8 @@ fn jit_emit_misc_op(b: JitBuilder&, rc: RegCache&, mod: const Module&, cur_pc: u
         Const64 => {
             let rd = rc_alloc_gpr_dst(c, rc, ins.r0);
             let ci: i64 = ins.imm;
-            if ci < mod.const64.len {
-                x64_mov_ri64(c, rd, mod.const64[ci]);
+            if ci < const64.len {
+                x64_mov_ri64(c, rd, const64[ci]);
             } else {
                 jit_load_const64(c, rd, ins.imm);
             }

@@ -31,17 +31,17 @@ fn compile_wide_arith(mod: Module&, st: CompState&, sub_op: u32) -> WasmError {
             return WasmError.Ok;
         }
         let base_d = st.vstack.len;
-        let r_alo = ensure_in_reg(mod, st, a_lo, base_d);
-        let r_ahi = ensure_in_reg(mod, st, a_hi, base_d + 1);
-        let r_blo = ensure_in_reg(mod, st, b_lo, base_d + 2);
-        let r_bhi = ensure_in_reg(mod, st, b_hi, base_d + 3);
+        let r_alo = ensure_in_reg(mod.ir, mod.const64, st, a_lo, base_d);
+        let r_ahi = ensure_in_reg(mod.ir, mod.const64, st, a_hi, base_d + 1);
+        let r_blo = ensure_in_reg(mod.ir, mod.const64, st, b_lo, base_d + 2);
+        let r_bhi = ensure_in_reg(mod.ir, mod.const64, st, b_hi, base_d + 3);
         let dst0 = home_slot(st, base_d);
         let dst1 = home_slot(st, base_d + 1);
         guard !st.slot_overflow && dst1 == dst0 + 1 else { return WasmError.ValidationFailed; }
         touch_reg(st, dst0);
         touch_reg(st, dst1);
         let imm = (sub_op << 16) | ((r_bhi as u32) << 8) | r_blo;
-        let _ = emit_ir(mod, st, IrInstr { op: IrOp.WideArith, r0: dst0, r1: r_alo, r2: r_ahi, imm: imm });
+        let _ = emit_ir(mod.ir, st, IrInstr { op: IrOp.WideArith, r0: dst0, r1: r_alo, r2: r_ahi, imm: imm });
         guard push_vslot(st, VSlot { kind: VK_TEMP, vt: ValType.I64, reg: dst0, .. })
             && push_vslot(st, VSlot { kind: VK_TEMP, vt: ValType.I64, reg: dst1, .. })
         else {
@@ -61,14 +61,14 @@ fn compile_wide_arith(mod: Module&, st: CompState&, sub_op: u32) -> WasmError {
         return WasmError.Ok;
     }
     let base_d = st.vstack.len;
-    let r_a = ensure_in_reg(mod, st, a, base_d);
-    let r_b = ensure_in_reg(mod, st, b, base_d + 1);
+    let r_a = ensure_in_reg(mod.ir, mod.const64, st, a, base_d);
+    let r_b = ensure_in_reg(mod.ir, mod.const64, st, b, base_d + 1);
     let dst0 = home_slot(st, base_d);
     let dst1 = home_slot(st, base_d + 1);
     guard !st.slot_overflow && dst1 == dst0 + 1 else { return WasmError.ValidationFailed; }
     touch_reg(st, dst0);
     touch_reg(st, dst1);
-    let _ = emit_ir(mod, st, IrInstr { op: IrOp.WideArith, r0: dst0, r1: r_a, r2: r_b, imm: sub_op << 16 });
+    let _ = emit_ir(mod.ir, st, IrInstr { op: IrOp.WideArith, r0: dst0, r1: r_a, r2: r_b, imm: sub_op << 16 });
     guard push_vslot(st, VSlot { kind: VK_TEMP, vt: ValType.I64, reg: dst0, .. })
         && push_vslot(st, VSlot { kind: VK_TEMP, vt: ValType.I64, reg: dst1, .. })
     else {
@@ -90,7 +90,7 @@ fn compile_fc_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
             ValType.F64
         };
         let out_vt = if sub_op <= OP_FC_I32_TRUNC_SAT_F64_U { ValType.I32 } else { ValType.I64 };
-        return emit_unary_op(mod, st, IrOp.ConvCold, in_vt, out_vt, 200 + sub_op);
+        return emit_unary_op(mod.ir, mod.const64, st, IrOp.ConvCold, in_vt, out_vt, 200 + sub_op);
     }
     if sub_op >= OP_FC_I64_ADD128 && sub_op <= OP_FC_I64_MUL_WIDE_U {
         return compile_wide_arith(mod, st, sub_op);
@@ -104,14 +104,14 @@ fn compile_fc_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
             else {
                 return WasmError.ValidationFailed;
             }
-            return emit_bulk3(mod, st, (sub_op << 24) | ((mem_idx & 0xF) << 20) | data_idx);
+            return emit_bulk3(mod.ir, mod.const64, st, (sub_op << 24) | ((mem_idx & 0xF) << 20) | data_idx);
         },
         OP_FC_DATA_DROP => {
             let data_idx, ok_di = decode_u32_leb(code, ip);
             guard ok_di && mod.data_count >= 0 && data_idx < mod.data_segments.len && data_idx <= 0x00FFFFFF else {
                 return WasmError.ValidationFailed;
             }
-            let _ = emit_ir(mod, st, IrInstr { op: IrOp.BulkOp, imm: (sub_op << 24) | data_idx, .. });
+            let _ = emit_ir(mod.ir, st, IrInstr { op: IrOp.BulkOp, imm: (sub_op << 24) | data_idx, .. });
             return WasmError.Ok;
         },
         OP_FC_MEMORY_COPY => {
@@ -120,12 +120,12 @@ fn compile_fc_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
             guard ok_dm && ok_sm && dst_m < mod.memories.len && src_m < mod.memories.len else {
                 return WasmError.ValidationFailed;
             }
-            return emit_bulk3(mod, st, (sub_op << 24) | ((dst_m & 0xF) << 4) | (src_m & 0xF));
+            return emit_bulk3(mod.ir, mod.const64, st, (sub_op << 24) | ((dst_m & 0xF) << 4) | (src_m & 0xF));
         },
         OP_FC_MEMORY_FILL => {
             let mem_idx, ok_mi = decode_u32_leb(code, ip);
             guard ok_mi && mem_idx < mod.memories.len else { return WasmError.ValidationFailed; }
-            return emit_bulk3(mod, st, (sub_op << 24) | (mem_idx & 0xF));
+            return emit_bulk3(mod.ir, mod.const64, st, (sub_op << 24) | (mem_idx & 0xF));
         },
         OP_FC_TABLE_INIT => {
             let elem_idx, ok_ei = decode_u32_leb(code, ip);
@@ -138,14 +138,14 @@ fn compile_fc_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
             guard mod.elem_segments[elem_idx as i64].elem_type == mod.tables[tbl_idx as i64].elem_type else {
                 return WasmError.TypeValidationFailed;
             }
-            return emit_bulk3(mod, st, (sub_op << 24) | ((tbl_idx & 0xF) << 20) | elem_idx);
+            return emit_bulk3(mod.ir, mod.const64, st, (sub_op << 24) | ((tbl_idx & 0xF) << 20) | elem_idx);
         },
         OP_FC_ELEM_DROP => {
             let elem_idx, ok_ei = decode_u32_leb(code, ip);
             guard ok_ei && elem_idx < mod.elem_segments.len && elem_idx <= 0x00FFFFFF else {
                 return WasmError.ValidationFailed;
             }
-            let _ = emit_ir(mod, st, IrInstr { op: IrOp.BulkOp, imm: (sub_op << 24) | elem_idx, .. });
+            let _ = emit_ir(mod.ir, st, IrInstr { op: IrOp.BulkOp, imm: (sub_op << 24) | elem_idx, .. });
             return WasmError.Ok;
         },
         OP_FC_TABLE_COPY => {
@@ -159,7 +159,7 @@ fn compile_fc_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
             guard mod.tables[dt_i].elem_type == mod.tables[st_i].elem_type else {
                 return WasmError.TypeValidationFailed;
             }
-            return emit_bulk3(mod, st, (sub_op << 24) | (dst_t << 4) | src_t);
+            return emit_bulk3(mod.ir, mod.const64, st, (sub_op << 24) | (dst_t << 4) | src_t);
         },
         OP_FC_TABLE_GROW, OP_FC_TABLE_SIZE, OP_FC_TABLE_FILL => {
             let tbl_idx, ok_ti = decode_u32_leb(code, ip);
@@ -168,12 +168,12 @@ fn compile_fc_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
             let elem_vt = mod.tables[ti].elem_type;
             if sub_op == OP_FC_TABLE_SIZE {
                 let dst = if cur_dead(st) { 0 } else { home_slot(st, st.vstack.len) };
-                return emit_push(mod, st, IrInstr { op: IrOp.BulkOp, r0: dst, imm: (sub_op << 24) | tbl_idx, .. }, ValType.I32);
+                return emit_push(mod.ir, st, IrInstr { op: IrOp.BulkOp, r0: dst, imm: (sub_op << 24) | tbl_idx, .. }, ValType.I32);
             }
             if sub_op == OP_FC_TABLE_GROW {
-                return emit_binary_op(mod, st, IrOp.BulkOp, elem_vt, ValType.I32, ValType.I32, (sub_op << 24) | tbl_idx);
+                return emit_binary_op(mod.ir, mod.const64, st, IrOp.BulkOp, elem_vt, ValType.I32, ValType.I32, (sub_op << 24) | tbl_idx);
             }
-            return emit_bulk3(mod, st, (sub_op << 24) | tbl_idx, ValType.I32, elem_vt);
+            return emit_bulk3(mod.ir, mod.const64, st, (sub_op << 24) | tbl_idx, ValType.I32, elem_vt);
         },
         _ => { return WasmError.ValidationFailed; },
     }
@@ -196,15 +196,15 @@ fn compile_simd_lane_op(mod: Module&, st: CompState&, sub_op: u32, code: const u
 
     return match sub_op {
         OP_SIMD_I8X16_EXTRACT_S, OP_SIMD_I8X16_EXTRACT_U, OP_SIMD_I16X8_EXTRACT_S, OP_SIMD_I16X8_EXTRACT_U,
-        OP_SIMD_I32X4_EXTRACT => emit_unary_op(mod, st, IrOp.SimdOp, ValType.V128, ValType.I32, imm),
-        OP_SIMD_I64X2_EXTRACT => emit_unary_op(mod, st, IrOp.SimdOp, ValType.V128, ValType.I64, imm),
-        OP_SIMD_F32X4_EXTRACT => emit_unary_op(mod, st, IrOp.SimdOp, ValType.V128, ValType.F32, imm),
-        OP_SIMD_F64X2_EXTRACT => emit_unary_op(mod, st, IrOp.SimdOp, ValType.V128, ValType.F64, imm),
+        OP_SIMD_I32X4_EXTRACT => emit_unary_op(mod.ir, mod.const64, st, IrOp.SimdOp, ValType.V128, ValType.I32, imm),
+        OP_SIMD_I64X2_EXTRACT => emit_unary_op(mod.ir, mod.const64, st, IrOp.SimdOp, ValType.V128, ValType.I64, imm),
+        OP_SIMD_F32X4_EXTRACT => emit_unary_op(mod.ir, mod.const64, st, IrOp.SimdOp, ValType.V128, ValType.F32, imm),
+        OP_SIMD_F64X2_EXTRACT => emit_unary_op(mod.ir, mod.const64, st, IrOp.SimdOp, ValType.V128, ValType.F64, imm),
         OP_SIMD_I8X16_REPLACE, OP_SIMD_I16X8_REPLACE, OP_SIMD_I32X4_REPLACE =>
-            emit_binary_op(mod, st, IrOp.SimdOp, ValType.V128, ValType.I32, ValType.V128, imm),
-        OP_SIMD_I64X2_REPLACE => emit_binary_op(mod, st, IrOp.SimdOp, ValType.V128, ValType.I64, ValType.V128, imm),
-        OP_SIMD_F32X4_REPLACE => emit_binary_op(mod, st, IrOp.SimdOp, ValType.V128, ValType.F32, ValType.V128, imm),
-        OP_SIMD_F64X2_REPLACE => emit_binary_op(mod, st, IrOp.SimdOp, ValType.V128, ValType.F64, ValType.V128, imm),
+            emit_binary_op(mod.ir, mod.const64, st, IrOp.SimdOp, ValType.V128, ValType.I32, ValType.V128, imm),
+        OP_SIMD_I64X2_REPLACE => emit_binary_op(mod.ir, mod.const64, st, IrOp.SimdOp, ValType.V128, ValType.I64, ValType.V128, imm),
+        OP_SIMD_F32X4_REPLACE => emit_binary_op(mod.ir, mod.const64, st, IrOp.SimdOp, ValType.V128, ValType.F32, ValType.V128, imm),
+        OP_SIMD_F64X2_REPLACE => emit_binary_op(mod.ir, mod.const64, st, IrOp.SimdOp, ValType.V128, ValType.F64, ValType.V128, imm),
         _ => WasmError.ValidationFailed,
     };
 }
@@ -228,13 +228,13 @@ fn compile_simd_shuffle(mod: Module&, st: CompState&, code: const u8[:], ip: i64
         return WasmError.Ok;
     }
     let base_d = st.vstack.len;
-    let r_a = ensure_in_reg(mod, st, a, base_d);
-    let r_b = ensure_in_reg(mod, st, b, base_d + 1);
+    let r_a = ensure_in_reg(mod.ir, mod.const64, st, a, base_d);
+    let r_b = ensure_in_reg(mod.ir, mod.const64, st, b, base_d + 1);
     let dst = home_slot(st, base_d);
     let cidx = mod.const64.len as! u32;
     mod.const64.push(mlo);
     mod.const64.push(mhi);
-    return emit_push(mod, st, IrInstr { op: IrOp.SimdShuffle, r0: dst, r1: r_a, r2: r_b, imm: cidx }, ValType.V128);
+    return emit_push(mod.ir, st, IrInstr { op: IrOp.SimdShuffle, r0: dst, r1: r_a, r2: r_b, imm: cidx }, ValType.V128);
 }
 
 fn compile_simd_bitselect(mod: Module&, st: CompState&) -> WasmError {
@@ -249,11 +249,11 @@ fn compile_simd_bitselect(mod: Module&, st: CompState&) -> WasmError {
         return WasmError.Ok;
     }
     let base_d = st.vstack.len;
-    let r_v1 = ensure_in_reg(mod, st, v1, base_d);
-    let r_v2 = ensure_in_reg(mod, st, v2, base_d + 1);
-    let r_c = ensure_in_reg(mod, st, c_v, base_d + 2);
+    let r_v1 = ensure_in_reg(mod.ir, mod.const64, st, v1, base_d);
+    let r_v2 = ensure_in_reg(mod.ir, mod.const64, st, v2, base_d + 1);
+    let r_c = ensure_in_reg(mod.ir, mod.const64, st, c_v, base_d + 2);
     let dst = home_slot(st, base_d);
-    return emit_push(mod, st, IrInstr { op: IrOp.SimdBitselect, r0: dst, r1: r_v1, r2: r_v2, imm: r_c }, ValType.V128);
+    return emit_push(mod.ir, st, IrInstr { op: IrOp.SimdBitselect, r0: dst, r1: r_v1, r2: r_v2, imm: r_c }, ValType.V128);
 }
 
 fn compile_fd_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> WasmError {
@@ -262,34 +262,34 @@ fn compile_fd_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
     mod.uses_v128 = true;
 
     if sub_op == OP_SIMD_V128_LOAD || sub_op == OP_SIMD_V128_STORE {
-        let mem_idx, offset, ok_ma = decode_memarg(mod, code, ip, 4);
+        let mem_idx, offset, ok_ma = decode_memarg(mod.memories.len, code, ip, 4);
         guard ok_ma else { return WasmError.ValidationFailed; }
         if sub_op == OP_SIMD_V128_LOAD {
             if mem_idx == 0 {
-                return emit_unary_op(mod, st, IrOp.V128Load, ValType.I32, ValType.V128, offset);
+                return emit_unary_op(mod.ir, mod.const64, st, IrOp.V128Load, ValType.I32, ValType.V128, offset);
             }
             let base_v, ok = pop_typed(st, ValType.I32);
             guard ok else { return WasmError.TypeValidationFailed; }
             let depth = st.vstack.len;
-            let r_base = ensure_in_reg(mod, st, base_v, depth);
+            let r_base = ensure_in_reg(mod.ir, mod.const64, st, base_v, depth);
             let dst = if cur_dead(st) { 0 } else { home_slot(st, depth) };
             let tag = (((mem_idx & 0x3) << 6) | MEM_KIND_V128_LOAD) as! u8;
             return emit_push(
-                mod, st, IrInstr { op: IrOp.MemLoadIdx, r0: dst, r1: r_base, r2: tag, imm: offset }, ValType.V128,
+                mod.ir, st, IrInstr { op: IrOp.MemLoadIdx, r0: dst, r1: r_base, r2: tag, imm: offset }, ValType.V128,
             );
         }
         let base_v, val_v, ok = pop2_typed(st, ValType.I32, ValType.V128);
         guard ok else { return WasmError.TypeValidationFailed; }
         if !cur_dead(st) {
             let base_d = st.vstack.len;
-            let r_base = ensure_in_reg(mod, st, base_v, base_d);
-            let r_val = ensure_in_reg(mod, st, val_v, base_d + 1);
+            let r_base = ensure_in_reg(mod.ir, mod.const64, st, base_v, base_d);
+            let r_val = ensure_in_reg(mod.ir, mod.const64, st, val_v, base_d + 1);
             if mem_idx == 0 {
-                let _ = emit_ir(mod, st, IrInstr { op: IrOp.V128Store, r1: r_base, r2: r_val, imm: offset, .. });
+                let _ = emit_ir(mod.ir, st, IrInstr { op: IrOp.V128Store, r1: r_base, r2: r_val, imm: offset, .. });
             } else {
                 let tag = (((mem_idx & 0x3) << 6) | MEM_KIND_V128_STORE) as! u8;
                 let _ = emit_ir(
-                    mod, st, IrInstr { op: IrOp.MemStoreIdx, r0: tag, r1: r_base, r2: r_val, imm: offset },
+                    mod.ir, st, IrInstr { op: IrOp.MemStoreIdx, r0: tag, r1: r_base, r2: r_val, imm: offset },
                 );
             }
         }
@@ -301,7 +301,14 @@ fn compile_fd_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
         let lo = core::read_le_u64(code, p);
         let hi = core::read_le_u64(code, p + 8);
         ip = p + 16;
-        guard push_vslot(st, VSlot { kind: VK_CONST128, vt: ValType.V128, bits: lo, bits_hi: hi, .. }) else {
+        var cidx: u32 = 0;
+        if !cur_dead(st) {
+            cidx = mod.const64.len as! u32;
+            mod.const64.push(lo);
+            mod.const64.push(hi);
+            mod.uses_v128 = true;
+        }
+        guard push_vslot(st, VSlot { kind: VK_CONST128, vt: ValType.V128, bits: cidx, .. }) else {
             return WasmError.ValidationFailed;
         }
         return WasmError.Ok;
@@ -314,21 +321,21 @@ fn compile_fd_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
 
     return match sub_op {
         OP_SIMD_I8X16_SPLAT, OP_SIMD_I16X8_SPLAT, OP_SIMD_I32X4_SPLAT =>
-            emit_unary_op(mod, st, IrOp.SimdOp, ValType.I32, ValType.V128, sub_op),
-        OP_SIMD_I64X2_SPLAT => emit_unary_op(mod, st, IrOp.SimdOp, ValType.I64, ValType.V128, sub_op),
-        OP_SIMD_F32X4_SPLAT => emit_unary_op(mod, st, IrOp.SimdOp, ValType.F32, ValType.V128, sub_op),
-        OP_SIMD_F64X2_SPLAT => emit_unary_op(mod, st, IrOp.SimdOp, ValType.F64, ValType.V128, sub_op),
+            emit_unary_op(mod.ir, mod.const64, st, IrOp.SimdOp, ValType.I32, ValType.V128, sub_op),
+        OP_SIMD_I64X2_SPLAT => emit_unary_op(mod.ir, mod.const64, st, IrOp.SimdOp, ValType.I64, ValType.V128, sub_op),
+        OP_SIMD_F32X4_SPLAT => emit_unary_op(mod.ir, mod.const64, st, IrOp.SimdOp, ValType.F32, ValType.V128, sub_op),
+        OP_SIMD_F64X2_SPLAT => emit_unary_op(mod.ir, mod.const64, st, IrOp.SimdOp, ValType.F64, ValType.V128, sub_op),
         OP_SIMD_V128_ANY_TRUE, OP_SIMD_I8X16_ALL_TRUE, OP_SIMD_I8X16_BITMASK,
         OP_SIMD_I32X4_ALL_TRUE, OP_SIMD_I32X4_BITMASK =>
-            emit_unary_op(mod, st, IrOp.SimdOp, ValType.V128, ValType.I32, sub_op),
+            emit_unary_op(mod.ir, mod.const64, st, IrOp.SimdOp, ValType.V128, ValType.I32, sub_op),
         OP_SIMD_V128_NOT, OP_SIMD_I32X4_ABS, OP_SIMD_I32X4_NEG,
         OP_SIMD_F32X4_ABS, OP_SIMD_F32X4_NEG, OP_SIMD_F32X4_SQRT,
         OP_SIMD_F64X2_ABS, OP_SIMD_F64X2_NEG, OP_SIMD_F64X2_SQRT,
         OP_SIMD_I32X4_TRUNC_SAT_F_S, OP_SIMD_I32X4_TRUNC_SAT_F_U,
         OP_SIMD_F32X4_CONVERT_I_S, OP_SIMD_F32X4_CONVERT_I_U =>
-            emit_unary_op(mod, st, IrOp.SimdOp, ValType.V128, ValType.V128, sub_op),
+            emit_unary_op(mod.ir, mod.const64, st, IrOp.SimdOp, ValType.V128, ValType.V128, sub_op),
         OP_SIMD_I32X4_SHL, OP_SIMD_I32X4_SHR_S, OP_SIMD_I32X4_SHR_U =>
-            emit_binary_op(mod, st, IrOp.SimdOp, ValType.V128, ValType.I32, ValType.V128, sub_op),
+            emit_binary_op(mod.ir, mod.const64, st, IrOp.SimdOp, ValType.V128, ValType.I32, ValType.V128, sub_op),
         OP_SIMD_I8X16_SWIZZLE, OP_SIMD_I8X16_EQ, OP_SIMD_I8X16_NE,
         OP_SIMD_I32X4_EQ, OP_SIMD_I32X4_NE, OP_SIMD_I32X4_LT_S, OP_SIMD_I32X4_LT_U,
         OP_SIMD_I32X4_GT_S, OP_SIMD_I32X4_GT_U, OP_SIMD_I32X4_LE_S, OP_SIMD_I32X4_LE_U,
@@ -345,7 +352,7 @@ fn compile_fd_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
         OP_SIMD_F32X4_MIN, OP_SIMD_F32X4_MAX,
         OP_SIMD_F64X2_ADD, OP_SIMD_F64X2_SUB, OP_SIMD_F64X2_MUL, OP_SIMD_F64X2_DIV,
         OP_SIMD_F64X2_MIN, OP_SIMD_F64X2_MAX =>
-            emit_binary_op(mod, st, IrOp.SimdOp, ValType.V128, ValType.V128, ValType.V128, sub_op),
+            emit_binary_op(mod.ir, mod.const64, st, IrOp.SimdOp, ValType.V128, ValType.V128, ValType.V128, sub_op),
         _ => WasmError.ValidationFailed,
     };
 }

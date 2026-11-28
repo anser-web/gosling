@@ -15,7 +15,7 @@ import .ir_builder;
 
 // Attempts to fuse `i32.add/add_imm + cmp + br_if` into loop-counter superinstructions.
 fn try_fuse_loop_inc_branch(
-    mod:      Module&,
+    ir:       IrInstr[>..<]&,
     st:       CompState&,
     idx:      i64,
     fused_op: IrOp,
@@ -24,8 +24,8 @@ fn try_fuse_loop_inc_branch(
     target:   u32,
     fuel:     u8,
 ) -> i64 {
-    guard st.last_tee_ir == idx - 1 && idx >= 1 && idx < mod.ir.len else { return -1; }
-    let add_ins = mod.ir[idx - 1];
+    guard st.last_tee_ir == idx - 1 && idx >= 1 && idx < ir.len else { return -1; }
+    let add_ins = ir[idx - 1];
     let k = add_ins.r0;
     var bound_r: u8 = 0;
     var norm_op = IrOp.Nop;
@@ -57,18 +57,18 @@ fn try_fuse_loop_inc_branch(
             BrIfI32LeU => IrOp.I32IncBrIfLeU,
             _ => IrOp.I32IncBrIfNe,
         };
-        mod.ir[idx - 1] = IrInstr { op: super_op, r0: k, r1: bound_r, r2: fuel, imm: target };
-        mod.ir.resize(idx, IrInstr { .. });
+        ir[idx - 1] = IrInstr { op: super_op, r0: k, r1: bound_r, r2: fuel, imm: target };
+        ir.resize(idx, IrInstr { .. });
         clear_peephole(st);
         return idx - 1;
     }
     if add_ins.op == IrOp.I32AddImm && add_ins.r0 == add_ins.r1
         && add_ins.imm >= 2 && add_ins.imm <= 255 && norm_op == IrOp.BrIfI32Ne
     {
-        mod.ir[idx - 1] = IrInstr {
+        ir[idx - 1] = IrInstr {
             op: IrOp.I32AddImmBrIfNe, r0: k, r1: bound_r, r2: add_ins.imm as! u8, imm: target,
         };
-        mod.ir.resize(idx, IrInstr { .. });
+        ir.resize(idx, IrInstr { .. });
         clear_peephole(st);
         return idx - 1;
     }
@@ -81,8 +81,8 @@ fn try_fuse_loop_inc_branch(
             BrIfI32LeU => IrOp.I32AddBrIfLeU,
             _ => IrOp.I32AddBrIfNe,
         };
-        mod.ir[idx - 1] = IrInstr { op: super_op, r0: k, r1: step_r, r2: bound_r, imm: target };
-        mod.ir.resize(idx, IrInstr { .. });
+        ir[idx - 1] = IrInstr { op: super_op, r0: k, r1: step_r, r2: bound_r, imm: target };
+        ir.resize(idx, IrInstr { .. });
         clear_peephole(st);
         return idx - 1;
     }
@@ -92,7 +92,7 @@ fn try_fuse_loop_inc_branch(
 // Attempts to fuse the immediately preceding comparison instruction with `br_if` (negate=false)
 // or `if` (negate=true). Returns the rewritten IR index, or -1 if fusion does not apply.
 fn try_fuse_cmp_branch(
-    mod:    Module&,
+    ir:     IrInstr[>..<]&,
     st:     CompState&,
     cond:   VSlot,
     negate: bool,
@@ -100,8 +100,8 @@ fn try_fuse_cmp_branch(
     fuel:   u8,
 ) -> i64 {
     let idx = st.last_cmp_ir;
-    guard !cur_dead(st) && cond.kind == VK_TEMP && is_last_ir(idx, mod.ir.len) else { return -1; }
-    let prev = mod.ir[idx];
+    guard !cur_dead(st) && cond.kind == VK_TEMP && is_last_ir(idx, ir.len) else { return -1; }
+    let prev = ir[idx];
     guard prev.r0 == cond.reg else { return -1; }
 
     var fused_op = IrOp.Nop;
@@ -110,7 +110,7 @@ fn try_fuse_cmp_branch(
 
     if prev.op == IrOp.I32Eqz {
         fused_op = if negate { IrOp.BrIf } else { IrOp.BrIfZero };
-        mod.ir[idx] = IrInstr { op: fused_op, r0: fuel, r1: r1, imm: target, .. };
+        ir[idx] = IrInstr { op: fused_op, r0: fuel, r1: r1, imm: target, .. };
         clear_peephole(st);
         return idx;
     }
@@ -131,9 +131,9 @@ fn try_fuse_cmp_branch(
             I32GeS => if negate { IrOp.BrIfI32LtS } else { IrOp.BrIfI32GeS },
             _ => if negate { IrOp.BrIfI32LtU } else { IrOp.BrIfI32GeU },
         };
-        let super_idx = try_fuse_loop_inc_branch(mod, st, idx, fused_op, r1, r2, target, fuel);
+        let super_idx = try_fuse_loop_inc_branch(ir, st, idx, fused_op, r1, r2, target, fuel);
         if super_idx >= 0 { return super_idx; }
-        mod.ir[idx] = IrInstr { op: fused_op, r0: fuel, r1: r1, r2: r2, imm: target };
+        ir[idx] = IrInstr { op: fused_op, r0: fuel, r1: r1, r2: r2, imm: target };
         clear_peephole(st);
         return idx;
     }
@@ -182,12 +182,12 @@ fn try_fuse_cmp_branch(
             _ => IrOp.Nop,
         };
         if fused_op == IrOp.BrIfF64GtConst && st.last_fadd_ir == idx - 1 && idx >= 1 {
-            let fadd = mod.ir[idx - 1];
+            let fadd = ir[idx - 1];
             if fadd.op == IrOp.F64Add && fadd.r0 == r1 {
-                mod.ir[idx - 1] = IrInstr {
+                ir[idx - 1] = IrInstr {
                     op: IrOp.F64AddBrIfGtConst, r0: fadd.r1, r1: fadd.r2, r2: r2, imm: target,
                 };
-                mod.ir.resize(idx, IrInstr { .. });
+                ir.resize(idx, IrInstr { .. });
                 clear_peephole(st);
                 return idx - 1;
             }
@@ -195,7 +195,7 @@ fn try_fuse_cmp_branch(
     }
 
     guard fused_op != IrOp.Nop else { return -1; }
-    mod.ir[idx] = IrInstr { op: fused_op, r0: fuel, r1: r1, r2: r2, imm: target };
+    ir[idx] = IrInstr { op: fused_op, r0: fuel, r1: r1, r2: r2, imm: target };
     clear_peephole(st);
     return idx;
 }
@@ -214,20 +214,22 @@ fn compile_branch(mod: Module&, st: CompState&, depth: u32, is_cond: bool) -> Wa
         if !cur_dead(st) {
             st.block_ops = 0;
             if tf.kind == CTRL_KIND_FUNC {
-                guard emit_return_epilogue(mod, st, arity, fuel) else { return WasmError.ValidationFailed; }
+                guard emit_return_epilogue(mod.ir, mod.const64, st, arity, fuel) else {
+                    return WasmError.ValidationFailed;
+                }
                 mark_unreachable(st);
                 return WasmError.Ok;
             }
             if arity > 0 {
-                guard materialize_range_to_base(mod, st, tf.base_depth, arity) else {
+                guard materialize_range_to_base(mod.ir, mod.const64, st, tf.base_depth, arity) else {
                     return WasmError.ValidationFailed;
                 }
             }
             if tf.kind == CTRL_KIND_LOOP {
-                let _ = emit_ir(mod, st, IrInstr { op: IrOp.Br, r0: fuel, imm: tf.start_pc, .. });
+                let _ = emit_ir(mod.ir, st, IrInstr { op: IrOp.Br, r0: fuel, imm: tf.start_pc, .. });
             } else {
-                let br_idx = emit_ir(mod, st, IrInstr { op: IrOp.Br, r0: fuel, imm: 0, .. });
-                guard add_fixup(st, br_idx, t_idx) else { return WasmError.ValidationFailed; }
+                let br_idx = emit_ir(mod.ir, st, IrInstr { op: IrOp.Br, r0: fuel, imm: 0, .. });
+                guard add_fixup(mod, st, br_idx, t_idx) else { return WasmError.ValidationFailed; }
             }
         }
         mark_unreachable(st);
@@ -255,12 +257,12 @@ fn compile_branch(mod: Module&, st: CompState&, depth: u32, is_cond: bool) -> Wa
 
     if !needs_shift {
         if arity > 0 {
-            guard materialize_range_to_base(mod, st, tf.base_depth, arity) else {
+            guard materialize_range_to_base(mod.ir, mod.const64, st, tf.base_depth, arity) else {
                 return WasmError.ValidationFailed;
             }
         }
         let target_pc = if tf.kind == CTRL_KIND_LOOP { tf.start_pc } else { 0 };
-        var br_idx = try_fuse_cmp_branch(mod, st, cond_v, false, target_pc, fuel);
+        var br_idx = try_fuse_cmp_branch(mod.ir, st, cond_v, false, target_pc, fuel);
         let tidx = st.last_tee_ir;
         if br_idx < 0 && cond_v.kind == VK_LOCAL && is_last_ir(tidx, mod.ir.len) {
             let prev_t = mod.ir[tidx];
@@ -275,28 +277,28 @@ fn compile_branch(mod: Module&, st: CompState&, depth: u32, is_cond: bool) -> Wa
             }
         }
         if br_idx < 0 {
-            let r_c = ensure_in_reg(mod, st, cond_v, st.vstack.len);
-            br_idx = emit_ir(mod, st, IrInstr { op: IrOp.BrIf, r0: fuel, r1: r_c, imm: target_pc, .. });
+            let r_c = ensure_in_reg(mod.ir, mod.const64, st, cond_v, st.vstack.len);
+            br_idx = emit_ir(mod.ir, st, IrInstr { op: IrOp.BrIf, r0: fuel, r1: r_c, imm: target_pc, .. });
         }
         if tf.kind != CTRL_KIND_LOOP {
-            guard add_fixup(st, br_idx, t_idx) else { return WasmError.ValidationFailed; }
+            guard add_fixup(mod, st, br_idx, t_idx) else { return WasmError.ValidationFailed; }
         }
         return WasmError.Ok;
     }
 
-    let r_c = ensure_in_reg(mod, st, cond_v, st.vstack.len);
-    let skip_idx = emit_ir(mod, st, IrInstr { op: IrOp.BrIfZero, r0: fuel, r1: r_c, imm: 0, .. });
+    let r_c = ensure_in_reg(mod.ir, mod.const64, st, cond_v, st.vstack.len);
+    let skip_idx = emit_ir(mod.ir, st, IrInstr { op: IrOp.BrIfZero, r0: fuel, r1: r_c, imm: 0, .. });
     if tf.kind == CTRL_KIND_FUNC {
-        guard emit_return_epilogue(mod, st, arity, 1) else { return WasmError.ValidationFailed; }
+        guard emit_return_epilogue(mod.ir, mod.const64, st, arity, 1) else { return WasmError.ValidationFailed; }
     } else {
-        guard materialize_range_to_base(mod, st, tf.base_depth, arity) else {
+        guard materialize_range_to_base(mod.ir, mod.const64, st, tf.base_depth, arity) else {
             return WasmError.ValidationFailed;
         }
         if tf.kind == CTRL_KIND_LOOP {
-            let _ = emit_ir(mod, st, IrInstr { op: IrOp.Br, r0: 1, imm: tf.start_pc, .. });
+            let _ = emit_ir(mod.ir, st, IrInstr { op: IrOp.Br, r0: 1, imm: tf.start_pc, .. });
         } else {
-            let br_idx = emit_ir(mod, st, IrInstr { op: IrOp.Br, r0: 1, imm: 0, .. });
-            guard add_fixup(st, br_idx, t_idx) else { return WasmError.ValidationFailed; }
+            let br_idx = emit_ir(mod.ir, st, IrInstr { op: IrOp.Br, r0: 1, imm: 0, .. });
+            guard add_fixup(mod, st, br_idx, t_idx) else { return WasmError.ValidationFailed; }
         }
     }
     if skip_idx >= 0 && skip_idx < mod.ir.len {
@@ -309,11 +311,11 @@ fn compile_br_table(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -
     let count, ok_c = decode_u32_leb(code, ip);
     guard ok_c && count <= mod.limits.max_br_table_targets else { return WasmError.ValidationFailed; }
     let ctrl_top = st.ctrl.len;
-    if st.br_depths.len > 0 { st.br_depths.clear(); }
-    for _ in count as i64 {
+    let depths_ip = ip;
+    let depths_len: i64 = count;
+    for _ in depths_len {
         let d, ok_d = decode_u32_leb(code, ip);
         guard ok_d && d < ctrl_top else { return WasmError.ValidationFailed; }
-        st.br_depths.push(d);
     }
     let def_d, ok_def = decode_u32_leb(code, ip);
     guard ok_def && def_d < ctrl_top else { return WasmError.ValidationFailed; }
@@ -323,7 +325,9 @@ fn compile_br_table(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -
     let def_tf = st.ctrl[ctrl_top - 1 - def_d];
     let def_arity = ctrl_branch_arity(def_tf);
     guard validate_ctrl_types(mod, st, def_tf, true, false) else { return WasmError.TypeValidationFailed; }
-    for d in st.br_depths {
+    var scan_ip = depths_ip;
+    for _ in depths_len {
+        let d, _ = decode_u32_leb(code, scan_ip);
         let ti = ctrl_top - 1 - d;
         guard ti >= 0 && ti < ctrl_top else { return WasmError.ValidationFailed; }
         let tf = st.ctrl[ti];
@@ -335,22 +339,27 @@ fn compile_br_table(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -
         return WasmError.Ok;
     }
 
-    let r_idx = ensure_in_reg(mod, st, idx_v, st.vstack.len);
+    let r_idx = ensure_in_reg(mod.ir, mod.const64, st, idx_v, st.vstack.len);
     let fuel = ir_fuel_byte(st.block_ops);
     st.block_ops = 0;
 
     let bt_idx = mod.br_tables.len as! u32;
     let tgt_start = mod.br_targets.len as! u32;
-    let _ = emit_ir(mod, st, IrInstr { op: IrOp.BrTable, r0: fuel, r1: r_idx, imm: bt_idx, .. });
-    let depths_len = st.br_depths.len;
+    let _ = emit_ir(mod.ir, st, IrInstr { op: IrOp.BrTable, r0: fuel, r1: r_idx, imm: bt_idx, .. });
     for _ in depths_len { mod.br_targets.push(0); }
     let def_slot = mod.br_targets.len;
     mod.br_targets.push(0);
     mod.br_tables.push(BrTableDesc { start: tgt_start, count: count, default_pc: def_slot as! u32 });
 
     let ts_i: i64 = tgt_start;
+    var emit_ip = depths_ip;
     for j in depths_len + 1 {
-        let d = if j < depths_len { st.br_depths[j] } else { def_d };
+        let d = if j < depths_len {
+            let dv, _ = decode_u32_leb(code, emit_ip);
+            dv
+        } else {
+            def_d
+        };
         let t_idx = ctrl_top - 1 - d;
         guard t_idx >= 0 && t_idx < st.ctrl.len else { return WasmError.ValidationFailed; }
         let tf = st.ctrl[t_idx];
@@ -361,22 +370,24 @@ fn compile_br_table(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -
             if tf.kind == CTRL_KIND_LOOP {
                 mod.br_targets[tbl_pos] = tf.start_pc;
             } else {
-                guard add_fixup(st, tbl_pos, t_idx, true) else { return WasmError.ValidationFailed; }
+                guard add_fixup(mod, st, tbl_pos, t_idx, true) else { return WasmError.ValidationFailed; }
             }
         } else {
             mod.br_targets[tbl_pos] = mod.ir.len as! u32;
             clear_peephole(st);
             if tf.kind == CTRL_KIND_FUNC {
-                guard emit_return_epilogue(mod, st, arity, 1) else { return WasmError.ValidationFailed; }
+                guard emit_return_epilogue(mod.ir, mod.const64, st, arity, 1) else {
+                    return WasmError.ValidationFailed;
+                }
             } else {
-                guard materialize_range_to_base(mod, st, tf.base_depth, arity, false) else {
+                guard materialize_range_to_base(mod.ir, mod.const64, st, tf.base_depth, arity, false) else {
                     return WasmError.ValidationFailed;
                 }
                 if tf.kind == CTRL_KIND_LOOP {
-                    let _ = emit_ir(mod, st, IrInstr { op: IrOp.Br, r0: 1, imm: tf.start_pc, .. });
+                    let _ = emit_ir(mod.ir, st, IrInstr { op: IrOp.Br, r0: 1, imm: tf.start_pc, .. });
                 } else {
-                    let br_i = emit_ir(mod, st, IrInstr { op: IrOp.Br, r0: 1, imm: 0, .. });
-                    guard add_fixup(st, br_i, t_idx) else { return WasmError.ValidationFailed; }
+                    let br_i = emit_ir(mod.ir, st, IrInstr { op: IrOp.Br, r0: 1, imm: 0, .. });
+                    guard add_fixup(mod, st, br_i, t_idx) else { return WasmError.ValidationFailed; }
                 }
             }
         }
@@ -409,19 +420,21 @@ fn compile_block_open(mod: Module&, st: CompState&, code: const u8[:], ip: i64&,
             if !v.poly && v.vt != ctrl_param_vt(mod, next_ctrl, j) { return WasmError.TypeValidationFailed; }
         }
         if !dead {
-            let moved = preserve_all_locals(mod, st, st.vstack.len);
+            let moved = preserve_all_locals(mod.ir, mod.const64, st, st.vstack.len);
             if pa_i > 0 {
-                guard materialize_range_to_base(mod, st, base_d, pa_i) else { return WasmError.ValidationFailed; }
+                guard materialize_range_to_base(mod.ir, mod.const64, st, base_d, pa_i) else {
+                    return WasmError.ValidationFailed;
+                }
             }
             if op == OP_IF {
                 let fuel = ir_fuel_byte(st.block_ops);
                 st.block_ops = 0;
                 if !moved && pa_i == 0 {
-                    if_br = try_fuse_cmp_branch(mod, st, cond_v, true, 0, fuel);
+                    if_br = try_fuse_cmp_branch(mod.ir, st, cond_v, true, 0, fuel);
                 }
                 if if_br < 0 {
-                    let r_c = ensure_in_reg(mod, st, cond_v, st.vstack.len);
-                    if_br = emit_ir(mod, st, IrInstr { op: IrOp.BrIfZero, r0: fuel, r1: r_c, imm: 0, .. });
+                    let r_c = ensure_in_reg(mod.ir, mod.const64, st, cond_v, st.vstack.len);
+                    if_br = emit_ir(mod.ir, st, IrInstr { op: IrOp.BrIfZero, r0: fuel, r1: r_c, imm: 0, .. });
                 }
             } else if op == OP_LOOP {
                 clear_peephole(st);
@@ -441,8 +454,8 @@ fn compile_block_open(mod: Module&, st: CompState&, code: const u8[:], ip: i64&,
     }
     next_ctrl.kind = if op == OP_LOOP { CTRL_KIND_LOOP } else if op == OP_IF { CTRL_KIND_IF } else { CTRL_KIND_BLOCK };
     next_ctrl.start_pc = mod.ir.len as! u32;
-    next_ctrl.if_br_idx = if_br;
-    next_ctrl.base_depth = base_d;
+    next_ctrl.if_br_idx = if_br as! i32;
+    next_ctrl.base_depth = base_d as! i32;
     next_ctrl.unreachable = false;
     next_ctrl.dead = dead;
     st.ctrl.push(next_ctrl);
@@ -462,14 +475,14 @@ fn compile_else(mod: Module&, st: CompState&) -> WasmError {
         if !f.unreachable {
             let ra_i: i64 = f.results_arity;
             if ra_i > 0 {
-                guard materialize_range_to_base(mod, st, f.base_depth, ra_i) else {
+                guard materialize_range_to_base(mod.ir, mod.const64, st, f.base_depth, ra_i) else {
                     return WasmError.ValidationFailed;
                 }
             }
             let fuel = ir_fuel_byte(st.block_ops);
             st.block_ops = 0;
-            let end_br = emit_ir(mod, st, IrInstr { op: IrOp.Br, r0: fuel, imm: 0, .. });
-            guard add_fixup(st, end_br, cur_idx) else { return WasmError.ValidationFailed; }
+            let end_br = emit_ir(mod.ir, st, IrInstr { op: IrOp.Br, r0: fuel, imm: 0, .. });
+            guard add_fixup(mod, st, end_br, cur_idx) else { return WasmError.ValidationFailed; }
         }
         if f.if_br_idx >= 0 && f.if_br_idx < mod.ir.len {
             mod.ir[f.if_br_idx].imm = mod.ir.len as! u32;
@@ -477,11 +490,12 @@ fn compile_else(mod: Module&, st: CompState&) -> WasmError {
     }
     st.ctrl[cur_idx].unreachable = false;
     st.ctrl[cur_idx].dead = parent_dead;
-    if f.base_depth >= 0 && f.base_depth <= st.vstack.len {
-        st.vstack.resize(f.base_depth, VSlot { .. });
+    let f_bd: i64 = f.base_depth;
+    if f_bd >= 0 && f_bd <= st.vstack.len {
+        st.vstack.resize(f_bd);
     }
     for j in f.params_arity as i64 {
-        let h = if parent_dead { 0 } else { home_slot(st, f.base_depth + j) };
+        let h = if parent_dead { 0 } else { home_slot(st, f_bd + j) };
         let _ = push_vslot(st, VSlot { kind: VK_TEMP, vt: ctrl_param_vt(mod, f, j), reg: h, .. });
     }
     clear_peephole(st);
@@ -507,9 +521,9 @@ fn compile_end(mod: Module&, st: CompState&, at_eof: bool) -> WasmError, bool {
     if closed.kind == CTRL_KIND_FUNC {
         guard at_eof else { return WasmError.ValidationFailed, false; }
         let fuel = ir_fuel_byte(st.block_ops);
-        if closed.fixup_head >= 0 {
+        if closed.ir_fixup_head >= 0 || closed.tbl_fixup_head >= 0 {
             if !closed.unreachable && ra_i > 0 {
-                guard materialize_range_to_base(mod, st, 0, ra_i) else {
+                guard materialize_range_to_base(mod.ir, mod.const64, st, 0, ra_i) else {
                     return WasmError.ValidationFailed, false;
                 }
             }
@@ -521,13 +535,17 @@ fn compile_end(mod: Module&, st: CompState&, at_eof: bool) -> WasmError, bool {
                     kind: VK_TEMP, vt: ctrl_result_vt(mod, closed, j), reg: home_slot(st, j), ..
                 });
             }
-            guard emit_return_epilogue(mod, st, ra_i, fuel) else { return WasmError.ValidationFailed, false; }
+            guard emit_return_epilogue(mod.ir, mod.const64, st, ra_i, fuel) else {
+                return WasmError.ValidationFailed, false;
+            }
         } else if !closed.unreachable {
             st.ctrl.clear();
-            guard emit_return_epilogue(mod, st, ra_i, fuel) else { return WasmError.ValidationFailed, false; }
+            guard emit_return_epilogue(mod.ir, mod.const64, st, ra_i, fuel) else {
+                return WasmError.ValidationFailed, false;
+            }
         } else {
             st.ctrl.clear();
-            let _ = emit_ir(mod, st, IrInstr { op: IrOp.TrapUnreach, .. });
+            let _ = emit_ir(mod.ir, st, IrInstr { op: IrOp.TrapUnreach, .. });
         }
         return WasmError.Ok, true;
     }
@@ -536,7 +554,7 @@ fn compile_end(mod: Module&, st: CompState&, at_eof: bool) -> WasmError, bool {
     let parent_dead = st.ctrl[cur_idx - 1].dead || st.ctrl[cur_idx - 1].unreachable;
     if !parent_dead {
         if !closed.unreachable && ra_i > 0 {
-            guard materialize_range_to_base(mod, st, closed.base_depth, ra_i) else {
+            guard materialize_range_to_base(mod.ir, mod.const64, st, closed.base_depth, ra_i) else {
                 return WasmError.ValidationFailed, false;
             }
         }
@@ -547,11 +565,12 @@ fn compile_end(mod: Module&, st: CompState&, at_eof: bool) -> WasmError, bool {
         patch_fixups(mod, st, cur_idx, end_pc);
     }
     st.ctrl.pop();
-    if closed.base_depth >= 0 && closed.base_depth <= st.vstack.len {
-        st.vstack.resize(closed.base_depth, VSlot { .. });
+    let c_bd: i64 = closed.base_depth;
+    if c_bd >= 0 && c_bd <= st.vstack.len {
+        st.vstack.resize(c_bd);
     }
     for j in ra_i {
-        let h = if parent_dead { 0 } else { home_slot(st, closed.base_depth + j) };
+        let h = if parent_dead { 0 } else { home_slot(st, c_bd + j) };
         if !parent_dead { touch_reg(st, h); }
         let _ = push_vslot(st, VSlot { kind: VK_TEMP, vt: ctrl_result_vt(mod, closed, j), reg: h, .. });
     }

@@ -7,12 +7,14 @@ namespace gosling;
 
 import std;
 import .types;
+import .leb128;
 import .opcodes;
 import .ir;
 import .module;
 import .decode;
 import .ir_builder;
 import .compile_ctrl;
+import .compile_numeric;
 import .compile_ops;
 
 // Validates a single function body with strict W3C Section 3 typing and compiles it in one pass into `mod.ir`.
@@ -85,13 +87,47 @@ fn validate_function(mod: Module&, st: CompState&, fn_idx: i64) -> WasmError {
         ..
     });
 
+    let type_vals_s = mod.type_vals[..];
+    let local_decls_s = mod.local_decls[..];
+    let mem_cnt = mod.memories.len;
     var ip: i64 = 0;
     while ip < code.len {
         let op = code[ip];
         ip += 1;
         st.block_ops += 1;
 
-        if op == OP_BLOCK || op == OP_LOOP || op == OP_IF {
+        if op == OP_LOCAL_GET {
+            let l_idx, ok_l = decode_u32_leb(code, ip);
+            let li: i64 = l_idx;
+            let lvt, ok_vt = lookup_local_type(type_vals_s, local_decls_s, st, li);
+            guard ok_l && ok_vt else { return WasmError.ValidationFailed; }
+            if st.ext_locals {
+                let dst = if cur_dead(st) { 0 } else { home_slot(st, st.vstack.len) };
+                let slot_off = (MAX_FRAME_SLOTS + li) as! u32;
+                let err = emit_push(mod.ir, st, IrInstr { op: IrOp.LocalGetExt, r0: dst, imm: slot_off, .. }, lvt);
+                guard err == WasmError.Ok else { return err; }
+            } else {
+                guard push_vslot(st, VSlot { kind: VK_LOCAL, vt: lvt, reg: l_idx as! u8, .. }) else {
+                    return WasmError.ValidationFailed;
+                }
+            }
+        } else if op == OP_I32_CONST {
+            let val, ok_v = decode_i32_leb(code, ip);
+            guard ok_v && push_vslot(st, VSlot { kind: VK_CONST32, vt: ValType.I32, bits: val as! u32, .. }) else {
+                return WasmError.ValidationFailed;
+            }
+        } else if op == OP_LOCAL_SET || op == OP_LOCAL_TEE {
+            let err = compile_local_set_tee(
+                type_vals_s, local_decls_s, mod.ir, mod.const64, st, code, ip, op == OP_LOCAL_TEE,
+            );
+            guard err == WasmError.Ok else { return err; }
+        } else if op >= OP_I32_EQZ && op <= OP_I64_EXTEND32_S {
+            let err = compile_numeric_op(mod.ir, mod.const64, st, op);
+            guard err == WasmError.Ok else { return err; }
+        } else if op >= OP_I32_LOAD && op <= OP_I64_STORE32 {
+            let err = compile_memory_op(mod.ir, mod.const64, mem_cnt, st, op, code, ip);
+            guard err == WasmError.Ok else { return err; }
+        } else if op == OP_BLOCK || op == OP_LOOP || op == OP_IF {
             let err = compile_block_open(mod, st, code, ip, op);
             guard err == WasmError.Ok else { return err; }
         } else if op == OP_ELSE {

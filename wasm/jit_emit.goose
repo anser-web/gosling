@@ -80,18 +80,26 @@ struct JitBailFixup {
 
 // Out-of-line fuel bailout for a promoted inner loop (flushes pinned dirty regs only on OutOfFuel).
 struct JitLoopBail {
-    disp_off:  u32     = 0,
-    resume_pc: u32     = 0,
-    target_pc: u32     = 0,
-    cost:      u8      = 0,
-    need_res:  bool    = false, // true when resume_pc == B (BrIf*), false when resume_pc == L
-    g_cnt:     u8      = 0,
-    x_cnt:     u8      = 0,
-    g_vreg:    u8[6]   = [0, 0, 0, 0, 0, 0],
-    g_slot:    u8[6]   = [0, 0, 0, 0, 0, 0],
-    x_vreg:    u8[8]   = [0, 0, 0, 0, 0, 0, 0, 0],
-    x_slot:    u8[8]   = [0, 0, 0, 0, 0, 0, 0, 0],
-    x_is_f64:  bool[8] = [false, false, false, false, false, false, false, false],
+    disp_off:      u32   = 0,
+    resume_pc:     u32   = 0,
+    target_pc:     u32   = 0,
+    cost:          u8    = 0,
+    need_res:      bool  = false, // true when resume_pc == B (BrIf*), false when resume_pc == L
+    g_cnt:         u8    = 0,
+    x_cnt:         u8    = 0,
+    x_is_f64_mask: u8    = 0,
+    g_vreg:        u8[6] = [0, 0, 0, 0, 0, 0],
+    g_slot:        u8[6] = [0, 0, 0, 0, 0, 0],
+    x_vreg:        u8[8] = [0, 0, 0, 0, 0, 0, 0, 0],
+    x_slot:        u8[8] = [0, 0, 0, 0, 0, 0, 0, 0],
+}
+
+// Read-only slice view of `Module` passed as a single pointer (avoids 42-arg `root struct` ABI).
+struct JitModView {
+    const64:    const u64[:],
+    br_tables:  const BrTableDesc[:],
+    br_targets: const u32[:],
+    funcs:      const FunctionBody[:],
 }
 
 root struct JitBuilder {
@@ -377,20 +385,20 @@ fn jit_emit_copy_qwords(c: u8[>..]&) {
 
 // Computes a bitmask of non-param locals `0..min(8, non_param_locals)-1` that may be read before write.
 // Locals proven to be written before any read on every path skip redundant zero-stores in `CallInternal`.
-fn jit_callee_zero_mask(mod: const Module&, callee: FunctionBody, lbits: const u64[:]) -> u8 {
+fn jit_callee_zero_mask(ir: const IrInstr[:], callee: FunctionBody, lbits: const u64[:]) -> u8 {
     let l_cnt: i64 = callee.non_param_locals;
     guard l_cnt > 0 && l_cnt <= 8 && !callee.has_ref_locals && !callee.ext_locals else { return 0xFF; }
     let l_base: i64 = callee.param_count;
     let start:  i64 = callee.ir_start;
     let end:    i64 = start + callee.ir_len;
-    guard start >= 0 && start < end && end <= mod.ir.len else { return 0xFF; }
+    guard start >= 0 && start < end && end <= ir.len else { return 0xFF; }
 
     var entry_def: u8   = 0;
     var block_def: u8   = 0;
     var needs_z:   u8   = 0;
     var in_entry:  bool = true;
 
-    for &ins, off in mod.ir[start..end] {
+    for &ins, off in ir[start..end] {
         let pc = start + off;
         if off > 0 {
             let w = pc >> 6;
@@ -515,9 +523,16 @@ fn jit_callee_zero_mask(mod: const Module&, callee: FunctionBody, lbits: const u
 }
 
 // Emits native `call rel32` fast path for `CallInternal` with single-cmp combined csp/depth guard.
-fn jit_emit_call_internal(b: JitBuilder&, mod: const Module&, lbits: const u64[:], cur_pc: u32, ins: IrInstr) {
+fn jit_emit_call_internal(
+    b:      JitBuilder&,
+    ir:     const IrInstr[:],
+    funcs:  const FunctionBody[:],
+    lbits:  const u64[:],
+    cur_pc: u32,
+    ins:    IrInstr,
+) {
     let ci: i64 = ins.imm;
-    guard ci < mod.funcs.len else {
+    guard ci < funcs.len else {
         jit_emit_exit_now(b, cur_pc, JIT_TRAP_NONE, RUN_COLD);
         return;
     }
@@ -548,7 +563,7 @@ fn jit_emit_call_internal(b: JitBuilder&, mod: const Module&, lbits: const u64[:
     let meta: u32 = ((ins.r0 as u32) << 24) | (cur_pc + 1);
     x64_push_imm32(c, meta as! i32);
 
-    let callee = mod.funcs[ci];
+    let callee = funcs[ci];
     if callee.non_param_locals > 0 && callee.has_ref_locals {
         x64_push_imm32(c, 0);
         x64_alu_ri(c, true, 0, RBP, 1);
@@ -564,7 +579,7 @@ fn jit_emit_call_internal(b: JitBuilder&, mod: const Module&, lbits: const u64[:
         let l_base: i64 = callee.param_count;
         let l_cnt:  i64 = callee.non_param_locals;
         if l_cnt <= 8 {
-            let zmask = jit_callee_zero_mask(mod, callee, lbits);
+            let zmask = jit_callee_zero_mask(ir, callee, lbits);
             for k in l_cnt {
                 if (zmask & (((1 as u32) << (k as! u32)) as! u8)) != 0 {
                     x64_store_imm_disp(c, true, R12, ((l_base + k) as! i32) * 8, 0);

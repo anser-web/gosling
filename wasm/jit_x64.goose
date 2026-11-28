@@ -86,7 +86,7 @@ inline fn emit_modrm_reg(c: u8[>..]&, reg: u8, rm: u8) {
 }
 
 // Emits ModRM (+ SIB if rsp/r12) + disp0/disp8/disp32 for `[base + disp]`.
-fn emit_modrm_disp(c: u8[>..]&, reg: u8, base: u8, disp: i32) {
+inline fn emit_modrm_disp(c: u8[>..]&, reg: u8, base: u8, disp: i32) {
     let b3 = base & 7;
     let r3 = (reg & 7) << 3;
     if disp == 0 && b3 != 5 {
@@ -114,7 +114,7 @@ inline fn emit_modrm_sib_disp32(c: u8[>..]&, reg: u8, base: u8, index: u8, disp:
 }
 
 // Emits ModRM + SIB for `[base + index * scale]` (`scale_log2` in 0..3).
-fn emit_modrm_sib(c: u8[>..]&, reg: u8, base: u8, index: u8, scale_log2: u8) {
+inline fn emit_modrm_sib(c: u8[>..]&, reg: u8, base: u8, index: u8, scale_log2: u8) {
     let b3 = base & 7;
     let i3 = index & 7;
     let r3 = (reg & 7) << 3;

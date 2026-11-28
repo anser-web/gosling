@@ -71,21 +71,30 @@ inline fn jit_is_cold_op(op: IrOp) -> bool {
     };
 }
 
-// Single O(N) pass marking every basic-block leader into a stack-resident 65,536-PC bitset
-// (zero data stacks; PCs >= 65,536 conservatively default to `true` in `jit_is_leader`).
-fn jit_build_leader_bits(mod: const Module&, bs: u64[:]) {
-    let n = mod.ir.len;
+inline fn jit_is_loop_head(bits: const u64[:], pc: i64) -> bool {
+    let w = pc >> 6;
+    guard pc >= 0 && w < bits.len else { return false; }
+    return (bits[w] & ((1 as u64) << ((pc & 63) as! u64))) != 0;
+}
+
+// Single O(N) pass marking every basic-block leader and every backward-branch loop header
+// into stack-resident bitsets (zero data stacks; PCs >= 8,192 conservatively default to leader=true).
+fn jit_build_leader_bits(ir: const IrInstr[:], mv: const JitModView&, bs: u64[:], lheads: u64[:]) {
+    let n = ir.len;
     jit_mark_leader(bs, 0, n);
     jit_mark_leader(bs, n, n);
-    for &f in mod.funcs {
+    for &f in mv.funcs {
         jit_mark_leader(bs, f.ir_start, n);
     }
-    for t in mod.br_targets {
+    for t in mv.br_targets {
         jit_mark_leader(bs, t, n);
     }
-    for &ins, pc in mod.ir {
+    for &ins, pc in ir {
         if ins.op == IrOp.Br || jit_is_cond_branch_op(ins.op) {
             jit_mark_leader(bs, ins.imm, n);
+            if ins.imm <= pc {
+                jit_mark_leader(lheads, ins.imm, n);
+            }
         }
         if ins.op == IrOp.Br || ins.op == IrOp.BrTable || ins.op == IrOp.TrapUnreach
             || ins.op == IrOp.CallInternal || ins.op == IrOp.Ret0 || ins.op == IrOp.Ret1
@@ -96,13 +105,68 @@ fn jit_build_leader_bits(mod: const Module&, bs: u64[:]) {
     }
 }
 
+const JIT_CAT_COLD:   u8 = 0;
+const JIT_CAT_BRANCH: u8 = 1;
+const JIT_CAT_MISC:   u8 = 2;
+const JIT_CAT_MEM:    u8 = 3;
+const JIT_CAT_I32:    u8 = 4;
+const JIT_CAT_I64:    u8 = 5;
+const JIT_CAT_FP:     u8 = 6;
+
+inline fn jit_op_category(op: IrOp) -> u8 {
+    return match op {
+        Br, BrIf, BrIfZero,
+        BrIfI32Eq, BrIfI32Ne, BrIfI32LtS, BrIfI32LtU, BrIfI32GtS, BrIfI32GtU,
+        BrIfI32LeS, BrIfI32LeU, BrIfI32GeS, BrIfI32GeU,
+        BrIfI32EqImm, BrIfI32NeImm, BrIfI32LtSImm, BrIfI32LtUImm, BrIfI32GtSImm,
+        BrIfI32GtUImm, BrIfI32LeSImm, BrIfI32LeUImm, BrIfI32GeSImm, BrIfI32GeUImm,
+        BrIfF64Lt, BrIfF64Gt, BrIfF64Le, BrIfF64Ge,
+        BrIfNotF64Lt, BrIfNotF64Gt, BrIfNotF64Le, BrIfNotF64Ge,
+        BrIfF64LtConst, BrIfF64GtConst, BrIfF64LeConst, BrIfF64GeConst,
+        BrIfNotF64LtConst, BrIfNotF64GtConst, BrIfNotF64LeConst, BrIfNotF64GeConst,
+        I32AddBrIfLeS, I32AddBrIfLtS, I32AddBrIfLeU, I32AddBrIfLtU, I32AddBrIfNe,
+        I32IncBrIfLtS, I32IncBrIfLeS, I32IncBrIfLtU, I32IncBrIfLeU, I32IncBrIfNe,
+        I32AddImmBrIfNe, I32DecBrIf, F64AddBrIfGtConst, BrTable => JIT_CAT_BRANCH,
+        Nop, TrapUnreach, Mov, ConstU32, Const64, Select, GlobalGet, GlobalSet,
+        RefNull, RefIsNull, RefFunc => JIT_CAT_MISC,
+        I32Load, I32LoadAdd, I64Load, F32Load, F64Load,
+        I32Load8S, I32Load8U, I32Load8UAdd, I32Load16S, I32Load16U,
+        I64Load8S, I64Load8U, I64Load16S, I64Load16U, I64Load32S, I64Load32U,
+        I32Store, I32StoreAdd, I64Store, I32Store8, I32Store8Imm, I32Store8ImmAdd,
+        I32Store16, I64Store8, I64Store16, I64Store32, MemorySize => JIT_CAT_MEM,
+        I32Add, I32Sub, I32Mul, I32DivS, I32DivU, I32RemS, I32RemU,
+        I32And, I32Or, I32Xor, I32Shl, I32ShrS, I32ShrU, I32Rotl, I32Rotr,
+        I32AddImm, I32SubImm, I32MulImm, I32AndImm, I32OrImm, I32XorImm,
+        I32ShlImm, I32ShrSImm, I32ShrUImm, I32RotlImm, I32RotrImm,
+        I32XorRotlImm, I32AddRotlImm, I32XorShrUImm,
+        I32Eqz, I32Clz, I32Ctz,
+        I32Eq, I32Ne, I32LtS, I32LtU, I32GtS, I32GtU, I32LeS, I32LeU, I32GeS, I32GeU,
+        I32EqImm, I32NeImm, I32LtSImm, I32LtUImm, I32GtSImm, I32GtUImm,
+        I32LeSImm, I32LeUImm, I32GeSImm, I32GeUImm => JIT_CAT_I32,
+        I64Add, I64Sub, I64Mul, I64MulConst, I64XorMulConst,
+        I64DivS, I64DivU, I64RemS, I64RemU,
+        I64And, I64Or, I64Xor, I64Shl, I64ShrS, I64ShrU, I64ShrUImm, I64Rotl, I64Rotr,
+        I64Eqz, I64Clz, I64Ctz,
+        I64Eq, I64Ne, I64LtS, I64LtU, I64GtS, I64GtU, I64LeS, I64LeU, I64GeS, I64GeU => JIT_CAT_I64,
+        F32Add, F32Sub, F32Mul, F32Div, F32Cmp,
+        F64Add, F64Sub, F64Mul, F64Div, F64AddConst, F64SubConst, F64MulConst,
+        F64MulAdd, F64SubAdd, F64Cmp, F64CmpConst,
+        I32WrapI64, I64ExtendI32S, I64ExtendI32U,
+        F64ConvertI32S, F64ConvertI32U, F32ConvertI32S, F32ConvertI32U,
+        F64PromoteF32, F32DemoteF64,
+        I32Extend8S, I32Extend16S, I64Extend8S, I64Extend16S, I64Extend32S => JIT_CAT_FP,
+        _ => JIT_CAT_COLD,
+    };
+}
+
 // Emits a single IR instruction body inside `jit_compile_module` (shared by main loop and hoisted loop clones).
 fn jit_emit_ir_instr(
     b:              JitBuilder&,
     rc:             RegCache&,
     pc_offsets:     u32[>..]&,
     lp:             const JitLoopPlan&,
-    mod:            const Module&,
+    ir:             const IrInstr[:],
+    mv:             const JitModView&,
     lbits:          const u64[:],
     pc:             i64,
     ins:            IrInstr,
@@ -113,18 +177,25 @@ fn jit_emit_ir_instr(
     if ins.op == IrOp.CallInternal {
         rc_flush_all_and_clear(b.code, rc);
         if pc < pc_offsets.len { pc_offsets[pc] = b.code.len as! u32; }
-        jit_emit_call_internal(b, mod, lbits, cur_pc, ins);
-    } else if ins.op == IrOp.Ret0 || ins.op == IrOp.Ret1 || ins.op == IrOp.RetI32Add || ins.op == IrOp.RetN {
+        jit_emit_call_internal(b, ir, mv.funcs, lbits, cur_pc, ins);
+        return false;
+    }
+    if ins.op == IrOp.Ret0 || ins.op == IrOp.Ret1 || ins.op == IrOp.RetI32Add || ins.op == IrOp.RetN {
         rc_flush_all_and_clear(b.code, rc);
         if pc < pc_offsets.len { pc_offsets[pc] = b.code.len as! u32; }
         jit_emit_return(b, cur_pc, ins);
-    } else if jit_emit_branch_op(b, rc, pc_offsets, lp, mod, cur_pc, ins, cur_is_leader, next_is_leader) {
-    } else if jit_emit_misc_op(b, rc, mod, cur_pc, ins) {
-    } else if jit_emit_mem_op(b, rc, cur_pc, ins) {
-    } else if jit_emit_i32_op(b, rc, cur_pc, ins) {
-    } else if jit_emit_i64_op(b, rc, mod, cur_pc, ins) {
-    } else if jit_emit_float_and_conv(b, rc, ins) {
-    } else {
+        return false;
+    }
+    let handled = match jit_op_category(ins.op) {
+        JIT_CAT_BRANCH => jit_emit_branch_op(b, rc, pc_offsets, lp, mv.br_tables, cur_pc, ins, cur_is_leader, next_is_leader),
+        JIT_CAT_MISC => jit_emit_misc_op(b, rc, mv.const64, cur_pc, ins),
+        JIT_CAT_MEM => jit_emit_mem_op(b, rc, cur_pc, ins),
+        JIT_CAT_I32 => jit_emit_i32_op(b, rc, cur_pc, ins),
+        JIT_CAT_I64 => jit_emit_i64_op(b, rc, mv.const64, cur_pc, ins),
+        JIT_CAT_FP => jit_emit_float_and_conv(b.code, rc, ins),
+        _ => false,
+    };
+    if !handled {
         rc_flush_all_and_clear(b.code, rc);
         if pc < pc_offsets.len { pc_offsets[pc] = b.code.len as! u32; }
         jit_emit_exit_now(b, cur_pc, JIT_TRAP_NONE, RUN_COLD);
@@ -139,7 +210,8 @@ fn jit_emit_hoisted_loop(
     rc:         RegCache&,
     pc_offsets: u32[>..]&,
     lp:         JitLoopPlan&,
-    mod:        const Module&,
+    ir:         const IrInstr[:],
+    mv:         const JitModView&,
     lbits:      const u64[:],
 ) {
     jit_emit_loop_preheader(b.code, rc, lp);
@@ -150,14 +222,14 @@ fn jit_emit_hoisted_loop(
     let head = lp.head_pc;
     let tail = lp.tail_pc;
     let ir_end = tail + 1;
-    guard head >= 0 && head < ir_end && ir_end <= mod.ir.len else { return; }
-    let body = mod.ir[head..ir_end];
+    guard head >= 0 && head < ir_end && ir_end <= ir.len else { return; }
+    let body = ir[head..ir_end];
     for &ins, off in body {
         let p = head + off;
         if off > 0 { pc_offsets.push(b.code.len as! u32); }
         let is_l = off == 0;
         let next_l = jit_is_leader(lbits, p + 1);
-        let _ = jit_emit_ir_instr(b, rc, pc_offsets, lp, mod, lbits, p, ins, is_l, next_l);
+        let _ = jit_emit_ir_instr(b, rc, pc_offsets, lp, ir, mv, lbits, p, ins, is_l, next_l);
     }
     let skip_slow = x64_jmp_rel32(b.code);
 
@@ -172,7 +244,7 @@ fn jit_emit_hoisted_loop(
         let p = head + off;
         let is_l = off == 0;
         let next_l = jit_is_leader(lbits, p + 1);
-        let _ = jit_emit_ir_instr(b, rc, pc_offsets, lp, mod, lbits, p, ins, is_l, next_l);
+        let _ = jit_emit_ir_instr(b, rc, pc_offsets, lp, ir, mv, lbits, p, ins, is_l, next_l);
     }
     patch_rel32(b.code, skip_slow, b.code.len);
     lp.active = false;
@@ -185,42 +257,50 @@ fn jit_compile_module(jit: JitModule&, mod: const Module&) -> bool {
     guard mod.validated && native_jit_is_supported() != 0 && mod.ir.len < 0x00FFFFFF else { return false; }
 
     let is_sysv = native_jit_abi() != 0;
+    let ir = mod.ir[..];
+    let mv = JitModView {
+        const64:    mod.const64[..],
+        br_tables:  mod.br_tables[..],
+        br_targets: mod.br_targets[..],
+        funcs:      mod.funcs[..],
+    };
     var leader_bits = default<u64[128]>();
+    var loop_head_bits = default<u64[128]>();
     let lbits = leader_bits[..];
-    jit_build_leader_bits(mod, lbits);
+    let lheads = loop_head_bits[..];
+    jit_build_leader_bits(ir, mv, lbits, lheads);
 
     var b = JitBuilder { .. };
     jit_emit_prologue(b, is_sysv);
 
     var rc = RegCache { .. };
-    rc_init(rc);
     var lp = JitLoopPlan { .. };
     var prev_was_cold = false;
     var skip_until_pc: i64 = -1;
 
-    for &ins, pc in mod.ir {
+    for &ins, pc in ir {
         if pc <= skip_until_pc { continue; }
         let cur_is_leader = jit_is_leader(lbits, pc) || prev_was_cold;
         prev_was_cold = false;
         let next_is_leader = jit_is_leader(lbits, pc + 1);
         if cur_is_leader {
             rc_flush_all_and_clear(b.code, rc);
-            lp = if b.loop_bails.len + 2 <= b.loop_bails.cap {
-                jit_try_plan_inner_loop(mod, lbits, pc)
+            if jit_is_loop_head(lheads, pc) && b.loop_bails.len + 2 <= b.loop_bails.cap {
+                lp = jit_try_plan_inner_loop(ir, lbits, pc);
             } else {
-                JitLoopPlan { .. }
-            };
+                lp.active = false;
+            }
         }
         jit.pc_offsets.push(b.code.len as! u32);
         if cur_is_leader && lp.active {
             if lp.hoist_mem {
                 skip_until_pc = lp.tail_pc;
-                jit_emit_hoisted_loop(b, rc, jit.pc_offsets, lp, mod, lbits);
+                jit_emit_hoisted_loop(b, rc, jit.pc_offsets, lp, ir, mv, lbits);
                 continue;
             }
             jit_emit_loop_preheader(b.code, rc, lp);
         }
-        prev_was_cold = jit_emit_ir_instr(b, rc, jit.pc_offsets, lp, mod, lbits, pc, ins, cur_is_leader, next_is_leader);
+        prev_was_cold = jit_emit_ir_instr(b, rc, jit.pc_offsets, lp, ir, mv, lbits, pc, ins, cur_is_leader, next_is_leader);
 
         if lp.active && pc >= lp.tail_pc {
             lp.active = false;
@@ -230,7 +310,7 @@ fn jit_compile_module(jit: JitModule&, mod: const Module&) -> bool {
     // End-of-IR sentinel offset
     rc_flush_all_and_clear(b.code, rc);
     jit.pc_offsets.push(b.code.len as! u32);
-    jit_emit_exit_now(b, mod.ir.len as! u32, JIT_TRAP_NONE, RUN_DONE);
+    jit_emit_exit_now(b, ir.len as! u32, JIT_TRAP_NONE, RUN_DONE);
 
     // Emit out-of-line cold bailouts and CallInternal combined csp/flush checks
     for &bf in b.bail_fixups {

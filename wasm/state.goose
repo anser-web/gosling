@@ -133,7 +133,7 @@ root struct Instance {
     is_instantiated: bool               = false,
 }
 
-fn inst_init_table(
+inline fn inst_init_table(
     inst:      Instance&,
     tbl_idx:   u32,
     elem_type: ValType,
@@ -246,7 +246,7 @@ fn inst_table_copy(inst: Instance&, dst_t: u32, src_t: u32, dst: u32, src: u32, 
     return TrapCode.None;
 }
 
-fn inst_init_memory(
+inline fn inst_init_memory(
     inst:           Instance&,
     mem_idx:        u32,
     min_pages:      u32,

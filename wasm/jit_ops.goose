@@ -397,7 +397,7 @@ fn jit_emit_i32_op(b: JitBuilder&, rc: RegCache&, cur_pc: u32, ins: IrInstr) -> 
     return true;
 }
 
-fn jit_emit_i64_op(b: JitBuilder&, rc: RegCache&, mod: const Module&, cur_pc: u32, ins: IrInstr) -> bool {
+fn jit_emit_i64_op(b: JitBuilder&, rc: RegCache&, const64: const u64[:], cur_pc: u32, ins: IrInstr) -> bool {
     let c .= b.code;
     match ins.op {
         I64Add => { jit_emit_alu_rr(c, rc, true, 0x01, true, ins); },
@@ -411,8 +411,8 @@ fn jit_emit_i64_op(b: JitBuilder&, rc: RegCache&, mod: const Module&, cur_pc: u3
             let rd = rc_alloc_gpr_dst(c, rc, ins.r0, p1);
             if rd != p1 { x64_mov_rr(c, true, rd, p1); }
             let ci: i64 = ins.imm;
-            if ci < mod.const64.len {
-                x64_mov_ri64(c, RCX, mod.const64[ci]);
+            if ci < const64.len {
+                x64_mov_ri64(c, RCX, const64[ci]);
             } else {
                 jit_load_const64(c, RCX, ins.imm);
             }
@@ -422,8 +422,8 @@ fn jit_emit_i64_op(b: JitBuilder&, rc: RegCache&, mod: const Module&, cur_pc: u3
             jit_emit_alu_rr(c, rc, true, 0x31, true, ins);
             let rd = rc_get_gpr(c, rc, ins.r0);
             let ci: i64 = ins.imm;
-            if ci < mod.const64.len {
-                x64_mov_ri64(c, RCX, mod.const64[ci]);
+            if ci < const64.len {
+                x64_mov_ri64(c, RCX, const64[ci]);
             } else {
                 jit_load_const64(c, RCX, ins.imm);
             }
@@ -470,8 +470,7 @@ fn jit_emit_i64_op(b: JitBuilder&, rc: RegCache&, mod: const Module&, cur_pc: u3
 }
 
 // Emits all `f32`/`f64` arithmetic, comparisons, and fast conversions. Returns true if handled.
-fn jit_emit_float_and_conv(b: JitBuilder&, rc: RegCache&, ins: IrInstr) -> bool {
-    let c .= b.code;
+fn jit_emit_float_and_conv(c: u8[>..]&, rc: RegCache&, ins: IrInstr) -> bool {
     match ins.op {
         F32Add => { jit_emit_xmm_bin(c, rc, false, 0x58, ins); },
         F32Sub => { jit_emit_xmm_bin(c, rc, false, 0x5C, ins); },

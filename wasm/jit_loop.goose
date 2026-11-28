@@ -237,9 +237,8 @@ fn loop_classify_instr(
 
 // O(B - L) analyzer for a single-entry inner loop starting at `head_pc` (with no internal leaders).
 // Scans forward up to `MAX_PROMOTE_LOOP_LEN` ops to find a single back-edge to `head_pc`.
-fn jit_try_plan_inner_loop(mod: const Module&, lbits: const u64[:], head_pc: i64) -> JitLoopPlan {
+fn jit_try_plan_inner_loop(ir: const IrInstr[:], lbits: const u64[:], head_pc: i64) -> JitLoopPlan {
     var plan = JitLoopPlan { .. };
-    let ir = mod.ir[..];
     let n = ir.len;
     guard head_pc >= 0 && head_pc < n else { return plan; }
     let max_pc = min(n - 1, head_pc + MAX_PROMOTE_LOOP_LEN);
@@ -763,7 +762,7 @@ fn jit_record_loop_bail(
         if s >= 0 && s < RC_XMM_COUNT {
             lb.x_vreg[xc] = rc.x_vreg[s];
             lb.x_slot[xc] = s as! u8;
-            lb.x_is_f64[xc] = rc_xmm_is_f64(rc, s);
+            if rc_xmm_is_f64(rc, s) { lb.x_is_f64_mask |= rc_bit(xc); }
             xc += 1;
         }
         xm &= xm - 1;
@@ -783,7 +782,7 @@ fn jit_emit_loop_bail_stubs(b: JitBuilder&, pc_offsets: u32[>..]&) {
         }
         let xc = min(lb.x_cnt as i64, RC_XMM_COUNT);
         for i in xc {
-            rc_store_xmm(c, lb.x_vreg[i], rc_xmm_phys(lb.x_slot[i]), lb.x_is_f64[i]);
+            rc_store_xmm(c, lb.x_vreg[i], rc_xmm_phys(lb.x_slot[i]), (lb.x_is_f64_mask & rc_bit(i)) != 0);
         }
         jit_emit_exit_now(b, lb.resume_pc, JIT_TRAP_FUEL, RUN_TRAP, true);
 
