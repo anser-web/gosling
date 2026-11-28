@@ -86,6 +86,8 @@ def main() -> None:
     runners: list[tuple[str, list[str], Path | None]] = [
         ("gosling", [str(BUILD / "run_gosling.exe")], BUILD / "run_gosling.exe"),
         ("gosling-fuel", [str(BUILD / "run_gosling.exe"), "--fuel"], BUILD / "run_gosling.exe"),
+        ("gosling-jit", [str(BUILD / "run_gosling.exe"), "--jit"], BUILD / "run_gosling.exe"),
+        ("gosling-jit-fl", [str(BUILD / "run_gosling.exe"), "--jit", "--fuel"], BUILD / "run_gosling.exe"),
         ("wasm3", [str(BUILD / "run_wasm3.exe")], BUILD / "run_wasm3.exe"),
         ("wasm3-gas", [str(BUILD / "run_wasm3.exe"), "--gas"], BUILD / "run_wasm3.exe"),
     ]

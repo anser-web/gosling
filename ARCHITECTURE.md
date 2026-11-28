@@ -120,8 +120,12 @@ Execution is decoupled from WASI and host policies via `ExecState` and
 - `wasm/interp_cold.goose`: WASI Preview 1 register dispatch, extended-frame
   initialization, float unary/min/max, saturating/trapping conversions, bulk
   memory/table execution, and 128-bit SIMD kernels.
-- `wasm/interp.goose`: hot `run_ir_loop`, Sans-IO `begin_call` / `step`,
-  default WASI loop `execute_ir_entry`, and `execute_function`.
+- `wasm/interp.goose`: hot `run_ir_loop`, Sans-IO `begin_call` / `step` /
+  `step_exec`, default WASI loop `execute_ir_entry`, and `execute_function`.
+- `wasm/jit_x64.goose`, `wasm/jit_emit.goose`, `wasm/jit.goose`: opt-in x86-64
+  SSE2 baseline JIT compiler (`JitModule`, `jit_compile_module`, `jit_step`,
+  `jit_call`, `jit_free`) lowering `Module.ir` into strict W^X RX native code
+  with seamless `RUN_COLD` / `OutOfFuel` / `HostCall` bailout to `step_exec`.
 - `wasm/instance.goose`: `instantiate`, `instantiate_with_globals`, fuel
   helpers, `begin_export_call`, `finish_export_call`, `call`, and
   memory/global/output inspection helpers.
@@ -132,6 +136,9 @@ Execution is decoupled from WASI and host policies via `ExecState` and
 - `shim/simd.c`: C11 memory copy/fill/init helpers, exact IEEE-754 unary and
   min/max operations, trapping and saturating float-to-int conversions, and OS
   CSPRNG bindings.
+- `shim/jit.c`: strict W^X (`RW -> RX`) executable page allocator
+  (`VirtualAlloc`/`VirtualProtect` on Windows, `mmap`/`mprotect` on POSIX) and
+  x86-64 Win64/SysV ABI trampoline.
 
 ## Data flow and instantiation
 

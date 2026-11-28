@@ -13,4 +13,4 @@ cc = gcc
 cc_windows = tools/gcc_noavx.cmd
 profile_target = bench/profile_gosling.goose
 fuzz_entry = tests/fuzz/gosling_fuzz.goose
-fuzz_extra_c = shim/simd.c
+fuzz_extra_c = shim/simd.c, shim/jit.c

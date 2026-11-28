@@ -30,3 +30,6 @@ import wasm.interp_cold;
 import wasm.interp;
 import wasm.scalar_ops;
 import wasm.instance;
+import wasm.jit_x64;
+import wasm.jit_emit;
+import wasm.jit;

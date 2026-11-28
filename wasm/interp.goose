@@ -1286,9 +1286,47 @@ fn begin_call(
 
 const ZERO_CONSTS256: u64[256] = default<u64[256]>();
 
-// Advances a Sans-IO execution cursor until completion, trap, host import call, fuel yield,
-// or (when `exec.intercept_grow` is enabled) a `memory.grow` request.
-fn step(inst: Instance&, mod: const Module&, exec: ExecState&) -> StepEvent {
+extern fn native_jit_run(
+    code_base:  u64,
+    pc_table:   const u32[:],
+    consts:     const u64[:],
+    br_targets: const u32[:],
+    regs:       u64[:],
+    frames:     FastCallFrame[:],
+    globals:    u64[:],
+    mem:        u8[:],
+    pc:         i64&,
+    fp:         i64&,
+    csp:        i64&,
+    fuel:       u64&,
+    fuel_on:    i32,
+    out_trap:   i32&,
+) -> u8 = "gosling_jit_run";
+
+fn jit_code_to_trap(code: i32) -> TrapCode {
+    return match code {
+        0 => TrapCode.None,
+        1 => TrapCode.Unreachable,
+        2 => TrapCode.MemoryOutOfBounds,
+        3 => TrapCode.IntegerDivideByZero,
+        4 => TrapCode.IntegerOverflow,
+        5 => TrapCode.CallStackExhausted,
+        6 => TrapCode.ValueStackExhausted,
+        7 => TrapCode.OutOfFuel,
+        8 => TrapCode.InvalidGlobalIndex,
+        _ => TrapCode.HostTrap,
+    };
+}
+
+// Advances a Sans-IO execution cursor using either the x86-64 JIT (`jit_code != 0`) or
+// the register-IR interpreter (`jit_code == 0`), sharing all cold/host/grow/trap handlers.
+fn step_exec(
+    inst:         Instance&,
+    mod:          const Module&,
+    exec:         ExecState&,
+    jit_code:     u64,
+    jit_pc_table: const u32[:],
+) -> StepEvent {
     guard exec.active else { return StepEvent { kind: StepKind.Done, .. }; }
     if exec.pending_import {
         exec.pending_import = false;
@@ -1312,12 +1350,29 @@ fn step(inst: Instance&, mod: const Module&, exec: ExecState&) -> StepEvent {
             exec.active = false;
             return StepEvent { kind: StepKind.Trap, trap: TrapCode.CallStackExhausted, .. };
         }
-        let trap, status = run_ir_loop(
-            mod.ir[..], consts_slice, mod.funcs[..], mod.br_tables[..], mod.br_targets[..],
-            inst.regs[exec.base_fp..], inst.fast_frames[exec.base_csp..], inst.globals[..],
-            inst.mem.bytes[..],
-            exec.pc, exec.fp, exec.csp, exec.fuel, exec.fuel_on,
-        );
+        var trap = TrapCode.None;
+        var status: u8 = RUN_DONE;
+        if jit_code != 0 && jit_pc_table.len > 0 {
+            var trap_code: i32 = 0;
+            status = native_jit_run(
+                jit_code, jit_pc_table, consts_slice, mod.br_targets[..],
+                inst.regs[exec.base_fp..], inst.fast_frames[exec.base_csp..], inst.globals[..],
+                inst.mem.bytes[..],
+                exec.pc, exec.fp, exec.csp, exec.fuel,
+                if exec.fuel_on { 1 } else { 0 },
+                trap_code,
+            );
+            trap = jit_code_to_trap(trap_code);
+        } else {
+            let t_i, s_i = run_ir_loop(
+                mod.ir[..], consts_slice, mod.funcs[..], mod.br_tables[..], mod.br_targets[..],
+                inst.regs[exec.base_fp..], inst.fast_frames[exec.base_csp..], inst.globals[..],
+                inst.mem.bytes[..],
+                exec.pc, exec.fp, exec.csp, exec.fuel, exec.fuel_on,
+            );
+            trap = t_i;
+            status = s_i;
+        }
         inst.fuel_remaining = exec.fuel;
         if status == RUN_DONE {
             exec.active = false;
@@ -1711,6 +1766,22 @@ fn step(inst: Instance&, mod: const Module&, exec: ExecState&) -> StepEvent {
                     return StepEvent { kind: StepKind.Trap, trap: tr_s, .. };
                 }
             },
+            I32Popcnt => {
+                guard abs_fp >= 0 && abs_fp <= inst.regs.len - MAX_FRAME_SLOTS else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: TrapCode.ValueStackExhausted, .. };
+                }
+                let fregs = inst.regs[abs_fp..abs_fp + MAX_FRAME_SLOTS];
+                fregs[ins.r0] = popcount(fregs[ins.r1] as! u32) as! u64;
+            },
+            I64Popcnt => {
+                guard abs_fp >= 0 && abs_fp <= inst.regs.len - MAX_FRAME_SLOTS else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: TrapCode.ValueStackExhausted, .. };
+                }
+                let fregs = inst.regs[abs_fp..abs_fp + MAX_FRAME_SLOTS];
+                fregs[ins.r0] = popcount(fregs[ins.r1]) as! u64;
+            },
             _ => {
                 exec.active = false;
                 return StepEvent { kind: StepKind.Trap, trap: TrapCode.UnsupportedOpcode, .. };
@@ -1719,6 +1790,12 @@ fn step(inst: Instance&, mod: const Module&, exec: ExecState&) -> StepEvent {
     }
     exec.active = false;
     return StepEvent { kind: StepKind.Done, .. };
+}
+
+// Advances a Sans-IO execution cursor using the register-IR interpreter backend.
+fn step(inst: Instance&, mod: const Module&, exec: ExecState&) -> StepEvent {
+    let empty_pc: u32[..1] = [];
+    return step_exec(inst, mod, exec, 0, empty_pc[..]);
 }
 
 // Default WASI Preview 1 driver built purely on top of Sans-IO `begin_call` / `step`.
