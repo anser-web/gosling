@@ -222,6 +222,43 @@ def build_manifest(
             ):
                 add_skip("wasm2-superseded")
                 continue
+            # Wasm 3.0 Multi-Memory allows >1 memory and LEB128 memidx on memory.size/memory.grow.
+            if (ctype == "assert_invalid" and txt == "multiple memories") or (
+                ctype == "assert_malformed"
+                and txt in ("zero flag expected", "zero byte expected")
+                and (
+                    (
+                        suite_label == "v1/binary"
+                        and cmd.get("filename")
+                        in (
+                            "binary.38.wasm",
+                            "binary.39.wasm",
+                            "binary.40.wasm",
+                            "binary.41.wasm",
+                            "binary.43.wasm",
+                            "binary.44.wasm",
+                            "binary.45.wasm",
+                            "binary.46.wasm",
+                        )
+                    )
+                    or (
+                        suite_label == "v2/binary"
+                        and cmd.get("filename")
+                        in (
+                            "binary.42.wasm",
+                            "binary.43.wasm",
+                            "binary.44.wasm",
+                            "binary.45.wasm",
+                            "binary.47.wasm",
+                            "binary.48.wasm",
+                            "binary.49.wasm",
+                            "binary.50.wasm",
+                        )
+                    )
+                )
+            ):
+                add_skip("wasm3-superseded")
+                continue
             wasm_file = base_dir / cmd["filename"]
             tag = "INV" if ctype == "assert_invalid" else "MAL"
             line_desc[cmd_id] = f"line {line} {ctype} {cmd['filename']} ({txt})"

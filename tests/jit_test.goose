@@ -667,6 +667,66 @@ fn test_jit_native_call_depth_and_regcache_edge_cases(t: lit::T&) {
         let rl_e, _ = gosling::finish_export_call(inst_j, mod, ft_l, 0);
         sub.assert_eq(loop_yields >= 2, true, "yielded inside promoted f64 loop");
         sub.assert_eq(gosling::as_i32(rl_e[0]), gosling::as_i32(ri_e[0]), "sliced promoted f64 loop parity");
+
+        // 8. Regression: RUN_COLD op (`i32.popcnt` / `memory.grow`) directly followed by `if` (`BrIfZero`)
+        // Ensures post-cold resume PC is always a basic-block leader and never skips the branch test.
+        var cold_if: u8[>..] = [];
+        cold_if.append("\x00asm\x01\x00\x00\x00");
+        // Type 0: (i32) -> i32
+        let ci_ty: u8[6] = [1, 0x60, 1, 0x7F, 1, 0x7F];
+        append_sec(cold_if, 1, ci_ty[..]);
+        let ci_fn: u8[2] = [1, 0];
+        append_sec(cold_if, 3, ci_fn[..]);
+        let ci_mem: u8[4] = [1, 0x01, 1, 2]; // min=1, max=2
+        append_sec(cold_if, 5, ci_mem[..]);
+        var ci_exp: u8[>..] = [];
+        ci_exp.push(1);
+        ci_exp.push(7);
+        ci_exp.append("cold_if");
+        ci_exp.push(0); ci_exp.push(0);
+        append_sec(cold_if, 7, ci_exp[..]);
+        // body: if (i32.popcnt(p0)) { 10 } else { 20 } + if (memory.grow(0) == -1) { 100 } else { 1 }
+        var ci_b: u8[>..] = [];
+        ci_b.push(0);
+        ci_b.push(0x20); ci_b.push(0); ci_b.push(0x69); // i32.popcnt (RUN_COLD)
+        ci_b.push(0x04); ci_b.push(0x7F); // if (i32) -> BrIfZero immediately after RUN_COLD
+        ci_b.push(0x41); ci_b.push(10);
+        ci_b.push(0x05);
+        ci_b.push(0x41); ci_b.push(20);
+        ci_b.push(0x0B);
+        ci_b.push(0x41); ci_b.push(0); ci_b.push(0x40); ci_b.push(0x00); // memory.grow(0) -> 1 (truthy)
+        ci_b.push(0x04); ci_b.push(0x7F); // if (i32) immediately after MemoryGrow
+        ci_b.push(0x41); ci_b.push(1);
+        ci_b.push(0x05);
+        ci_b.push(0x41); ci_b.push(0x64);
+        ci_b.push(0x0B);
+        ci_b.push(0x6A); // i32.add
+        ci_b.push(0x0B);
+        var ci_code: u8[>..] = [];
+        ci_code.push(1);
+        gosling::encode_u32_leb(ci_b.len as! u32, ci_code);
+        ci_code.append(ci_b[..]);
+        append_sec(cold_if, 10, ci_code[..]);
+
+        var cmod = gosling::Module { .. };
+        var cjit = gosling::JitModule { .. };
+        defer gosling::jit_free(cjit);
+        var cinst_i = gosling::Instance { .. };
+        var cinst_j = gosling::Instance { .. };
+        sub.assert_eq(gosling::parse_module(cmod, cold_if[..]), gosling::WasmError.Ok, "cold_if parse");
+        sub.assert_eq(gosling::jit_compile_module(cjit, cmod), true, "cold_if jit compile");
+        sub.assert_eq(gosling::instantiate(cinst_i, cmod), gosling::TrapCode.None, "cold_if inst_i");
+        sub.assert_eq(gosling::instantiate(cinst_j, cmod), gosling::TrapCode.None, "cold_if inst_j");
+        let ci_a0: gosling::Val[1] = [gosling::val_i32(0)];
+        let ci_a1: gosling::Val[1] = [gosling::val_i32(7)];
+        let ri_c0, _ = gosling::call(cinst_i, cmod, "cold_if", ci_a0[..]);
+        let rj_c0, _ = gosling::jit_call(cinst_j, cmod, cjit, "cold_if", ci_a0[..]);
+        let ri_c1, _ = gosling::call(cinst_i, cmod, "cold_if", ci_a1[..]);
+        let rj_c1, _ = gosling::jit_call(cinst_j, cmod, cjit, "cold_if", ci_a1[..]);
+        sub.assert_eq(gosling::as_i32(rj_c0[0]), 21, "cold_if(0) == 20 + 1");
+        sub.assert_eq(gosling::as_i32(rj_c0[0]), gosling::as_i32(ri_c0[0]), "cold_if(0) parity");
+        sub.assert_eq(gosling::as_i32(rj_c1[0]), 11, "cold_if(7) == 10 + 1");
+        sub.assert_eq(gosling::as_i32(rj_c1[0]), gosling::as_i32(ri_c1[0]), "cold_if(7) parity");
     };
 }
 

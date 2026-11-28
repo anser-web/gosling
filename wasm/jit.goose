@@ -59,7 +59,19 @@ inline fn jit_is_leader(bits: const u64[:], pc: i64) -> bool {
     return (bits[w] & ((1 as u64) << ((pc & 63) as! u64))) != 0;
 }
 
-// Single O(N) pass marking every basic-block leader (function entries and all branch targets).
+inline fn jit_is_cold_op(op: IrOp) -> bool {
+    return match op {
+        CallImport, CallIndirect, ReturnCall, ReturnCallIndirect, CallExt,
+        MovV128, MemoryGrow, MemoryGrowIdx, MemorySizeIdx, MemLoadIdx, MemStoreIdx,
+        I32Popcnt, I64Popcnt, F32Unary, F32MinMax, F64Unary, F64MinMax, ConvCold,
+        TableGet, TableSet, BulkOp, WideArith,
+        V128Load, V128Store, V128Const, SimdOp, SimdShuffle, SimdBitselect,
+        LocalGetExt, LocalSetExt => true,
+        _ => false,
+    };
+}
+
+// Single O(N) pass marking every basic-block leader (function entries, branch targets, and post-cold resume PCs).
 fn jit_build_leader_bits(mod: const Module&, bits: u64[>..]&) {
     let n = mod.ir.len;
     let words = ((n + 1) >> 6) + 1;
@@ -79,7 +91,7 @@ fn jit_build_leader_bits(mod: const Module&, bits: u64[>..]&) {
         }
         if ins.op == IrOp.Br || ins.op == IrOp.BrTable || ins.op == IrOp.TrapUnreach
             || ins.op == IrOp.CallInternal || ins.op == IrOp.Ret0 || ins.op == IrOp.Ret1
-            || ins.op == IrOp.RetI32Add || ins.op == IrOp.RetN
+            || ins.op == IrOp.RetI32Add || ins.op == IrOp.RetN || jit_is_cold_op(ins.op)
         {
             jit_mark_leader(bs, pc + 1, n);
         }
@@ -102,9 +114,11 @@ fn jit_compile_module(jit: JitModule&, mod: const Module&) -> bool {
     var rc = RegCache { .. };
     var lp = JitLoopPlan { .. };
     let lbits = leader_bits[..];
+    var prev_was_cold = false;
 
     for &ins, pc in mod.ir {
-        let cur_is_leader = jit_is_leader(lbits, pc);
+        let cur_is_leader = jit_is_leader(lbits, pc) || prev_was_cold;
+        prev_was_cold = false;
         let next_is_leader = jit_is_leader(lbits, pc + 1);
         if cur_is_leader {
             rc_flush_all_and_clear(b.code, rc);
@@ -135,6 +149,7 @@ fn jit_compile_module(jit: JitModule&, mod: const Module&) -> bool {
             rc_flush_all_and_clear(b.code, rc);
             jit.pc_offsets[pc] = b.code.len as! u32;
             jit_emit_exit_now(b, cur_pc, JIT_TRAP_NONE, RUN_COLD);
+            prev_was_cold = true;
         }
 
         if lp.active && pc >= lp.tail_pc {

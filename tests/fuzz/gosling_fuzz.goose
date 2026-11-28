@@ -126,7 +126,7 @@ fn fuzz_exec_exported_or_zero(mod: const gosling::Module&, inst: gosling::Instan
     for i in mod.exports.len {
         let e = mod.exports[i];
         guard e.kind == gosling::ExternalKind.Function else { continue; }
-        let res, tr = gosling::call(inst, mod, e.name[..], empty[..]);
+        let res, tr = gosling::call(inst, mod, gosling::export_name_slice(mod, e), empty[..]);
         let ok_bit: u64 = if tr == gosling::TrapCode.None { 1 } else { 2 };
         acc ^= ok_bit + (res.len as! u64);
         break;
