@@ -6,6 +6,7 @@
 namespace gosling;
 
 import std;
+import binary;
 
 const REF_NULL_BITS: u64 = 0xFFFFFFFF;
 
@@ -125,13 +126,6 @@ fn func_type_equals(type_vals: const ValType[:], a: const FuncType&, b: const Fu
     return true;
 }
 
-// Precomputed structured control-flow jump target for a block/loop/if instruction.
-struct JumpEntry {
-    src_ip:  u32 = 0,  // IP immediately after blocktype byte(s)
-    else_ip: i32 = -1, // IP immediately after matching OP_ELSE, or -1 if none
-    end_ip:  u32 = 0,  // IP immediately after matching OP_END
-}
-
 // Bounded runtime value representation.
 // Stores up to 64-bit scalar payload in `bits`, or 128-bit vector payload across `bits` and `bits_hi`.
 struct Val {
@@ -163,11 +157,6 @@ inline fn val_i64(v: i64) -> Val {
 inline fn val_u64(v: u64) -> Val {
     return Val { kind: ValType.I64, bits: v };
 }
-
-extern fn native_f32_to_bits(f: f32) -> u32 = "gosling_f32_to_bits";
-extern fn native_f32_from_bits(u: u32) -> f32 = "gosling_f32_from_bits";
-extern fn native_f64_to_bits(d: f64) -> u64 = "gosling_f64_to_bits";
-extern fn native_f64_from_bits(u: u64) -> f64 = "gosling_f64_from_bits";
 
 extern fn native_trunc_sat_f32_s(val: f32) -> i32 = "gosling_trunc_sat_f32_s";
 extern fn native_trunc_sat_f32_u(val: f32) -> u32 = "gosling_trunc_sat_f32_u";
@@ -212,11 +201,11 @@ extern fn native_f64_copysign(x: f64, y: f64) -> f64 = "gosling_f64_copysign";
 extern fn native_os_random(dst: u8[:]) -> i32 = "gosling_os_random";
 
 inline fn val_f32(v: f32) -> Val {
-    return Val { kind: ValType.F32, bits: native_f32_to_bits(v) };
+    return Val { kind: ValType.F32, bits: binary::bits_of_f32(v) };
 }
 
 inline fn val_f64(v: f64) -> Val {
-    return Val { kind: ValType.F64, bits: native_f64_to_bits(v) };
+    return Val { kind: ValType.F64, bits: binary::bits_of_f64(v) };
 }
 
 inline fn val_funcref(func_idx: u32) -> Val {
@@ -248,11 +237,11 @@ inline fn as_u64(v: const Val&) -> u64 {
 }
 
 inline fn as_f32(v: const Val&) -> f32 {
-    return native_f32_from_bits(v.bits as! u32);
+    return binary::f32_of_bits(v.bits as! u32);
 }
 
 inline fn as_f64(v: const Val&) -> f64 {
-    return native_f64_from_bits(v.bits);
+    return binary::f64_of_bits(v.bits);
 }
 
 enum TrapCode {

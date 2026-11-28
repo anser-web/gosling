@@ -8,6 +8,6 @@ src_dir = .
 tests_dir = tests
 jobs = auto
 timeout = 300
-exclude = vendor/, tools/, .gemini/
+exclude = vendor/, tools/, bench/, .gemini/
 cc = gcc
 cc_windows = tools/gcc_noavx.cmd

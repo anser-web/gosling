@@ -1,5 +1,6 @@
 # Binaries for programs and plugins
 bin/
+bench/build/
 *.exe
 *.exe~
 *.dll

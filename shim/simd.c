@@ -147,31 +147,6 @@ int64_t gosling_memchr(gosling_bytes_ro slice, uint8_t b) {
     return (int64_t)((const uint8_t *)p - slice.data);
 }
 
-// Bitcast primitives between IEEE 754 floating point and unsigned integers
-uint32_t gosling_f32_to_bits(float f) {
-    uint32_t u;
-    memcpy(&u, &f, sizeof(u));
-    return u;
-}
-
-float gosling_f32_from_bits(uint32_t u) {
-    float f;
-    memcpy(&f, &u, sizeof(f));
-    return f;
-}
-
-uint64_t gosling_f64_to_bits(double d) {
-    uint64_t u;
-    memcpy(&u, &d, sizeof(u));
-    return u;
-}
-
-double gosling_f64_from_bits(uint64_t u) {
-    double d;
-    memcpy(&d, &u, sizeof(d));
-    return d;
-}
-
 // Zero-allocation bulk memory operations for WebAssembly linear memory
 void gosling_mem_copy(gosling_bytes_rw mem, int64_t dst_offset, int64_t src_offset, int64_t count) {
     if (!mem.data || mem.len < 0 || count <= 0) return;
@@ -190,43 +165,6 @@ void gosling_mem_init(gosling_bytes_rw mem, int64_t dst_offset, gosling_bytes_ro
     if (!mem.data || !data.data || mem.len < 0 || data.len < 0 || count <= 0) return;
     if (dst_offset < 0 || dst_offset > mem.len || count > mem.len - dst_offset || count > data.len) return;
     memcpy(mem.data + dst_offset, data.data, (size_t)count);
-}
-
-// Bounds-checked unaligned fast word load / store primitives
-uint16_t gosling_read_u16_le(gosling_bytes_ro mem, int64_t offset) {
-    if (!mem.data || offset < 0 || mem.len < 2 || offset > mem.len - 2) return 0;
-    uint16_t val;
-    memcpy(&val, mem.data + offset, sizeof(val));
-    return val;
-}
-
-uint32_t gosling_read_u32_le(gosling_bytes_ro mem, int64_t offset) {
-    if (!mem.data || offset < 0 || mem.len < 4 || offset > mem.len - 4) return 0;
-    uint32_t val;
-    memcpy(&val, mem.data + offset, sizeof(val));
-    return val;
-}
-
-uint64_t gosling_read_u64_le(gosling_bytes_ro mem, int64_t offset) {
-    if (!mem.data || offset < 0 || mem.len < 8 || offset > mem.len - 8) return 0;
-    uint64_t val;
-    memcpy(&val, mem.data + offset, sizeof(val));
-    return val;
-}
-
-void gosling_write_u16_le(gosling_bytes_rw mem, int64_t offset, uint16_t val) {
-    if (!mem.data || offset < 0 || mem.len < 2 || offset > mem.len - 2) return;
-    memcpy(mem.data + offset, &val, sizeof(val));
-}
-
-void gosling_write_u32_le(gosling_bytes_rw mem, int64_t offset, uint32_t val) {
-    if (!mem.data || offset < 0 || mem.len < 4 || offset > mem.len - 4) return;
-    memcpy(mem.data + offset, &val, sizeof(val));
-}
-
-void gosling_write_u64_le(gosling_bytes_rw mem, int64_t offset, uint64_t val) {
-    if (!mem.data || offset < 0 || mem.len < 8 || offset > mem.len - 8) return;
-    memcpy(mem.data + offset, &val, sizeof(val));
 }
 
 // Saturating float-to-int truncations (W3C Non-Trapping Float-to-Int conversions)

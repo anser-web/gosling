@@ -16,6 +16,7 @@ import core;
 import wasm.types;
 import wasm.leb128;
 import wasm.opcodes;
+import wasm.ir;
 import wasm.memory;
 import wasm.table;
 import wasm.stack;

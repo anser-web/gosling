@@ -37,6 +37,9 @@ fn init_table(
     t.max_size = eff_max;
     t.has_max = has_max_in;
     t.hard_max = hard_max_in;
+    if min_size == 0 && t.elements.len == 0 {
+        return true;
+    }
     t.elements.resize(min_size as i64, TABLE_UNINITIALIZED);
     for i in min_size as i64 {
         t.elements[i] = TABLE_UNINITIALIZED;

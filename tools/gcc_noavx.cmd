@@ -2,4 +2,4 @@
 :: Copyright (c) 2026 Lemon4ksan
 
 @echo off
-gcc %* -mno-avx -Wl,--stack,33554432
+gcc %* -mno-avx -Wl,--stack,4194304

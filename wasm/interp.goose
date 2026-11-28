@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lemon4ksan
 
-// WebAssembly stackless bytecode interpreter and sandbox execution state.
-// Implements W3C WebAssembly 1.0/2.0 with fuel metering, O(log K) jump targets, and u64 memory bounds.
+// WebAssembly Register-Machine IR interpreter and sandbox execution state.
+// Implements W3C WebAssembly 1.0/2.0 with block fuel metering, unboxed u64 register frames,
+// and u64 effective memory bounds checks.
 namespace gosling;
 
 import std;
+import binary;
 import core;
 import .types;
 import .leb128;
 import .opcodes;
+import .ir;
 import .memory;
 import .table;
 import .stack;
@@ -17,22 +20,31 @@ import .module;
 import .validate;
 import .wasi;
 
+const RUN_DONE:            u8 = 0;
+const RUN_TRAP:            u8 = 1;
+const RUN_COLD:            u8 = 2;
+const RUN_GROW_REGS:       u8 = 3;
+const RUN_INIT_REF_LOCALS: u8 = 4;
+
 // Mutable sandbox execution state, decoupled from the immutable validated `Module` blueprint.
 root struct Instance {
-    limits:          SandboxLimits = SandboxLimits { .. },
-    mem:             Memory        = Memory { .. },
-    tbl:             Table         = Table { .. },
-    globals:         Val[>..]      = [],
-    vs:              ValueStack    = ValueStack { .. },
-    cs:              ControlStack  = ControlStack { .. },
-    call_stack:      CallStack     = CallStack { .. },
-    locals:          LocalStorage  = LocalStorage { .. },
-    data_dropped:    bool[>..]     = [],
-    elem_dropped:    bool[>..]     = [],
-    wasi:            WasiContext   = WasiContext { .. },
-    fuel_remaining:  u64           = 0,
-    fuel_enabled:    bool          = true,
-    is_instantiated: bool          = false,
+    limits:          SandboxLimits      = SandboxLimits { .. },
+    mem:             Memory             = Memory { .. },
+    tbl:             Table              = Table { .. },
+    globals:         u64[>..]           = [],
+    regs:            u64[>..]           = [],
+    v128_hi:         u64[>..]           = [],
+    fast_frames:     FastCallFrame[>..] = [],
+    data_dropped:    bool[>..]          = [],
+    elem_dropped:    bool[>..]          = [],
+    vs:              ValueStack         = ValueStack { .. },
+    cs:              ControlStack       = ControlStack { .. },
+    call_stack:      CallStack          = CallStack { .. },
+    locals:          LocalStorage       = LocalStorage { .. },
+    wasi:            WasiContext        = WasiContext { .. },
+    fuel_remaining:  u64                = 0,
+    fuel_enabled:    bool               = true,
+    is_instantiated: bool               = false,
 }
 
 // Truncated-toward-zero signed 32-bit division and remainder (W3C Wasm Section 4.3.2).
@@ -62,931 +74,1362 @@ inline fn wasm_div_rem_i64_s(a: i64, b: i64) -> i64, i64 {
     return q, r;
 }
 
-// Dispatches an imported WASI Preview 1 host function call.
-fn dispatch_import_call(inst: Instance&, mod: const Module&, imp_idx: u32) -> TrapCode {
-    guard imp_idx < mod.import_funcs.len else {
-        return TrapCode.InvalidFunctionIndex;
+inline fn trunc_status_to_trap(rc: i32) -> TrapCode {
+    if rc == 1 { return TrapCode.InvalidConversionToInteger; }
+    return TrapCode.IntegerOverflow;
+}
+
+inline fn charge_fuel(fuel: u64&, cost: u8, fuel_on: bool) -> bool {
+    if !fuel_on { return true; }
+    let c: u64 = cost;
+    if fuel < c {
+        fuel = 0;
+        return false;
     }
+    fuel -= c;
+    return true;
+}
+
+// Hot register-machine IR loop operating strictly on plain slices and local scalars.
+// Uses a 256-slot active frame slice `fregs` with `u8` register indices so Goose BCE
+// elides 100% of register bounds checks, and overflow-free 1-comparison `i64` memory checks.
+fn run_ir_loop(
+    ir:         const IrInstr[:],
+    consts:     const u64[:],
+    funcs:      const FunctionBody[:],
+    br_tables:  const BrTableDesc[:],
+    br_targets: const u32[:],
+    regs:       u64[:],
+    frames:     FastCallFrame[:],
+    globals:    u64[:],
+    mem:        u8[:],
+    pc:         i64&,
+    fp:         i64&,
+    csp:        i64&,
+    fuel:       u64&,
+    fuel_on:    bool,
+) -> TrapCode, u8 {
+    var lpc = pc;
+    var lfp = fp;
+    var lcsp = csp;
+    var lfuel: u64 = if fuel_on { fuel } else { 0x7FFFFFFFFFFFFFFF };
+
+    while true {
+        let cur_fp = lfp;
+        guard cur_fp >= 0 && cur_fp + MAX_FRAME_SLOTS <= regs.len else {
+            pc = lpc; fp = lfp; csp = lcsp; if fuel_on { fuel = lfuel; }
+            return TrapCode.ValueStackExhausted, RUN_TRAP;
+        }
+        let fregs = regs[cur_fp..cur_fp + MAX_FRAME_SLOTS];
+
+        while lpc >= 0 && lpc < ir.len {
+            let ins = ir[lpc];
+            lpc += 1;
+
+            match ins.op {
+                Nop => {},
+                TrapUnreach => {
+                    pc = lpc; fp = lfp; csp = lcsp; if fuel_on { fuel = lfuel; }
+                    return TrapCode.Unreachable, RUN_TRAP;
+                },
+
+                // ---- Control flow & fused compare-and-branch -------------------
+                Br => {
+                    let c: u64 = ins.r0;
+                    if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                    lfuel -= c;
+                    lpc = ins.imm;
+                },
+                BrIf => {
+                    if (fregs[ins.r1] as! u32) != 0 {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfZero => {
+                    if (fregs[ins.r1] as! u32) == 0 {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfI32Eq => {
+                    if (fregs[ins.r1] as! u32) == (fregs[ins.r2] as! u32) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfI32Ne => {
+                    if (fregs[ins.r1] as! u32) != (fregs[ins.r2] as! u32) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfI32LtS => {
+                    if ((fregs[ins.r1] as! u32) as! i32) < ((fregs[ins.r2] as! u32) as! i32) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfI32LtU => {
+                    if (fregs[ins.r1] as! u32) < (fregs[ins.r2] as! u32) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfI32GtS => {
+                    if ((fregs[ins.r1] as! u32) as! i32) > ((fregs[ins.r2] as! u32) as! i32) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfI32GtU => {
+                    if (fregs[ins.r1] as! u32) > (fregs[ins.r2] as! u32) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfI32LeS => {
+                    if ((fregs[ins.r1] as! u32) as! i32) <= ((fregs[ins.r2] as! u32) as! i32) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfI32LeU => {
+                    if (fregs[ins.r1] as! u32) <= (fregs[ins.r2] as! u32) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfI32GeS => {
+                    if ((fregs[ins.r1] as! u32) as! i32) >= ((fregs[ins.r2] as! u32) as! i32) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfI32GeU => {
+                    if (fregs[ins.r1] as! u32) >= (fregs[ins.r2] as! u32) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfI32EqImm => {
+                    let imm_s: i32 = ins.r2 as! i8;
+                    if ((fregs[ins.r1] as! u32) as! i32) == imm_s {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfI32NeImm => {
+                    let imm_s: i32 = ins.r2 as! i8;
+                    if ((fregs[ins.r1] as! u32) as! i32) != imm_s {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfI32LtSImm => {
+                    let imm_s: i32 = ins.r2 as! i8;
+                    if ((fregs[ins.r1] as! u32) as! i32) < imm_s {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfI32LtUImm => {
+                    let imm_u: u32 = ins.r2;
+                    if (fregs[ins.r1] as! u32) < imm_u {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfI32GtSImm => {
+                    let imm_s: i32 = ins.r2 as! i8;
+                    if ((fregs[ins.r1] as! u32) as! i32) > imm_s {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfI32GtUImm => {
+                    let imm_u: u32 = ins.r2;
+                    if (fregs[ins.r1] as! u32) > imm_u {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfI32LeSImm => {
+                    let imm_s: i32 = ins.r2 as! i8;
+                    if ((fregs[ins.r1] as! u32) as! i32) <= imm_s {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfI32LeUImm => {
+                    let imm_u: u32 = ins.r2;
+                    if (fregs[ins.r1] as! u32) <= imm_u {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfI32GeSImm => {
+                    let imm_s: i32 = ins.r2 as! i8;
+                    if ((fregs[ins.r1] as! u32) as! i32) >= imm_s {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfI32GeUImm => {
+                    let imm_u: u32 = ins.r2;
+                    if (fregs[ins.r1] as! u32) >= imm_u {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfF64Lt => {
+                    if binary::f64_of_bits(fregs[ins.r1]) < binary::f64_of_bits(fregs[ins.r2]) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfF64Gt => {
+                    if binary::f64_of_bits(fregs[ins.r1]) > binary::f64_of_bits(fregs[ins.r2]) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfF64Le => {
+                    if binary::f64_of_bits(fregs[ins.r1]) <= binary::f64_of_bits(fregs[ins.r2]) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfF64Ge => {
+                    if binary::f64_of_bits(fregs[ins.r1]) >= binary::f64_of_bits(fregs[ins.r2]) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfNotF64Lt => {
+                    if !(binary::f64_of_bits(fregs[ins.r1]) < binary::f64_of_bits(fregs[ins.r2])) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfNotF64Gt => {
+                    if !(binary::f64_of_bits(fregs[ins.r1]) > binary::f64_of_bits(fregs[ins.r2])) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfNotF64Le => {
+                    if !(binary::f64_of_bits(fregs[ins.r1]) <= binary::f64_of_bits(fregs[ins.r2])) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfNotF64Ge => {
+                    if !(binary::f64_of_bits(fregs[ins.r1]) >= binary::f64_of_bits(fregs[ins.r2])) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfF64LtConst => {
+                    if binary::f64_of_bits(fregs[ins.r1]) < binary::f64_of_bits(consts[ins.r2]) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfF64GtConst => {
+                    if binary::f64_of_bits(fregs[ins.r1]) > binary::f64_of_bits(consts[ins.r2]) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfF64LeConst => {
+                    if binary::f64_of_bits(fregs[ins.r1]) <= binary::f64_of_bits(consts[ins.r2]) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfF64GeConst => {
+                    if binary::f64_of_bits(fregs[ins.r1]) >= binary::f64_of_bits(consts[ins.r2]) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfNotF64LtConst => {
+                    if !(binary::f64_of_bits(fregs[ins.r1]) < binary::f64_of_bits(consts[ins.r2])) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfNotF64GtConst => {
+                    if !(binary::f64_of_bits(fregs[ins.r1]) > binary::f64_of_bits(consts[ins.r2])) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfNotF64LeConst => {
+                    if !(binary::f64_of_bits(fregs[ins.r1]) <= binary::f64_of_bits(consts[ins.r2])) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                BrIfNotF64GeConst => {
+                    if !(binary::f64_of_bits(fregs[ins.r1]) >= binary::f64_of_bits(consts[ins.r2])) {
+                        let c: u64 = ins.r0;
+                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                I32AddBrIfLeS => {
+                    let nv = (fregs[ins.r0] as! u32) + (fregs[ins.r1] as! u32);
+                    fregs[ins.r0] = nv;
+                    if (nv as! i32) <= ((fregs[ins.r2] as! u32) as! i32) {
+                        if lfuel < 4 { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= 4;
+                        lpc = ins.imm;
+                    }
+                },
+                I32AddBrIfLtS => {
+                    let nv = (fregs[ins.r0] as! u32) + (fregs[ins.r1] as! u32);
+                    fregs[ins.r0] = nv;
+                    if (nv as! i32) < ((fregs[ins.r2] as! u32) as! i32) {
+                        if lfuel < 4 { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= 4;
+                        lpc = ins.imm;
+                    }
+                },
+                I32AddBrIfLeU => {
+                    let nv = (fregs[ins.r0] as! u32) + (fregs[ins.r1] as! u32);
+                    fregs[ins.r0] = nv;
+                    if nv <= (fregs[ins.r2] as! u32) {
+                        if lfuel < 4 { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= 4;
+                        lpc = ins.imm;
+                    }
+                },
+                I32AddBrIfLtU => {
+                    let nv = (fregs[ins.r0] as! u32) + (fregs[ins.r1] as! u32);
+                    fregs[ins.r0] = nv;
+                    if nv < (fregs[ins.r2] as! u32) {
+                        if lfuel < 4 { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= 4;
+                        lpc = ins.imm;
+                    }
+                },
+                I32AddBrIfNe => {
+                    let nv = (fregs[ins.r0] as! u32) + (fregs[ins.r1] as! u32);
+                    fregs[ins.r0] = nv;
+                    if nv != (fregs[ins.r2] as! u32) {
+                        if lfuel < 4 { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= 4;
+                        lpc = ins.imm;
+                    }
+                },
+                I32IncBrIfLtS => {
+                    let nv = (fregs[ins.r0] as! u32) + 1;
+                    fregs[ins.r0] = nv;
+                    if (nv as! i32) < ((fregs[ins.r1] as! u32) as! i32) {
+                        let c: u64 = ins.r2;
+                        if lfuel < c { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                I32IncBrIfLeS => {
+                    let nv = (fregs[ins.r0] as! u32) + 1;
+                    fregs[ins.r0] = nv;
+                    if (nv as! i32) <= ((fregs[ins.r1] as! u32) as! i32) {
+                        let c: u64 = ins.r2;
+                        if lfuel < c { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                I32IncBrIfLtU => {
+                    let nv = (fregs[ins.r0] as! u32) + 1;
+                    fregs[ins.r0] = nv;
+                    if nv < (fregs[ins.r1] as! u32) {
+                        let c: u64 = ins.r2;
+                        if lfuel < c { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                I32IncBrIfLeU => {
+                    let nv = (fregs[ins.r0] as! u32) + 1;
+                    fregs[ins.r0] = nv;
+                    if nv <= (fregs[ins.r1] as! u32) {
+                        let c: u64 = ins.r2;
+                        if lfuel < c { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                I32IncBrIfNe => {
+                    let nv = (fregs[ins.r0] as! u32) + 1;
+                    fregs[ins.r0] = nv;
+                    if nv != (fregs[ins.r1] as! u32) {
+                        let c: u64 = ins.r2;
+                        if lfuel < c { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                I32AddImmBrIfNe => {
+                    let step: u32 = ins.r2;
+                    let nv = (fregs[ins.r0] as! u32) + step;
+                    fregs[ins.r0] = nv;
+                    if nv != (fregs[ins.r1] as! u32) {
+                        if lfuel < 4 { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= 4;
+                        lpc = ins.imm;
+                    }
+                },
+                I32DecBrIf => {
+                    let nv = (fregs[ins.r0] as! u32) - 1;
+                    fregs[ins.r0] = nv;
+                    if nv != 0 {
+                        let c: u64 = ins.r1;
+                        if lfuel < c { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= c;
+                        lpc = ins.imm;
+                    }
+                },
+                F64AddBrIfGtConst => {
+                    if (binary::f64_of_bits(fregs[ins.r0]) + binary::f64_of_bits(fregs[ins.r1]))
+                        > binary::f64_of_bits(consts[ins.r2])
+                    {
+                        if lfuel < 2 { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        lfuel -= 2;
+                        lpc = ins.imm;
+                    }
+                },
+                BrTable => {
+                    let c: u64 = ins.r0;
+                    if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                    lfuel -= c;
+                    let desc = br_tables[ins.imm];
+                    let idx = fregs[ins.r1] as! u32;
+                    let st_i:  i64 = desc.start;
+                    let idx_i: i64 = idx;
+                    let def_i: i64 = desc.default_pc;
+                    let slot = if idx < desc.count { st_i + idx_i } else { def_i };
+                    lpc = br_targets[slot];
+                },
+
+                // ---- Calls & returns -------------------------------------------
+                CallInternal => {
+                    let c: u64 = ins.r1;
+                    if lfuel < c {
+                        pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0;
+                        return TrapCode.OutOfFuel, RUN_TRAP;
+                    }
+                    lfuel -= c;
+                    guard lcsp >= 0 && lcsp < frames.len else {
+                        pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; }
+                        return TrapCode.CallStackExhausted, RUN_TRAP;
+                    }
+                    let callee = funcs[ins.imm];
+                    let r0_i: i64 = ins.r0;
+                    let new_fp = cur_fp + r0_i;
+                    guard new_fp >= 0 && new_fp + MAX_FRAME_SLOTS <= regs.len else {
+                        pc = lpc - 1; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; }
+                        return TrapCode.None, RUN_GROW_REGS;
+                    }
+                    frames[lcsp] = FastCallFrame {
+                        return_pc: lpc as! u32,
+                        prev_fp:   cur_fp as! u32,
+                        ret_slot:  ins.r0,
+                    };
+                    lcsp += 1;
+                    lfp = new_fp;
+                    lpc = callee.ir_start;
+                    if callee.non_param_locals > 0 {
+                        if callee.has_ref_locals {
+                            pc = lpc; fp = lfp; csp = lcsp; if fuel_on { fuel = lfuel; }
+                            return TrapCode.None, RUN_INIT_REF_LOCALS;
+                        }
+                        let cfregs = regs[new_fp..new_fp + MAX_FRAME_SLOTS];
+                        let l_base: i64 = callee.param_count;
+                        let l_cnt:  i64 = callee.non_param_locals;
+                        if l_base + l_cnt <= MAX_FRAME_SLOTS {
+                            for i in l_cnt {
+                                cfregs[l_base + i] = 0;
+                            }
+                        }
+                    }
+                    break;
+                },
+                Ret0 => {
+                    let c: u64 = ins.r2;
+                    if lfuel < c {
+                        pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0;
+                        return TrapCode.OutOfFuel, RUN_TRAP;
+                    }
+                    lfuel -= c;
+                    if lcsp == 0 {
+                        pc = lpc; fp = cur_fp; csp = 0; if fuel_on { fuel = lfuel; }
+                        return TrapCode.None, RUN_DONE;
+                    }
+                    lcsp -= 1;
+                    let cf = frames[lcsp];
+                    lfp = cf.prev_fp;
+                    lpc = cf.return_pc;
+                    break;
+                },
+                Ret1 => {
+                    let c: u64 = ins.r2;
+                    if lfuel < c {
+                        pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0;
+                        return TrapCode.OutOfFuel, RUN_TRAP;
+                    }
+                    lfuel -= c;
+                    let rv = fregs[ins.r1];
+                    if lcsp == 0 {
+                        fregs[0] = rv;
+                        pc = lpc; fp = cur_fp; csp = 0; if fuel_on { fuel = lfuel; }
+                        return TrapCode.None, RUN_DONE;
+                    }
+                    lcsp -= 1;
+                    let cf = frames[lcsp];
+                    let prev_fp: i64 = cf.prev_fp;
+                    guard prev_fp >= 0 && prev_fp + MAX_FRAME_SLOTS <= regs.len else {
+                        pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; }
+                        return TrapCode.ValueStackExhausted, RUN_TRAP;
+                    }
+                    let pfregs = regs[prev_fp..prev_fp + MAX_FRAME_SLOTS];
+                    pfregs[cf.ret_slot] = rv;
+                    lfp = prev_fp;
+                    lpc = cf.return_pc;
+                    break;
+                },
+                RetI32Add => {
+                    let c: u64 = ins.r2;
+                    if lfuel < c {
+                        pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0;
+                        return TrapCode.OutOfFuel, RUN_TRAP;
+                    }
+                    lfuel -= c;
+                    let rv: u64 = (fregs[ins.r0] as! u32) + (fregs[ins.r1] as! u32);
+                    if lcsp == 0 {
+                        fregs[0] = rv;
+                        pc = lpc; fp = cur_fp; csp = 0; if fuel_on { fuel = lfuel; }
+                        return TrapCode.None, RUN_DONE;
+                    }
+                    lcsp -= 1;
+                    let cf = frames[lcsp];
+                    let prev_fp: i64 = cf.prev_fp;
+                    guard prev_fp >= 0 && prev_fp + MAX_FRAME_SLOTS <= regs.len else {
+                        pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; }
+                        return TrapCode.ValueStackExhausted, RUN_TRAP;
+                    }
+                    let pfregs = regs[prev_fp..prev_fp + MAX_FRAME_SLOTS];
+                    pfregs[cf.ret_slot] = rv;
+                    lfp = prev_fp;
+                    lpc = cf.return_pc;
+                    break;
+                },
+                RetN => {
+                    let c: u64 = ins.r2;
+                    if lfuel < c {
+                        pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0;
+                        return TrapCode.OutOfFuel, RUN_TRAP;
+                    }
+                    lfuel -= c;
+                    let cnt:  i64 = ins.r0;
+                    let r1_i: i64 = ins.r1;
+                    let src = cur_fp + r1_i;
+                    if lcsp == 0 {
+                        for j in cnt { regs[j] = regs[src + j]; }
+                        pc = lpc; fp = cur_fp; csp = 0; if fuel_on { fuel = lfuel; }
+                        return TrapCode.None, RUN_DONE;
+                    }
+                    lcsp -= 1;
+                    let cf = frames[lcsp];
+                    let prev_fp: i64 = cf.prev_fp;
+                    let rs_i:    i64 = cf.ret_slot;
+                    let dst = prev_fp + rs_i;
+                    for j in cnt { regs[dst + j] = regs[src + j]; }
+                    lfp = prev_fp;
+                    lpc = cf.return_pc;
+                    break;
+                },
+
+                // ---- Moves, constants, globals, select, references -------------
+                Mov => { fregs[ins.r0] = fregs[ins.r1]; },
+                ConstU32 => { fregs[ins.r0] = ins.imm; },
+                Const64 => { fregs[ins.r0] = consts[ins.imm]; },
+                Select => {
+                    let rc = ins.imm as! u8;
+                    let c = fregs[rc] as! u32;
+                    let v1 = fregs[ins.r1];
+                    let v2 = fregs[ins.r2];
+                    fregs[ins.r0] = if c != 0 { v1 } else { v2 };
+                },
+                GlobalGet => { fregs[ins.r0] = globals[ins.imm]; },
+                GlobalSet => { globals[ins.imm] = fregs[ins.r1]; },
+                RefNull => { fregs[ins.r0] = REF_NULL_BITS; },
+                RefIsNull => {
+                    let v = fregs[ins.r1] as! u32;
+                    fregs[ins.r0] = if v == (REF_NULL_BITS as! u32) { 1 } else { 0 };
+                },
+                RefFunc => { fregs[ins.r0] = ins.imm; },
+
+                // ---- Linear memory loads & stores (1-cmp BCE-elided 64-bit checks) -
+                I32Load => {
+                    let base: i64 = fregs[ins.r1] as! u32;
+                    let off:  i64 = ins.imm;
+                    let eff = base + off;
+                    guard eff >= 0 && eff + 4 <= mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    let s = mem[eff..eff + 4];
+                    fregs[ins.r0] = (s[0]) | ((s[1] as u32) << 8) | ((s[2] as u32) << 16) | ((s[3] as u32) << 24);
+                },
+                I32LoadAdd => {
+                    let eff: i64 = (fregs[ins.r1] as! u32) + ins.imm;
+                    guard eff >= 0 && eff + 4 <= mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    let s = mem[eff..eff + 4];
+                    fregs[ins.r0] = (s[0]) | ((s[1] as u32) << 8) | ((s[2] as u32) << 16) | ((s[3] as u32) << 24);
+                },
+                I64Load => {
+                    let base: i64 = fregs[ins.r1] as! u32;
+                    let off:  i64 = ins.imm;
+                    let eff = base + off;
+                    guard eff >= 0 && eff + 8 <= mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    let s = mem[eff..eff + 8];
+                    fregs[ins.r0] = (s[0]) | ((s[1] as u64) << 8) | ((s[2] as u64) << 16) | ((s[3] as u64) << 24)
+                        | ((s[4] as u64) << 32) | ((s[5] as u64) << 40) | ((s[6] as u64) << 48) | ((s[7] as u64) << 56);
+                },
+                F32Load => {
+                    let base: i64 = fregs[ins.r1] as! u32;
+                    let off:  i64 = ins.imm;
+                    let eff = base + off;
+                    guard eff >= 0 && eff + 4 <= mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    let s = mem[eff..eff + 4];
+                    fregs[ins.r0] = (s[0]) | ((s[1] as u32) << 8) | ((s[2] as u32) << 16) | ((s[3] as u32) << 24);
+                },
+                F64Load => {
+                    let base: i64 = fregs[ins.r1] as! u32;
+                    let off:  i64 = ins.imm;
+                    let eff = base + off;
+                    guard eff >= 0 && eff + 8 <= mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    let s = mem[eff..eff + 8];
+                    fregs[ins.r0] = (s[0]) | ((s[1] as u64) << 8) | ((s[2] as u64) << 16) | ((s[3] as u64) << 24)
+                        | ((s[4] as u64) << 32) | ((s[5] as u64) << 40) | ((s[6] as u64) << 48) | ((s[7] as u64) << 56);
+                },
+                I32Load8S => {
+                    let base: i64 = fregs[ins.r1] as! u32;
+                    let off:  i64 = ins.imm;
+                    let eff = base + off;
+                    guard eff >= 0 && eff < mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    let s: i32 = mem[eff] as! i8;
+                    fregs[ins.r0] = s as! u32;
+                },
+                I32Load8U => {
+                    let base: i64 = fregs[ins.r1] as! u32;
+                    let off:  i64 = ins.imm;
+                    let eff = base + off;
+                    guard eff >= 0 && eff < mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    fregs[ins.r0] = mem[eff];
+                },
+                I32Load8UAdd => {
+                    let eff: i64 = (fregs[ins.r1] as! u32) + ins.imm;
+                    guard eff >= 0 && eff < mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    fregs[ins.r0] = mem[eff];
+                },
+                I32Load16S => {
+                    let base: i64 = fregs[ins.r1] as! u32;
+                    let off:  i64 = ins.imm;
+                    let eff = base + off;
+                    guard eff >= 0 && eff + 2 <= mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    let s = mem[eff..eff + 2];
+                    let u: u16 = (s[0]) | ((s[1] as u16) << 8);
+                    let v: i32 = u as! i16;
+                    fregs[ins.r0] = v as! u32;
+                },
+                I32Load16U => {
+                    let base: i64 = fregs[ins.r1] as! u32;
+                    let off:  i64 = ins.imm;
+                    let eff = base + off;
+                    guard eff >= 0 && eff + 2 <= mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    let s = mem[eff..eff + 2];
+                    fregs[ins.r0] = (s[0]) | ((s[1] as u16) << 8);
+                },
+                I64Load8S => {
+                    let base: i64 = fregs[ins.r1] as! u32;
+                    let off:  i64 = ins.imm;
+                    let eff = base + off;
+                    guard eff >= 0 && eff < mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    let s: i64 = mem[eff] as! i8;
+                    fregs[ins.r0] = s as! u64;
+                },
+                I64Load8U => {
+                    let base: i64 = fregs[ins.r1] as! u32;
+                    let off:  i64 = ins.imm;
+                    let eff = base + off;
+                    guard eff >= 0 && eff < mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    fregs[ins.r0] = mem[eff];
+                },
+                I64Load16S => {
+                    let base: i64 = fregs[ins.r1] as! u32;
+                    let off:  i64 = ins.imm;
+                    let eff = base + off;
+                    guard eff >= 0 && eff + 2 <= mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    let s = mem[eff..eff + 2];
+                    let u: u16 = (s[0]) | ((s[1] as u16) << 8);
+                    let v: i64 = u as! i16;
+                    fregs[ins.r0] = v as! u64;
+                },
+                I64Load16U => {
+                    let base: i64 = fregs[ins.r1] as! u32;
+                    let off:  i64 = ins.imm;
+                    let eff = base + off;
+                    guard eff >= 0 && eff + 2 <= mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    let s = mem[eff..eff + 2];
+                    fregs[ins.r0] = (s[0]) | ((s[1] as u16) << 8);
+                },
+                I64Load32S => {
+                    let base: i64 = fregs[ins.r1] as! u32;
+                    let off:  i64 = ins.imm;
+                    let eff = base + off;
+                    guard eff >= 0 && eff + 4 <= mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    let s = mem[eff..eff + 4];
+                    let u: u32 = (s[0]) | ((s[1] as u32) << 8) | ((s[2] as u32) << 16) | ((s[3] as u32) << 24);
+                    let v: i64 = u as! i32;
+                    fregs[ins.r0] = v as! u64;
+                },
+                I64Load32U => {
+                    let base: i64 = fregs[ins.r1] as! u32;
+                    let off:  i64 = ins.imm;
+                    let eff = base + off;
+                    guard eff >= 0 && eff + 4 <= mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    let s = mem[eff..eff + 4];
+                    fregs[ins.r0] = (s[0]) | ((s[1] as u32) << 8) | ((s[2] as u32) << 16) | ((s[3] as u32) << 24);
+                },
+                I32Store => {
+                    let base: i64 = fregs[ins.r1] as! u32;
+                    let off:  i64 = ins.imm;
+                    let eff = base + off;
+                    guard eff >= 0 && eff + 4 <= mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    let v = fregs[ins.r2] as! u32;
+                    let s = mem[eff..eff + 4];
+                    s[0] = (v & 0xFF) as! u8;
+                    s[1] = ((v >> 8) & 0xFF) as! u8;
+                    s[2] = ((v >> 16) & 0xFF) as! u8;
+                    s[3] = ((v >> 24) & 0xFF) as! u8;
+                },
+                I32StoreAdd => {
+                    let eff: i64 = (fregs[ins.r1] as! u32) + ins.imm;
+                    guard eff >= 0 && eff + 4 <= mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    let v = fregs[ins.r2] as! u32;
+                    let s = mem[eff..eff + 4];
+                    s[0] = (v & 0xFF) as! u8;
+                    s[1] = ((v >> 8) & 0xFF) as! u8;
+                    s[2] = ((v >> 16) & 0xFF) as! u8;
+                    s[3] = ((v >> 24) & 0xFF) as! u8;
+                },
+                I64Store => {
+                    let base: i64 = fregs[ins.r1] as! u32;
+                    let off:  i64 = ins.imm;
+                    let eff = base + off;
+                    guard eff >= 0 && eff + 8 <= mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    let v = fregs[ins.r2];
+                    let s = mem[eff..eff + 8];
+                    s[0] = (v & 0xFF) as! u8;
+                    s[1] = ((v >> 8) & 0xFF) as! u8;
+                    s[2] = ((v >> 16) & 0xFF) as! u8;
+                    s[3] = ((v >> 24) & 0xFF) as! u8;
+                    s[4] = ((v >> 32) & 0xFF) as! u8;
+                    s[5] = ((v >> 40) & 0xFF) as! u8;
+                    s[6] = ((v >> 48) & 0xFF) as! u8;
+                    s[7] = ((v >> 56) & 0xFF) as! u8;
+                },
+                I32Store8 => {
+                    let base: i64 = fregs[ins.r1] as! u32;
+                    let off:  i64 = ins.imm;
+                    let eff = base + off;
+                    guard eff >= 0 && eff < mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    mem[eff] = (fregs[ins.r2] & 0xFF) as! u8;
+                },
+                I32Store8Imm => {
+                    let base: i64 = fregs[ins.r1] as! u32;
+                    let off:  i64 = ins.imm;
+                    let eff = base + off;
+                    guard eff >= 0 && eff < mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    mem[eff] = ins.r0;
+                },
+                I32Store8ImmAdd => {
+                    let eff: i64 = (fregs[ins.r1] as! u32) + ins.imm;
+                    guard eff >= 0 && eff < mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    mem[eff] = ins.r0;
+                },
+                I32Store16 => {
+                    let base: i64 = fregs[ins.r1] as! u32;
+                    let off:  i64 = ins.imm;
+                    let eff = base + off;
+                    guard eff >= 0 && eff + 2 <= mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    let v = fregs[ins.r2];
+                    let s = mem[eff..eff + 2];
+                    s[0] = (v & 0xFF) as! u8;
+                    s[1] = ((v >> 8) & 0xFF) as! u8;
+                },
+                I64Store8 => {
+                    let base: i64 = fregs[ins.r1] as! u32;
+                    let off:  i64 = ins.imm;
+                    let eff = base + off;
+                    guard eff >= 0 && eff < mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    mem[eff] = (fregs[ins.r2] & 0xFF) as! u8;
+                },
+                I64Store16 => {
+                    let base: i64 = fregs[ins.r1] as! u32;
+                    let off:  i64 = ins.imm;
+                    let eff = base + off;
+                    guard eff >= 0 && eff + 2 <= mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    let v = fregs[ins.r2];
+                    let s = mem[eff..eff + 2];
+                    s[0] = (v & 0xFF) as! u8;
+                    s[1] = ((v >> 8) & 0xFF) as! u8;
+                },
+                I64Store32 => {
+                    let base: i64 = fregs[ins.r1] as! u32;
+                    let off:  i64 = ins.imm;
+                    let eff = base + off;
+                    guard eff >= 0 && eff + 4 <= mem.len else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
+                    let v = fregs[ins.r2] as! u32;
+                    let s = mem[eff..eff + 4];
+                    s[0] = (v & 0xFF) as! u8;
+                    s[1] = ((v >> 8) & 0xFF) as! u8;
+                    s[2] = ((v >> 16) & 0xFF) as! u8;
+                    s[3] = ((v >> 24) & 0xFF) as! u8;
+                },
+                MemorySize => { fregs[ins.r0] = (mem.len as! u64) >> 16; },
+
+                // ---- i32 ALU & comparisons -------------------------------------
+                I32Add => { fregs[ins.r0] = (fregs[ins.r1] as! u32) + (fregs[ins.r2] as! u32); },
+                I32Sub => { fregs[ins.r0] = (fregs[ins.r1] as! u32) - (fregs[ins.r2] as! u32); },
+                I32Mul => { fregs[ins.r0] = (fregs[ins.r1] as! u32) * (fregs[ins.r2] as! u32); },
+                I32DivS => {
+                    let sa = (fregs[ins.r1] as! u32) as! i32;
+                    let sb = (fregs[ins.r2] as! u32) as! i32;
+                    if sb == 0 { pc = lpc; fp = lfp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.IntegerDivideByZero, RUN_TRAP; }
+                    if sa == (-2147483647 - 1) && sb == -1 { pc = lpc; fp = lfp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.IntegerOverflow, RUN_TRAP; }
+                    let q, _ = wasm_div_rem_i32_s(sa, sb);
+                    fregs[ins.r0] = q as! u32;
+                },
+                I32DivU => {
+                    let ua = fregs[ins.r1] as! u32;
+                    let ub = fregs[ins.r2] as! u32;
+                    if ub == 0 { pc = lpc; fp = lfp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.IntegerDivideByZero, RUN_TRAP; }
+                    fregs[ins.r0] = ua / ub;
+                },
+                I32RemS => {
+                    let sa = (fregs[ins.r1] as! u32) as! i32;
+                    let sb = (fregs[ins.r2] as! u32) as! i32;
+                    if sb == 0 { pc = lpc; fp = lfp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.IntegerDivideByZero, RUN_TRAP; }
+                    if sa == (-2147483647 - 1) && sb == -1 {
+                        fregs[ins.r0] = 0;
+                    } else {
+                        let _, rem = wasm_div_rem_i32_s(sa, sb);
+                        fregs[ins.r0] = rem as! u32;
+                    }
+                },
+                I32RemU => {
+                    let ua = fregs[ins.r1] as! u32;
+                    let ub = fregs[ins.r2] as! u32;
+                    if ub == 0 { pc = lpc; fp = lfp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.IntegerDivideByZero, RUN_TRAP; }
+                    fregs[ins.r0] = ua % ub;
+                },
+                I32And => { fregs[ins.r0] = (fregs[ins.r1] as! u32) & (fregs[ins.r2] as! u32); },
+                I32Or => { fregs[ins.r0] = (fregs[ins.r1] as! u32) | (fregs[ins.r2] as! u32); },
+                I32Xor => { fregs[ins.r0] = (fregs[ins.r1] as! u32) ^ (fregs[ins.r2] as! u32); },
+                I32Shl => { fregs[ins.r0] = (fregs[ins.r1] as! u32) << ((fregs[ins.r2] as! u32) & 31); },
+                I32ShrS => { fregs[ins.r0] = (((fregs[ins.r1] as! u32) as! i32) >> ((fregs[ins.r2] as! u32) & 31)) as! u32; },
+                I32ShrU => { fregs[ins.r0] = (fregs[ins.r1] as! u32) >> ((fregs[ins.r2] as! u32) & 31); },
+                I32Rotl => { fregs[ins.r0] = core::rotl32(fregs[ins.r1] as! u32, fregs[ins.r2] as! u32); },
+                I32Rotr => { fregs[ins.r0] = core::rotr32(fregs[ins.r1] as! u32, fregs[ins.r2] as! u32); },
+                I32AddImm => { fregs[ins.r0] = (fregs[ins.r1] as! u32) + ins.imm; },
+                I32SubImm => { fregs[ins.r0] = (fregs[ins.r1] as! u32) - ins.imm; },
+                I32MulImm => { fregs[ins.r0] = (fregs[ins.r1] as! u32) * ins.imm; },
+                I32AndImm => { fregs[ins.r0] = (fregs[ins.r1] as! u32) & ins.imm; },
+                I32OrImm => { fregs[ins.r0] = (fregs[ins.r1] as! u32) | ins.imm; },
+                I32XorImm => { fregs[ins.r0] = (fregs[ins.r1] as! u32) ^ ins.imm; },
+                I32ShlImm => { fregs[ins.r0] = (fregs[ins.r1] as! u32) << (ins.imm & 31); },
+                I32ShrSImm => { fregs[ins.r0] = (((fregs[ins.r1] as! u32) as! i32) >> (ins.imm & 31)) as! u32; },
+                I32ShrUImm => { fregs[ins.r0] = (fregs[ins.r1] as! u32) >> (ins.imm & 31); },
+                I32RotlImm => { fregs[ins.r0] = core::rotl32(fregs[ins.r1] as! u32, ins.imm); },
+                I32RotrImm => { fregs[ins.r0] = core::rotr32(fregs[ins.r1] as! u32, ins.imm); },
+                I32XorRotlImm => { fregs[ins.r0] = core::rotl32((fregs[ins.r1] as! u32) ^ (fregs[ins.r2] as! u32), ins.imm); },
+                I32AddRotlImm => { fregs[ins.r0] = core::rotl32((fregs[ins.r1] as! u32) + (fregs[ins.r2] as! u32), ins.imm); },
+                I32Eqz => { fregs[ins.r0] = if (fregs[ins.r1] as! u32) == 0 { 1 } else { 0 }; },
+                I32Clz => {
+                    let u = fregs[ins.r1] as! u32;
+                    fregs[ins.r0] = if u == 0 { 32 } else { (clz(u) - 32) as! u64 };
+                },
+                I32Ctz => {
+                    let u = fregs[ins.r1] as! u32;
+                    fregs[ins.r0] = if u == 0 { 32 } else { ctz(u) as! u64 };
+                },
+                I32Popcnt => { fregs[ins.r0] = popcount(fregs[ins.r1] as! u32) as! u64; },
+                I32Eq => { fregs[ins.r0] = if (fregs[ins.r1] as! u32) == (fregs[ins.r2] as! u32) { 1 } else { 0 }; },
+                I32Ne => { fregs[ins.r0] = if (fregs[ins.r1] as! u32) != (fregs[ins.r2] as! u32) { 1 } else { 0 }; },
+                I32LtS => { fregs[ins.r0] = if ((fregs[ins.r1] as! u32) as! i32) < ((fregs[ins.r2] as! u32) as! i32) { 1 } else { 0 }; },
+                I32LtU => { fregs[ins.r0] = if (fregs[ins.r1] as! u32) < (fregs[ins.r2] as! u32) { 1 } else { 0 }; },
+                I32GtS => { fregs[ins.r0] = if ((fregs[ins.r1] as! u32) as! i32) > ((fregs[ins.r2] as! u32) as! i32) { 1 } else { 0 }; },
+                I32GtU => { fregs[ins.r0] = if (fregs[ins.r1] as! u32) > (fregs[ins.r2] as! u32) { 1 } else { 0 }; },
+                I32LeS => { fregs[ins.r0] = if ((fregs[ins.r1] as! u32) as! i32) <= ((fregs[ins.r2] as! u32) as! i32) { 1 } else { 0 }; },
+                I32LeU => { fregs[ins.r0] = if (fregs[ins.r1] as! u32) <= (fregs[ins.r2] as! u32) { 1 } else { 0 }; },
+                I32GeS => { fregs[ins.r0] = if ((fregs[ins.r1] as! u32) as! i32) >= ((fregs[ins.r2] as! u32) as! i32) { 1 } else { 0 }; },
+                I32GeU => { fregs[ins.r0] = if (fregs[ins.r1] as! u32) >= (fregs[ins.r2] as! u32) { 1 } else { 0 }; },
+                I32EqImm => { fregs[ins.r0] = if (fregs[ins.r1] as! u32) == ins.imm { 1 } else { 0 }; },
+                I32NeImm => { fregs[ins.r0] = if (fregs[ins.r1] as! u32) != ins.imm { 1 } else { 0 }; },
+                I32LtSImm => { fregs[ins.r0] = if ((fregs[ins.r1] as! u32) as! i32) < (ins.imm as! i32) { 1 } else { 0 }; },
+                I32LtUImm => { fregs[ins.r0] = if (fregs[ins.r1] as! u32) < ins.imm { 1 } else { 0 }; },
+                I32GtSImm => { fregs[ins.r0] = if ((fregs[ins.r1] as! u32) as! i32) > (ins.imm as! i32) { 1 } else { 0 }; },
+                I32GtUImm => { fregs[ins.r0] = if (fregs[ins.r1] as! u32) > ins.imm { 1 } else { 0 }; },
+                I32LeSImm => { fregs[ins.r0] = if ((fregs[ins.r1] as! u32) as! i32) <= (ins.imm as! i32) { 1 } else { 0 }; },
+                I32LeUImm => { fregs[ins.r0] = if (fregs[ins.r1] as! u32) <= ins.imm { 1 } else { 0 }; },
+                I32GeSImm => { fregs[ins.r0] = if ((fregs[ins.r1] as! u32) as! i32) >= (ins.imm as! i32) { 1 } else { 0 }; },
+                I32GeUImm => { fregs[ins.r0] = if (fregs[ins.r1] as! u32) >= ins.imm { 1 } else { 0 }; },
+
+                // ---- i64 ALU & comparisons -------------------------------------
+                I64Add => { fregs[ins.r0] = fregs[ins.r1] + fregs[ins.r2]; },
+                I64Sub => { fregs[ins.r0] = fregs[ins.r1] - fregs[ins.r2]; },
+                I64Mul => { fregs[ins.r0] = fregs[ins.r1] * fregs[ins.r2]; },
+                I64MulConst => { fregs[ins.r0] = fregs[ins.r1] * consts[ins.imm]; },
+                I64XorMulConst => { fregs[ins.r0] = (fregs[ins.r1] ^ fregs[ins.r2]) * consts[ins.imm]; },
+                I64DivS => {
+                    let sa = fregs[ins.r1] as! i64;
+                    let sb = fregs[ins.r2] as! i64;
+                    if sb == 0 { pc = lpc; fp = lfp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.IntegerDivideByZero, RUN_TRAP; }
+                    if sa == (-9223372036854775807 - 1) && sb == -1 { pc = lpc; fp = lfp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.IntegerOverflow, RUN_TRAP; }
+                    let q, _ = wasm_div_rem_i64_s(sa, sb);
+                    fregs[ins.r0] = q as! u64;
+                },
+                I64DivU => {
+                    let ua = fregs[ins.r1];
+                    let ub = fregs[ins.r2];
+                    if ub == 0 { pc = lpc; fp = lfp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.IntegerDivideByZero, RUN_TRAP; }
+                    fregs[ins.r0] = ua / ub;
+                },
+                I64RemS => {
+                    let sa = fregs[ins.r1] as! i64;
+                    let sb = fregs[ins.r2] as! i64;
+                    if sb == 0 { pc = lpc; fp = lfp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.IntegerDivideByZero, RUN_TRAP; }
+                    if sa == (-9223372036854775807 - 1) && sb == -1 {
+                        fregs[ins.r0] = 0;
+                    } else {
+                        let _, rem = wasm_div_rem_i64_s(sa, sb);
+                        fregs[ins.r0] = rem as! u64;
+                    }
+                },
+                I64RemU => {
+                    let ua = fregs[ins.r1];
+                    let ub = fregs[ins.r2];
+                    if ub == 0 { pc = lpc; fp = lfp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.IntegerDivideByZero, RUN_TRAP; }
+                    fregs[ins.r0] = ua % ub;
+                },
+                I64And => { fregs[ins.r0] = fregs[ins.r1] & fregs[ins.r2]; },
+                I64Or => { fregs[ins.r0] = fregs[ins.r1] | fregs[ins.r2]; },
+                I64Xor => { fregs[ins.r0] = fregs[ins.r1] ^ fregs[ins.r2]; },
+                I64Shl => { fregs[ins.r0] = fregs[ins.r1] << ((fregs[ins.r2] & 63) as! u32); },
+                I64ShrS => { fregs[ins.r0] = ((fregs[ins.r1] as! i64) >> ((fregs[ins.r2] & 63) as! u32)) as! u64; },
+                I64ShrU => { fregs[ins.r0] = fregs[ins.r1] >> ((fregs[ins.r2] & 63) as! u32); },
+                I64ShrUImm => { fregs[ins.r0] = fregs[ins.r1] >> ins.imm; },
+                I64Rotl => { fregs[ins.r0] = core::rotl64(fregs[ins.r1], (fregs[ins.r2] & 63) as! u32); },
+                I64Rotr => { fregs[ins.r0] = core::rotr64(fregs[ins.r1], (fregs[ins.r2] & 63) as! u32); },
+                I64Eqz => { fregs[ins.r0] = if fregs[ins.r1] == 0 { 1 } else { 0 }; },
+                I64Clz => { fregs[ins.r0] = clz(fregs[ins.r1]) as! u64; },
+                I64Ctz => { fregs[ins.r0] = ctz(fregs[ins.r1]) as! u64; },
+                I64Popcnt => { fregs[ins.r0] = popcount(fregs[ins.r1]) as! u64; },
+                I64Eq => { fregs[ins.r0] = if fregs[ins.r1] == fregs[ins.r2] { 1 } else { 0 }; },
+                I64Ne => { fregs[ins.r0] = if fregs[ins.r1] != fregs[ins.r2] { 1 } else { 0 }; },
+                I64LtS => { fregs[ins.r0] = if (fregs[ins.r1] as! i64) < (fregs[ins.r2] as! i64) { 1 } else { 0 }; },
+                I64LtU => { fregs[ins.r0] = if fregs[ins.r1] < fregs[ins.r2] { 1 } else { 0 }; },
+                I64GtS => { fregs[ins.r0] = if (fregs[ins.r1] as! i64) > (fregs[ins.r2] as! i64) { 1 } else { 0 }; },
+                I64GtU => { fregs[ins.r0] = if fregs[ins.r1] > fregs[ins.r2] { 1 } else { 0 }; },
+                I64LeS => { fregs[ins.r0] = if (fregs[ins.r1] as! i64) <= (fregs[ins.r2] as! i64) { 1 } else { 0 }; },
+                I64LeU => { fregs[ins.r0] = if fregs[ins.r1] <= fregs[ins.r2] { 1 } else { 0 }; },
+                I64GeS => { fregs[ins.r0] = if (fregs[ins.r1] as! i64) >= (fregs[ins.r2] as! i64) { 1 } else { 0 }; },
+                I64GeU => { fregs[ins.r0] = if fregs[ins.r1] >= fregs[ins.r2] { 1 } else { 0 }; },
+
+                // ---- f32 & f64 arithmetic (inline 0-cycle register bitcasts) ---
+                F32Add => {
+                    let a = binary::f32_of_bits(fregs[ins.r1] as! u32);
+                    let b = binary::f32_of_bits(fregs[ins.r2] as! u32);
+                    fregs[ins.r0] = binary::bits_of_f32(a + b);
+                },
+                F32Sub => {
+                    let a = binary::f32_of_bits(fregs[ins.r1] as! u32);
+                    let b = binary::f32_of_bits(fregs[ins.r2] as! u32);
+                    fregs[ins.r0] = binary::bits_of_f32(a - b);
+                },
+                F32Mul => {
+                    let a = binary::f32_of_bits(fregs[ins.r1] as! u32);
+                    let b = binary::f32_of_bits(fregs[ins.r2] as! u32);
+                    fregs[ins.r0] = binary::bits_of_f32(a * b);
+                },
+                F32Div => {
+                    let a = binary::f32_of_bits(fregs[ins.r1] as! u32);
+                    let b = binary::f32_of_bits(fregs[ins.r2] as! u32);
+                    fregs[ins.r0] = binary::bits_of_f32(a / b);
+                },
+                F32Cmp => {
+                    let a = binary::f32_of_bits(fregs[ins.r1] as! u32);
+                    let b = binary::f32_of_bits(fregs[ins.r2] as! u32);
+                    let r = if ins.imm == FCMP_EQ { a == b }
+                        else if ins.imm == FCMP_NE { a != b }
+                        else if ins.imm == FCMP_LT { a < b }
+                        else if ins.imm == FCMP_GT { a > b }
+                        else if ins.imm == FCMP_LE { a <= b }
+                        else { a >= b };
+                    fregs[ins.r0] = if r { 1 } else { 0 };
+                },
+                F64Add => {
+                    let a = binary::f64_of_bits(fregs[ins.r1]);
+                    let b = binary::f64_of_bits(fregs[ins.r2]);
+                    fregs[ins.r0] = binary::bits_of_f64(a + b);
+                },
+                F64Sub => {
+                    let a = binary::f64_of_bits(fregs[ins.r1]);
+                    let b = binary::f64_of_bits(fregs[ins.r2]);
+                    fregs[ins.r0] = binary::bits_of_f64(a - b);
+                },
+                F64Mul => {
+                    let a = binary::f64_of_bits(fregs[ins.r1]);
+                    let b = binary::f64_of_bits(fregs[ins.r2]);
+                    fregs[ins.r0] = binary::bits_of_f64(a * b);
+                },
+                F64Div => {
+                    let a = binary::f64_of_bits(fregs[ins.r1]);
+                    let b = binary::f64_of_bits(fregs[ins.r2]);
+                    fregs[ins.r0] = binary::bits_of_f64(a / b);
+                },
+                F64AddConst => {
+                    let a = binary::f64_of_bits(fregs[ins.r1]);
+                    let b = binary::f64_of_bits(consts[ins.imm]);
+                    fregs[ins.r0] = binary::bits_of_f64(a + b);
+                },
+                F64SubConst => {
+                    let a = binary::f64_of_bits(fregs[ins.r1]);
+                    let b = binary::f64_of_bits(consts[ins.imm]);
+                    fregs[ins.r0] = binary::bits_of_f64(a - b);
+                },
+                F64MulConst => {
+                    let a = binary::f64_of_bits(fregs[ins.r1]);
+                    let b = binary::f64_of_bits(consts[ins.imm]);
+                    fregs[ins.r0] = binary::bits_of_f64(a * b);
+                },
+                F64MulAdd => {
+                    let a = binary::f64_of_bits(fregs[ins.r1]);
+                    let b = binary::f64_of_bits(fregs[ins.r2]);
+                    let r3 = ins.imm as! u8;
+                    let c = binary::f64_of_bits(fregs[r3]);
+                    fregs[ins.r0] = binary::bits_of_f64((a * b) + c);
+                },
+                F64SubAdd => {
+                    let a = binary::f64_of_bits(fregs[ins.r1]);
+                    let b = binary::f64_of_bits(fregs[ins.r2]);
+                    let r3 = ins.imm as! u8;
+                    let c = binary::f64_of_bits(fregs[r3]);
+                    fregs[ins.r0] = binary::bits_of_f64((a - b) + c);
+                },
+                F64Cmp => {
+                    let a = binary::f64_of_bits(fregs[ins.r1]);
+                    let b = binary::f64_of_bits(fregs[ins.r2]);
+                    let r = if ins.imm == FCMP_EQ { a == b }
+                        else if ins.imm == FCMP_NE { a != b }
+                        else if ins.imm == FCMP_LT { a < b }
+                        else if ins.imm == FCMP_GT { a > b }
+                        else if ins.imm == FCMP_LE { a <= b }
+                        else { a >= b };
+                    fregs[ins.r0] = if r { 1 } else { 0 };
+                },
+                F64CmpConst => {
+                    let a = binary::f64_of_bits(fregs[ins.r1]);
+                    let b = binary::f64_of_bits(consts[ins.imm]);
+                    let sub_c: u32 = ins.r2;
+                    let r = if sub_c == FCMP_EQ { a == b }
+                        else if sub_c == FCMP_NE { a != b }
+                        else if sub_c == FCMP_LT { a < b }
+                        else if sub_c == FCMP_GT { a > b }
+                        else if sub_c == FCMP_LE { a <= b }
+                        else { a >= b };
+                    fregs[ins.r0] = if r { 1 } else { 0 };
+                },
+
+                // ---- Fast inline conversions -----------------------------------
+                I32WrapI64 => { fregs[ins.r0] = fregs[ins.r1] as! u32; },
+                I64ExtendI32S => { let s: i64 = (fregs[ins.r1] as! u32) as! i32; fregs[ins.r0] = s as! u64; },
+                I64ExtendI32U => { fregs[ins.r0] = fregs[ins.r1] as! u32; },
+                F64ConvertI32S => { fregs[ins.r0] = binary::bits_of_f64((fregs[ins.r1] as! u32) as! i32); },
+                F64ConvertI32U => { fregs[ins.r0] = binary::bits_of_f64(fregs[ins.r1] as! u32); },
+                F32ConvertI32S => { fregs[ins.r0] = binary::bits_of_f32((fregs[ins.r1] as! u32) as! i32); },
+                F32ConvertI32U => { fregs[ins.r0] = binary::bits_of_f32(fregs[ins.r1] as! u32); },
+                F64PromoteF32 => { fregs[ins.r0] = binary::bits_of_f64(binary::f32_of_bits(fregs[ins.r1] as! u32)); },
+                F32DemoteF64 => { fregs[ins.r0] = binary::bits_of_f32(binary::f64_of_bits(fregs[ins.r1]) as! f32); },
+                I32Extend8S => { let s: i32 = ((fregs[ins.r1] & 0xFF) as! u8) as! i8; fregs[ins.r0] = s as! u32; },
+                I32Extend16S => { let s: i32 = ((fregs[ins.r1] & 0xFFFF) as! u16) as! i16; fregs[ins.r0] = s as! u32; },
+                I64Extend8S => { let s: i64 = ((fregs[ins.r1] & 0xFF) as! u8) as! i8; fregs[ins.r0] = s as! u64; },
+                I64Extend16S => { let s: i64 = ((fregs[ins.r1] & 0xFFFF) as! u16) as! i16; fregs[ins.r0] = s as! u64; },
+                I64Extend32S => { let s: i64 = (fregs[ins.r1] as! u32) as! i32; fregs[ins.r0] = s as! u64; },
+
+                // ---- Cold instructions: return to outer trampoline -------------
+                _ => {
+                    pc = lpc - 1; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; }
+                    return TrapCode.None, RUN_COLD;
+                },
+            }
+        }
+        if lpc < 0 || lpc >= ir.len { break; }
+    }
+    pc = lpc; fp = lfp; csp = lcsp; if fuel_on { fuel = lfuel; }
+    return TrapCode.None, RUN_DONE;
+}
+
+// Dispatches an imported WASI Preview 1 host function directly from/to register slots.
+fn dispatch_import_regs(inst: Instance&, mod: const Module&, imp_idx: u32, base: i64) -> TrapCode {
+    guard imp_idx < mod.import_funcs.len else { return TrapCode.InvalidFunctionIndex; }
     let imp = mod.import_funcs[imp_idx as i64];
-    guard imp.module_name[..] == "wasi_snapshot_preview1" else {
-        return TrapCode.HostTrap;
-    }
+    guard imp.module_name[..] == "wasi_snapshot_preview1" else { return TrapCode.HostTrap; }
 
     let name = imp.field_name[..];
     if name == "fd_write" {
-        let nwritten_ptr, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let iovs_len, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        let iovs_ptr, t3 = pop(inst.vs); guard t3 == TrapCode.None else { return t3; }
-        let fd, t4 = pop(inst.vs); guard t4 == TrapCode.None else { return t4; }
         let ret = wasi_fd_write(
-            inst.wasi, inst.mem, as_i32(fd), as_i32(iovs_ptr), as_i32(iovs_len), as_i32(nwritten_ptr),
+            inst.wasi, inst.mem,
+            (inst.regs[base] as! u32) as! i32,
+            (inst.regs[base + 1] as! u32) as! i32,
+            (inst.regs[base + 2] as! u32) as! i32,
+            (inst.regs[base + 3] as! u32) as! i32,
         );
-        return push(inst.vs, val_i32(ret));
+        inst.regs[base] = ret as! u32;
+        return TrapCode.None;
     }
     if name == "proc_exit" {
-        let exit_code, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        wasi_proc_exit(inst.wasi, as_i32(exit_code));
+        wasi_proc_exit(inst.wasi, (inst.regs[base] as! u32) as! i32);
         return TrapCode.WasiExit;
     }
     if name == "clock_time_get" {
-        let time_ptr, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let precision, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        let clock_id, t3 = pop(inst.vs); guard t3 == TrapCode.None else { return t3; }
-        let ret = wasi_clock_time_get(inst.mem, as_i32(clock_id), as_i64(precision), as_i32(time_ptr));
-        return push(inst.vs, val_i32(ret));
+        let ret = wasi_clock_time_get(
+            inst.mem,
+            (inst.regs[base] as! u32) as! i32,
+            inst.regs[base + 1] as! i64,
+            (inst.regs[base + 2] as! u32) as! i32,
+        );
+        inst.regs[base] = ret as! u32;
+        return TrapCode.None;
     }
     if name == "random_get" {
-        let buf_len, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let buf_ptr, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        let ret = wasi_random_get(inst.wasi, inst.mem, as_i32(buf_ptr), as_i32(buf_len));
-        return push(inst.vs, val_i32(ret));
+        let ret = wasi_random_get(
+            inst.wasi, inst.mem,
+            (inst.regs[base] as! u32) as! i32,
+            (inst.regs[base + 1] as! u32) as! i32,
+        );
+        inst.regs[base] = ret as! u32;
+        return TrapCode.None;
     }
     if name == "environ_sizes_get" {
-        let buf_size_ptr, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let count_ptr, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        let ret = wasi_environ_sizes_get(inst.wasi, inst.mem, as_i32(count_ptr), as_i32(buf_size_ptr));
-        return push(inst.vs, val_i32(ret));
+        let ret = wasi_environ_sizes_get(
+            inst.wasi, inst.mem,
+            (inst.regs[base] as! u32) as! i32,
+            (inst.regs[base + 1] as! u32) as! i32,
+        );
+        inst.regs[base] = ret as! u32;
+        return TrapCode.None;
     }
     if name == "environ_get" {
-        let environ_buf, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let environ_ptrs, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        let ret = wasi_environ_get(inst.wasi, inst.mem, as_i32(environ_ptrs), as_i32(environ_buf));
-        return push(inst.vs, val_i32(ret));
+        let ret = wasi_environ_get(
+            inst.wasi, inst.mem,
+            (inst.regs[base] as! u32) as! i32,
+            (inst.regs[base + 1] as! u32) as! i32,
+        );
+        inst.regs[base] = ret as! u32;
+        return TrapCode.None;
     }
     if name == "args_sizes_get" {
-        let buf_size_ptr, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let argc_ptr, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        let ret = wasi_args_sizes_get(inst.wasi, inst.mem, as_i32(argc_ptr), as_i32(buf_size_ptr));
-        return push(inst.vs, val_i32(ret));
+        let ret = wasi_args_sizes_get(
+            inst.wasi, inst.mem,
+            (inst.regs[base] as! u32) as! i32,
+            (inst.regs[base + 1] as! u32) as! i32,
+        );
+        inst.regs[base] = ret as! u32;
+        return TrapCode.None;
     }
     if name == "args_get" {
-        let argv_buf, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let argv_ptrs, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        let ret = wasi_args_get(inst.wasi, inst.mem, as_i32(argv_ptrs), as_i32(argv_buf));
-        return push(inst.vs, val_i32(ret));
+        let ret = wasi_args_get(
+            inst.wasi, inst.mem,
+            (inst.regs[base] as! u32) as! i32,
+            (inst.regs[base + 1] as! u32) as! i32,
+        );
+        inst.regs[base] = ret as! u32;
+        return TrapCode.None;
     }
     if name == "fd_fdstat_get" {
-        let stat_ptr, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let fd, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        let ret = wasi_fd_fdstat_get(inst.mem, as_i32(fd), as_i32(stat_ptr));
-        return push(inst.vs, val_i32(ret));
+        let ret = wasi_fd_fdstat_get(
+            inst.mem,
+            (inst.regs[base] as! u32) as! i32,
+            (inst.regs[base + 1] as! u32) as! i32,
+        );
+        inst.regs[base] = ret as! u32;
+        return TrapCode.None;
     }
     if name == "fd_read" {
-        let nread_ptr, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let iovs_len, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        let iovs_ptr, t3 = pop(inst.vs); guard t3 == TrapCode.None else { return t3; }
-        let fd, t4 = pop(inst.vs); guard t4 == TrapCode.None else { return t4; }
         let ret = wasi_fd_read(
-            inst.wasi, inst.mem, as_i32(fd), as_i32(iovs_ptr), as_i32(iovs_len), as_i32(nread_ptr),
+            inst.wasi, inst.mem,
+            (inst.regs[base] as! u32) as! i32,
+            (inst.regs[base + 1] as! u32) as! i32,
+            (inst.regs[base + 2] as! u32) as! i32,
+            (inst.regs[base + 3] as! u32) as! i32,
         );
-        return push(inst.vs, val_i32(ret));
+        inst.regs[base] = ret as! u32;
+        return TrapCode.None;
     }
     if name == "fd_close" {
-        let fd, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        return push(inst.vs, val_i32(wasi_fd_close(as_i32(fd))));
+        inst.regs[base] = wasi_fd_close((inst.regs[base] as! u32) as! i32) as! u32;
+        return TrapCode.None;
     }
     if name == "fd_seek" {
-        let newoffset_ptr, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let whence, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        let offset, t3 = pop(inst.vs); guard t3 == TrapCode.None else { return t3; }
-        let fd, t4 = pop(inst.vs); guard t4 == TrapCode.None else { return t4; }
-        let ret = wasi_fd_seek(as_i32(fd), as_i64(offset), as_i32(whence), as_i32(newoffset_ptr));
-        return push(inst.vs, val_i32(ret));
+        let ret = wasi_fd_seek(
+            (inst.regs[base] as! u32) as! i32,
+            inst.regs[base + 1] as! i64,
+            (inst.regs[base + 2] as! u32) as! i32,
+            (inst.regs[base + 3] as! u32) as! i32,
+        );
+        inst.regs[base] = ret as! u32;
+        return TrapCode.None;
     }
     if name == "poll_oneoff" {
-        let nevents_ptr, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let nsubscriptions, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        let out_ptr, t3 = pop(inst.vs); guard t3 == TrapCode.None else { return t3; }
-        let in_ptr, t4 = pop(inst.vs); guard t4 == TrapCode.None else { return t4; }
-        let ret = wasi_poll_oneoff(as_i32(in_ptr), as_i32(out_ptr), as_i32(nsubscriptions), as_i32(nevents_ptr));
-        return push(inst.vs, val_i32(ret));
+        let ret = wasi_poll_oneoff(
+            (inst.regs[base] as! u32) as! i32,
+            (inst.regs[base + 1] as! u32) as! i32,
+            (inst.regs[base + 2] as! u32) as! i32,
+            (inst.regs[base + 3] as! u32) as! i32,
+        );
+        inst.regs[base] = ret as! u32;
+        return TrapCode.None;
     }
     if name == "sock_recv" {
-        let ro_flags_ptr, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let ro_datalen_ptr, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        let ri_flags, t3 = pop(inst.vs); guard t3 == TrapCode.None else { return t3; }
-        let ri_data_len, t4 = pop(inst.vs); guard t4 == TrapCode.None else { return t4; }
-        let ri_data_ptr, t5 = pop(inst.vs); guard t5 == TrapCode.None else { return t5; }
-        let fd, t6 = pop(inst.vs); guard t6 == TrapCode.None else { return t6; }
         let ret = wasi_sock_recv(
-            as_i32(fd), as_i32(ri_data_ptr), as_i32(ri_data_len),
-            as_i32(ri_flags), as_i32(ro_datalen_ptr), as_i32(ro_flags_ptr),
+            (inst.regs[base] as! u32) as! i32,
+            (inst.regs[base + 1] as! u32) as! i32,
+            (inst.regs[base + 2] as! u32) as! i32,
+            (inst.regs[base + 3] as! u32) as! i32,
+            (inst.regs[base + 4] as! u32) as! i32,
+            (inst.regs[base + 5] as! u32) as! i32,
         );
-        return push(inst.vs, val_i32(ret));
+        inst.regs[base] = ret as! u32;
+        return TrapCode.None;
     }
     if name == "sock_send" {
-        let so_datalen_ptr, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let si_flags, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        let si_data_len, t3 = pop(inst.vs); guard t3 == TrapCode.None else { return t3; }
-        let si_data_ptr, t4 = pop(inst.vs); guard t4 == TrapCode.None else { return t4; }
-        let fd, t5 = pop(inst.vs); guard t5 == TrapCode.None else { return t5; }
         let ret = wasi_sock_send(
-            as_i32(fd), as_i32(si_data_ptr), as_i32(si_data_len), as_i32(si_flags), as_i32(so_datalen_ptr),
+            (inst.regs[base] as! u32) as! i32,
+            (inst.regs[base + 1] as! u32) as! i32,
+            (inst.regs[base + 2] as! u32) as! i32,
+            (inst.regs[base + 3] as! u32) as! i32,
+            (inst.regs[base + 4] as! u32) as! i32,
         );
-        return push(inst.vs, val_i32(ret));
+        inst.regs[base] = ret as! u32;
+        return TrapCode.None;
     }
     if name == "sock_shutdown" {
-        let how, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let fd, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        return push(inst.vs, val_i32(wasi_sock_shutdown(as_i32(fd), as_i32(how))));
+        let ret = wasi_sock_shutdown(
+            (inst.regs[base] as! u32) as! i32,
+            (inst.regs[base + 1] as! u32) as! i32,
+        );
+        inst.regs[base] = ret as! u32;
+        return TrapCode.None;
     }
     return TrapCode.HostTrap;
 }
 
-// Performs an O(1) structured control-flow branch using precomputed jump targets in `ControlFrame`.
-fn perform_branch(inst: Instance&, label_depth: u32, ip: i64&) -> TrapCode {
-    let target_frame, err = peek(inst.cs, label_depth);
-    guard err == TrapCode.None else { return err; }
-
-    let count = target_frame.arity as i64;
-    guard count <= 64 else { return TrapCode.ValueStackExhausted; }
-
-    var result_vals: Val[64] = [Val { .. }; 64];
-    var r = count - 1;
-    while r >= 0 {
-        let v, t = pop(inst.vs);
-        guard t == TrapCode.None else { return t; }
-        result_vals[r] = v;
-        r -= 1;
-    }
-
-    reset(inst.vs, target_frame.value_stack_height);
-    for i in count {
-        let t = push(inst.vs, result_vals[i]);
-        guard t == TrapCode.None else { return t; }
-    }
-
-    if target_frame.is_loop {
-        ip = target_frame.start_ip;
-        unwind_to(inst.cs, inst.cs.top - label_depth);
-    } else {
-        ip = target_frame.end_ip;
-        unwind_to(inst.cs, inst.cs.top - label_depth - 1);
-    }
-    return TrapCode.None;
-}
-
-// Allocates a `CallFrame`, transfers parameters to local slots, and pushes the function body block.
-fn push_call_frame(inst: Instance&, mod: const Module&, raw_func_idx: u32) -> TrapCode {
-    guard raw_func_idx >= mod.import_func_count else { return TrapCode.InvalidFunctionIndex; }
-    let internal_idx = (raw_func_idx - mod.import_func_count) as i64;
-    guard internal_idx >= 0 && internal_idx < mod.funcs.len else {
-        return TrapCode.InvalidFunctionIndex;
-    }
-
-    let fn_body = mod.funcs[internal_idx];
-    guard fn_body.type_idx < mod.types.len else { return TrapCode.InvalidTypeIndex; }
-    let fn_type = mod.types[fn_body.type_idx as i64];
-
-    guard inst.call_stack.top < inst.call_stack.max_cap else { return TrapCode.CallStackExhausted; }
-
-    let local_base = inst.locals.top;
-    let param_count = fn_type.param_len as i64;
-    let total_locals = param_count + fn_body.total_locals;
-    let trap_res = reserve_locals(inst.locals, local_base + total_locals);
-    guard trap_res == TrapCode.None else { return trap_res; }
-
-    var p_idx = param_count - 1;
-    while p_idx >= 0 {
-        let arg_val, trap_p = pop(inst.vs);
-        guard trap_p == TrapCode.None else { return trap_p; }
-        inst.locals.locals[local_base + p_idx] = arg_val;
-        p_idx -= 1;
-    }
-
-    var cur_local = local_base + param_count;
+fn init_ref_locals_for_fn(inst: Instance&, mod: const Module&, fn_body: const FunctionBody&, fp: i64) {
+    var cur = fp + fn_body.param_count;
     let l_start = fn_body.local_start as i64;
     for g in fn_body.local_decl_len as i64 {
         let grp = mod.local_decls[l_start + g];
-        let default_val = match grp.val_type {
-            I32 => val_i32(0),
-            I64 => val_i64(0),
-            F32 => val_f32(0.0),
-            F64 => val_f64(0.0),
-            V128 => val_v128(0, 0),
-            FuncRef => val_null_ref(ValType.FuncRef),
-            ExternRef => val_null_ref(ValType.ExternRef),
-            _ => val_i32(0),
+        let def_bits: u64 = if grp.val_type == ValType.FuncRef || grp.val_type == ValType.ExternRef {
+            REF_NULL_BITS
+        } else {
+            0
         };
         for _ in grp.count as i64 {
-            inst.locals.locals[cur_local] = default_val;
-            cur_local += 1;
+            inst.regs[cur] = def_bits;
+            if mod.uses_v128 { inst.v128_hi[cur] = 0; }
+            cur += 1;
         }
     }
-    inst.locals.top = local_base + total_locals;
-
-    let call_frame = CallFrame {
-        func_idx:           raw_func_idx,
-        ip:                 0,
-        return_ip:          0,
-        local_base:         local_base,
-        local_count:        total_locals,
-        value_stack_base:   inst.vs.top,
-        control_stack_base: inst.cs.top,
-        result_count:       fn_type.result_len,
-    };
-    let trap_cf = push(inst.call_stack, call_frame);
-    if trap_cf != TrapCode.None {
-        inst.locals.top = local_base;
-        return trap_cf;
-    }
-
-    let body_block = ControlFrame {
-        is_loop:            false,
-        start_ip:           0,
-        end_ip:             fn_body.code_len,
-        else_ip:            -1,
-        value_stack_height: inst.vs.top,
-        params_arity:       0,
-        arity:              fn_type.result_len,
-    };
-    let trap_ctrl = push(inst.cs, body_block);
-    if trap_ctrl != TrapCode.None {
-        let _, _ = pop(inst.call_stack);
-        inst.locals.top = local_base;
-        return trap_ctrl;
-    }
-    return TrapCode.None;
-}
-
-// Pops the active `CallFrame`, preserves return values, and restores caller stacks.
-fn pop_call_frame(inst: Instance&) -> TrapCode {
-    guard inst.call_stack.top > 0 else { return TrapCode.CallStackExhausted; }
-    let frame = inst.call_stack.frames[inst.call_stack.top - 1];
-    let res_cnt = frame.result_count as i64;
-    guard res_cnt <= 64 else { return TrapCode.ValueStackExhausted; }
-
-    var results: Val[64] = [Val { .. }; 64];
-    var r = res_cnt - 1;
-    while r >= 0 {
-        let v, t = pop(inst.vs);
-        guard t == TrapCode.None else { return t; }
-        results[r] = v;
-        r -= 1;
-    }
-
-    reset(inst.vs, frame.value_stack_base);
-    for i in res_cnt {
-        let t = push(inst.vs, results[i]);
-        guard t == TrapCode.None else { return t; }
-    }
-
-    unwind_to(inst.cs, frame.control_stack_base);
-    inst.locals.top = frame.local_base;
-    let _, _ = pop(inst.call_stack);
-    return TrapCode.None;
-}
-
-// Unwinds all execution stacks cleanly back to `entry_depth` after any runtime trap.
-fn unwind_instance_to_depth(inst: Instance&, entry_depth: i64) {
-    while inst.call_stack.top > entry_depth {
-        let frame = inst.call_stack.frames[inst.call_stack.top - 1];
-        unwind_to(inst.cs, frame.control_stack_base);
-        reset(inst.vs, frame.value_stack_base);
-        inst.locals.top = frame.local_base;
-        let _, _ = pop(inst.call_stack);
-    }
-}
-
-fn finish_branch_step(inst: Instance&, frame_idx: i64, label_depth: u32, ip: i64&) -> TrapCode {
-    let trap_br = perform_branch(inst, label_depth, ip);
-    guard trap_br == TrapCode.None else { return trap_br; }
-    let frame = inst.call_stack.frames[frame_idx];
-    if inst.cs.top <= frame.control_stack_base {
-        return pop_call_frame(inst);
-    }
-    inst.call_stack.frames[frame_idx].ip = ip;
-    return TrapCode.None;
-}
-
-fn execute_control_op(
-    inst:      Instance&,
-    mod:       const Module&,
-    fn_body:   const FunctionBody&,
-    frame_idx: i64,
-    op:        u8,
-    code:      const u8[:],
-    ip:        i64&,
-) -> TrapCode {
-    if op == OP_UNREACHABLE {
-        return TrapCode.Unreachable;
-    }
-    if op == OP_NOP {
-        inst.call_stack.frames[frame_idx].ip = ip;
-        return TrapCode.None;
-    }
-    if op == OP_BLOCK || op == OP_LOOP {
-        let p_arity, r_arity, ok_bt = parse_block_type(mod, code, ip);
-        guard ok_bt else { return TrapCode.InvalidCodeBody; }
-        let je, ok_je = find_jump_entry(mod, fn_body, ip as! u32);
-        guard ok_je else { return TrapCode.InvalidCodeBody; }
-        guard inst.vs.top >= p_arity else { return TrapCode.ValueStackUnderflow; }
-
-        let is_loop = op == OP_LOOP;
-        let blk = ControlFrame {
-            is_loop:            is_loop,
-            start_ip:           ip,
-            end_ip:             je.end_ip,
-            else_ip:            je.else_ip,
-            value_stack_height: inst.vs.top - p_arity,
-            params_arity:       p_arity,
-            arity:              if is_loop { p_arity } else { r_arity },
-        };
-        let t = push(inst.cs, blk);
-        guard t == TrapCode.None else { return t; }
-        inst.call_stack.frames[frame_idx].ip = ip;
-        return TrapCode.None;
-    }
-    if op == OP_IF {
-        let cond_val, t_c = pop(inst.vs);
-        guard t_c == TrapCode.None else { return t_c; }
-        let p_arity, r_arity, ok_bt = parse_block_type(mod, code, ip);
-        guard ok_bt else { return TrapCode.InvalidCodeBody; }
-        let je, ok_je = find_jump_entry(mod, fn_body, ip as! u32);
-        guard ok_je else { return TrapCode.InvalidCodeBody; }
-        guard inst.vs.top >= p_arity else { return TrapCode.ValueStackUnderflow; }
-
-        if as_i32(cond_val) == 0 {
-            if je.else_ip >= 0 {
-                let if_blk = ControlFrame {
-                    is_loop:            false,
-                    start_ip:           ip,
-                    end_ip:             je.end_ip,
-                    else_ip:            je.else_ip,
-                    value_stack_height: inst.vs.top - p_arity,
-                    params_arity:       p_arity,
-                    arity:              r_arity,
-                };
-                let t = push(inst.cs, if_blk);
-                guard t == TrapCode.None else { return t; }
-                inst.call_stack.frames[frame_idx].ip = je.else_ip;
-            } else {
-                inst.call_stack.frames[frame_idx].ip = je.end_ip;
-            }
-            return TrapCode.None;
-        }
-
-        let if_blk = ControlFrame {
-            is_loop:            false,
-            start_ip:           ip,
-            end_ip:             je.end_ip,
-            else_ip:            je.else_ip,
-            value_stack_height: inst.vs.top - p_arity,
-            params_arity:       p_arity,
-            arity:              r_arity,
-        };
-        let t = push(inst.cs, if_blk);
-        guard t == TrapCode.None else { return t; }
-        inst.call_stack.frames[frame_idx].ip = ip;
-        return TrapCode.None;
-    }
-    if op == OP_ELSE {
-        let blk, t_p = pop(inst.cs);
-        guard t_p == TrapCode.None else { return t_p; }
-        inst.call_stack.frames[frame_idx].ip = blk.end_ip;
-        return TrapCode.None;
-    }
-    if op == OP_END {
-        let frame = inst.call_stack.frames[frame_idx];
-        if inst.cs.top <= frame.control_stack_base + 1 {
-            return pop_call_frame(inst);
-        }
-        let _, t_blk = pop(inst.cs);
-        guard t_blk == TrapCode.None else { return t_blk; }
-        inst.call_stack.frames[frame_idx].ip = ip;
-        return TrapCode.None;
-    }
-    if op == OP_BR {
-        let label_depth, ok_ld = decode_u32_leb(code, ip);
-        guard ok_ld else { return TrapCode.InvalidCodeBody; }
-        return finish_branch_step(inst, frame_idx, label_depth, ip);
-    }
-    if op == OP_BR_IF {
-        let label_depth, ok_ld = decode_u32_leb(code, ip);
-        guard ok_ld else { return TrapCode.InvalidCodeBody; }
-        let cond_val, t_c = pop(inst.vs);
-        guard t_c == TrapCode.None else { return t_c; }
-        if as_i32(cond_val) != 0 {
-            return finish_branch_step(inst, frame_idx, label_depth, ip);
-        }
-        inst.call_stack.frames[frame_idx].ip = ip;
-        return TrapCode.None;
-    }
-    if op == OP_BR_TABLE {
-        let count, ok_c = decode_u32_leb(code, ip);
-        guard ok_c else { return TrapCode.InvalidCodeBody; }
-        let idx_val, t_idx = pop(inst.vs);
-        guard t_idx == TrapCode.None else { return t_idx; }
-        let target_idx = as_u32(idx_val);
-
-        var chosen_depth: u32 = 0;
-        var chosen = false;
-        for i in count as i64 {
-            let depth, ok_d = decode_u32_leb(code, ip);
-            guard ok_d else { return TrapCode.InvalidCodeBody; }
-            if (i as! u32) == target_idx {
-                chosen_depth = depth;
-                chosen = true;
-            }
-        }
-        let default_depth, ok_def = decode_u32_leb(code, ip);
-        guard ok_def else { return TrapCode.InvalidCodeBody; }
-        if !chosen { chosen_depth = default_depth; }
-        return finish_branch_step(inst, frame_idx, chosen_depth, ip);
-    }
-    if op == OP_RETURN {
-        return pop_call_frame(inst);
-    }
-    if op == OP_CALL {
-        let target_func, ok_tf = decode_u32_leb(code, ip);
-        guard ok_tf else { return TrapCode.InvalidCodeBody; }
-        if target_func < mod.import_func_count {
-            let trap_call = dispatch_import_call(inst, mod, target_func);
-            guard trap_call == TrapCode.None else { return trap_call; }
-            inst.call_stack.frames[frame_idx].ip = ip;
-            return TrapCode.None;
-        }
-        inst.call_stack.frames[frame_idx].ip = ip;
-        return push_call_frame(inst, mod, target_func);
-    }
-    if op == OP_CALL_INDIRECT {
-        let type_idx, ok_ti = decode_u32_leb(code, ip);
-        let table_idx, ok_tbl = decode_u32_leb(code, ip);
-        guard ok_ti && ok_tbl else { return TrapCode.InvalidCodeBody; }
-        guard table_idx == 0 else { return TrapCode.InvalidTableIndex; }
-
-        let elem_idx_val, t_e = pop(inst.vs);
-        guard t_e == TrapCode.None else { return t_e; }
-        let target_func, t_get = table_get(inst.tbl, as_u32(elem_idx_val));
-        guard t_get == TrapCode.None else { return t_get; }
-        guard type_idx < mod.types.len else { return TrapCode.InvalidTypeIndex; }
-
-        let expected_type = mod.types[type_idx as i64];
-        let actual_type = if target_func < mod.import_func_count {
-            mod.types[mod.import_funcs[target_func as i64].type_idx as i64]
-        } else {
-            mod.types[mod.funcs[(target_func - mod.import_func_count) as i64].type_idx as i64]
-        };
-        guard func_type_equals(mod.type_vals[..], expected_type, actual_type) else {
-            return TrapCode.IndirectCallTypeMismatch;
-        }
-
-        if target_func < mod.import_func_count {
-            let trap_call = dispatch_import_call(inst, mod, target_func);
-            guard trap_call == TrapCode.None else { return trap_call; }
-            inst.call_stack.frames[frame_idx].ip = ip;
-            return TrapCode.None;
-        }
-        inst.call_stack.frames[frame_idx].ip = ip;
-        return push_call_frame(inst, mod, target_func);
-    }
-    return TrapCode.UnsupportedOpcode;
-}
-
-// Executes a WebAssembly function using a stackless iterative interpreter with fuel metering.
-fn execute_function(inst: Instance&, mod: const Module&, raw_func_idx: u32) -> TrapCode {
-    if raw_func_idx < mod.import_func_count {
-        return dispatch_import_call(inst, mod, raw_func_idx);
-    }
-
-    let entry_depth = inst.call_stack.top;
-    let trap_init = push_call_frame(inst, mod, raw_func_idx);
-    guard trap_init == TrapCode.None else { return trap_init; }
-
-    while inst.call_stack.top > entry_depth {
-        if inst.fuel_enabled {
-            if inst.fuel_remaining == 0 {
-                unwind_instance_to_depth(inst, entry_depth);
-                return TrapCode.OutOfFuel;
-            }
-            inst.fuel_remaining -= 1;
-        }
-
-        let frame_idx = inst.call_stack.top - 1;
-        let cur_raw_func = inst.call_stack.frames[frame_idx].func_idx;
-        let internal_idx = (cur_raw_func - mod.import_func_count) as i64;
-        let fn_body = mod.funcs[internal_idx];
-        let code = func_code_slice(mod, fn_body);
-        var ip = inst.call_stack.frames[frame_idx].ip;
-
-        if ip >= code.len {
-            let trap_ret = pop_call_frame(inst);
-            if trap_ret != TrapCode.None {
-                unwind_instance_to_depth(inst, entry_depth);
-                return trap_ret;
-            }
-            continue;
-        }
-
-        let op = code[ip];
-        ip += 1;
-
-        var trap = TrapCode.None;
-        if op <= OP_CALL_INDIRECT {
-            trap = execute_control_op(inst, mod, fn_body, frame_idx, op, code, ip);
-        } else if op >= OP_I32_LOAD && op <= OP_I64_STORE32 {
-            trap = execute_memory_op(inst, op, code, ip);
-            if trap == TrapCode.None { inst.call_stack.frames[frame_idx].ip = ip; }
-        } else if op == OP_PREFIX_FC {
-            trap = execute_fc_op(inst, mod, code, ip);
-            if trap == TrapCode.None { inst.call_stack.frames[frame_idx].ip = ip; }
-        } else if op == OP_PREFIX_FD {
-            trap = execute_fd_simd_op(inst, code, ip);
-            if trap == TrapCode.None { inst.call_stack.frames[frame_idx].ip = ip; }
-        } else if op >= OP_I32_EQZ && op <= OP_I64_EXTEND32_S {
-            trap = execute_numeric_op(inst, op);
-            if trap == TrapCode.None { inst.call_stack.frames[frame_idx].ip = ip; }
-        } else {
-            trap = execute_misc_op(inst, mod, frame_idx, op, code, ip);
-            if trap == TrapCode.None { inst.call_stack.frames[frame_idx].ip = ip; }
-        }
-
-        if trap != TrapCode.None {
-            unwind_instance_to_depth(inst, entry_depth);
-            return trap;
-        }
-    }
-    return TrapCode.None;
-}
-
-// Parametric, variable, table, constant, memory size/grow, and reference instructions.
-fn execute_misc_op(
-    inst:      Instance&,
-    mod:       const Module&,
-    frame_idx: i64,
-    op:        u8,
-    code:      const u8[:],
-    ip:        i64&,
-) -> TrapCode {
-    if op == OP_DROP {
-        let _, t = pop(inst.vs);
-        return t;
-    }
-    if op == OP_SELECT || op == OP_SELECT_TYPED {
-        if op == OP_SELECT_TYPED {
-            let cnt, ok_c = decode_u32_leb(code, ip);
-            guard ok_c && cnt == 1 && ip < code.len else { return TrapCode.InvalidCodeBody; }
-            ip += 1;
-        }
-        let c, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let v2, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        let v1, t3 = pop(inst.vs); guard t3 == TrapCode.None else { return t3; }
-        return push(inst.vs, if as_i32(c) != 0 { v1 } else { v2 });
-    }
-    if op == OP_LOCAL_GET {
-        let l_idx, ok_l = decode_u32_leb(code, ip);
-        guard ok_l else { return TrapCode.InvalidCodeBody; }
-        let frame = inst.call_stack.frames[frame_idx];
-        let v, t = get_local(inst.locals, frame.local_base, l_idx, frame.local_count);
-        guard t == TrapCode.None else { return t; }
-        return push(inst.vs, v);
-    }
-    if op == OP_LOCAL_SET {
-        let l_idx, ok_l = decode_u32_leb(code, ip);
-        guard ok_l else { return TrapCode.InvalidCodeBody; }
-        let v, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        let frame = inst.call_stack.frames[frame_idx];
-        return set_local(inst.locals, frame.local_base, l_idx, frame.local_count, v);
-    }
-    if op == OP_LOCAL_TEE {
-        let l_idx, ok_l = decode_u32_leb(code, ip);
-        guard ok_l else { return TrapCode.InvalidCodeBody; }
-        let v, t = peek(inst.vs); guard t == TrapCode.None else { return t; }
-        let frame = inst.call_stack.frames[frame_idx];
-        return set_local(inst.locals, frame.local_base, l_idx, frame.local_count, v);
-    }
-    if op == OP_GLOBAL_GET {
-        let g_idx, ok_g = decode_u32_leb(code, ip);
-        guard ok_g else { return TrapCode.InvalidCodeBody; }
-        guard g_idx < inst.globals.len else { return TrapCode.InvalidGlobalIndex; }
-        return push(inst.vs, inst.globals[g_idx as i64]);
-    }
-    if op == OP_GLOBAL_SET {
-        let g_idx, ok_g = decode_u32_leb(code, ip);
-        guard ok_g else { return TrapCode.InvalidCodeBody; }
-        guard g_idx < inst.globals.len else { return TrapCode.InvalidGlobalIndex; }
-        guard mod.globals[g_idx as i64].global_type.is_mut else { return TrapCode.ImmutableGlobal; }
-        let v, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        inst.globals[g_idx as i64] = v;
-        return TrapCode.None;
-    }
-    if op == OP_TABLE_GET {
-        let t_idx, ok_t = decode_u32_leb(code, ip);
-        guard ok_t && t_idx == 0 else { return TrapCode.InvalidTableIndex; }
-        let idx_v, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let raw_ref, t2 = table_get_raw(inst.tbl, as_u32(idx_v));
-        guard t2 == TrapCode.None else { return t2; }
-        return push(inst.vs, Val { kind: inst.tbl.elem_type, bits: raw_ref });
-    }
-    if op == OP_TABLE_SET {
-        let t_idx, ok_t = decode_u32_leb(code, ip);
-        guard ok_t && t_idx == 0 else { return TrapCode.InvalidTableIndex; }
-        let ref_v, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let idx_v, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        return table_set(inst.tbl, as_u32(idx_v), as_u32(ref_v));
-    }
-    if op == OP_MEMORY_SIZE {
-        guard ip < code.len && code[ip] == 0x00 else { return TrapCode.InvalidMemoryIndex; }
-        ip += 1;
-        return push(inst.vs, val_u32(memory_size(inst.mem)));
-    }
-    if op == OP_MEMORY_GROW {
-        guard ip < code.len && code[ip] == 0x00 else { return TrapCode.InvalidMemoryIndex; }
-        ip += 1;
-        let delta, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        return push(inst.vs, val_i32(memory_grow(inst.mem, as_u32(delta))));
-    }
-    if op == OP_I32_CONST {
-        let val, ok_c = decode_i32_leb(code, ip);
-        guard ok_c else { return TrapCode.InvalidCodeBody; }
-        return push(inst.vs, val_i32(val));
-    }
-    if op == OP_I64_CONST {
-        let val, ok_c = decode_i64_leb(code, ip);
-        guard ok_c else { return TrapCode.InvalidCodeBody; }
-        return push(inst.vs, val_i64(val));
-    }
-    if op == OP_F32_CONST {
-        guard ip + 4 <= code.len else { return TrapCode.InvalidCodeBody; }
-        let u = core::read_le_u32(code, ip);
-        ip += 4;
-        return push(inst.vs, Val { kind: ValType.F32, bits: u });
-    }
-    if op == OP_F64_CONST {
-        guard ip + 8 <= code.len else { return TrapCode.InvalidCodeBody; }
-        let u = core::read_le_u64(code, ip);
-        ip += 8;
-        return push(inst.vs, Val { kind: ValType.F64, bits: u });
-    }
-    if op == OP_REF_NULL {
-        guard ip < code.len else { return TrapCode.InvalidCodeBody; }
-        let vt, ok_vt = parse_val_type(code[ip]);
-        ip += 1;
-        guard ok_vt && (vt == ValType.FuncRef || vt == ValType.ExternRef) else {
-            return TrapCode.InvalidCodeBody;
-        }
-        return push(inst.vs, val_null_ref(vt));
-    }
-    if op == OP_REF_IS_NULL {
-        let v, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        let is_null = as_u32(v) == (REF_NULL_BITS as! u32);
-        return push(inst.vs, val_i32(if is_null { 1 } else { 0 }));
-    }
-    if op == OP_REF_FUNC {
-        let f_idx, ok_f = decode_u32_leb(code, ip);
-        guard ok_f else { return TrapCode.InvalidCodeBody; }
-        return push(inst.vs, val_funcref(f_idx));
-    }
-    return TrapCode.UnsupportedOpcode;
-}
-
-// Memory load/store dispatcher using 64-bit effective addresses (prevents u32 wraparound).
-fn execute_memory_op(inst: Instance&, op: u8, code: const u8[:], ip: i64&) -> TrapCode {
-    let _, ok_a = decode_u32_leb(code, ip); guard ok_a else { return TrapCode.InvalidCodeBody; }
-    let offset, ok_o = decode_u32_leb(code, ip); guard ok_o else { return TrapCode.InvalidCodeBody; }
-
-    if op >= OP_I32_STORE && op <= OP_I64_STORE32 {
-        let val_to_store, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let base_val, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        let eff_addr = (as_u32(base_val) as u64) + offset;
-
-        return match op {
-            OP_I32_STORE => store_u32_le(inst.mem, eff_addr, as_u32(val_to_store)),
-            OP_I64_STORE => store_u64_le(inst.mem, eff_addr, as_u64(val_to_store)),
-            OP_F32_STORE => store_u32_le(inst.mem, eff_addr, as_u32(val_to_store)),
-            OP_F64_STORE => store_u64_le(inst.mem, eff_addr, as_u64(val_to_store)),
-            OP_I32_STORE8 => store_u8(inst.mem, eff_addr, (as_u32(val_to_store) & 0xFF) as! u8),
-            OP_I32_STORE16 => store_u16_le(inst.mem, eff_addr, (as_u32(val_to_store) & 0xFFFF) as! u16),
-            OP_I64_STORE8 => store_u8(inst.mem, eff_addr, (as_u64(val_to_store) & 0xFF) as! u8),
-            OP_I64_STORE16 => store_u16_le(inst.mem, eff_addr, (as_u64(val_to_store) & 0xFFFF) as! u16),
-            OP_I64_STORE32 => store_u32_le(inst.mem, eff_addr, (as_u64(val_to_store) & 0xFFFFFFFF) as! u32),
-            _ => TrapCode.UnsupportedOpcode,
-        };
-    }
-
-    let base_val, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-    let eff_addr = (as_u32(base_val) as u64) + offset;
-
-    if op == OP_I32_LOAD {
-        let v, tr = load_i32(inst.mem, eff_addr); guard tr == TrapCode.None else { return tr; }
-        return push(inst.vs, val_i32(v));
-    }
-    if op == OP_I64_LOAD {
-        let v, tr = load_i64(inst.mem, eff_addr); guard tr == TrapCode.None else { return tr; }
-        return push(inst.vs, val_i64(v));
-    }
-    if op == OP_F32_LOAD {
-        let u, tr = load_u32_le(inst.mem, eff_addr); guard tr == TrapCode.None else { return tr; }
-        return push(inst.vs, Val { kind: ValType.F32, bits: u });
-    }
-    if op == OP_F64_LOAD {
-        let u, tr = load_u64_le(inst.mem, eff_addr); guard tr == TrapCode.None else { return tr; }
-        return push(inst.vs, Val { kind: ValType.F64, bits: u });
-    }
-    if op == OP_I32_LOAD8_S {
-        let v, tr = load_i8_s(inst.mem, eff_addr); guard tr == TrapCode.None else { return tr; }
-        return push(inst.vs, val_i32(v));
-    }
-    if op == OP_I32_LOAD8_U {
-        let v, tr = load_u8(inst.mem, eff_addr); guard tr == TrapCode.None else { return tr; }
-        return push(inst.vs, val_u32(v));
-    }
-    if op == OP_I32_LOAD16_S {
-        let v, tr = load_i16_s(inst.mem, eff_addr); guard tr == TrapCode.None else { return tr; }
-        return push(inst.vs, val_i32(v));
-    }
-    if op == OP_I32_LOAD16_U {
-        let v, tr = load_u16_le(inst.mem, eff_addr); guard tr == TrapCode.None else { return tr; }
-        return push(inst.vs, val_u32(v));
-    }
-    if op == OP_I64_LOAD8_S {
-        let v, tr = load_i8_s(inst.mem, eff_addr); guard tr == TrapCode.None else { return tr; }
-        return push(inst.vs, val_i64(v));
-    }
-    if op == OP_I64_LOAD8_U {
-        let v, tr = load_u8(inst.mem, eff_addr); guard tr == TrapCode.None else { return tr; }
-        return push(inst.vs, val_u64(v));
-    }
-    if op == OP_I64_LOAD16_S {
-        let v, tr = load_i16_s(inst.mem, eff_addr); guard tr == TrapCode.None else { return tr; }
-        return push(inst.vs, val_i64(v));
-    }
-    if op == OP_I64_LOAD16_U {
-        let v, tr = load_u16_le(inst.mem, eff_addr); guard tr == TrapCode.None else { return tr; }
-        return push(inst.vs, val_u64(v));
-    }
-    if op == OP_I64_LOAD32_S {
-        let v, tr = load_i32(inst.mem, eff_addr); guard tr == TrapCode.None else { return tr; }
-        return push(inst.vs, val_i64(v));
-    }
-    if op == OP_I64_LOAD32_U {
-        let v, tr = load_u32_le(inst.mem, eff_addr); guard tr == TrapCode.None else { return tr; }
-        return push(inst.vs, val_u64(v));
-    }
-    return TrapCode.UnsupportedOpcode;
-}
-
-// Prefix 0xFC dispatcher (Non-trapping float-to-int & Bulk memory/table ops).
-fn execute_fc_op(inst: Instance&, mod: const Module&, code: const u8[:], ip: i64&) -> TrapCode {
-    let sub_op, ok_so = decode_u32_leb(code, ip);
-    guard ok_so else { return TrapCode.InvalidCodeBody; }
-
-    if sub_op == OP_FC_I32_TRUNC_SAT_F32_S {
-        let v, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        return push(inst.vs, val_i32(native_trunc_sat_f32_s(as_f32(v))));
-    }
-    if sub_op == OP_FC_I32_TRUNC_SAT_F32_U {
-        let v, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        return push(inst.vs, val_u32(native_trunc_sat_f32_u(as_f32(v))));
-    }
-    if sub_op == OP_FC_I32_TRUNC_SAT_F64_S {
-        let v, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        return push(inst.vs, val_i32(native_trunc_sat_f64_s(as_f64(v))));
-    }
-    if sub_op == OP_FC_I32_TRUNC_SAT_F64_U {
-        let v, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        return push(inst.vs, val_u32(native_trunc_sat_f64_u(as_f64(v))));
-    }
-    if sub_op == OP_FC_I64_TRUNC_SAT_F32_S {
-        let v, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        return push(inst.vs, val_i64(native_trunc_sat_f32_s64(as_f32(v))));
-    }
-    if sub_op == OP_FC_I64_TRUNC_SAT_F32_U {
-        let v, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        return push(inst.vs, val_u64(native_trunc_sat_f32_u64(as_f32(v))));
-    }
-    if sub_op == OP_FC_I64_TRUNC_SAT_F64_S {
-        let v, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        return push(inst.vs, val_i64(native_trunc_sat_f64_s64(as_f64(v))));
-    }
-    if sub_op == OP_FC_I64_TRUNC_SAT_F64_U {
-        let v, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        return push(inst.vs, val_u64(native_trunc_sat_f64_u64(as_f64(v))));
-    }
-    if sub_op == OP_FC_MEMORY_INIT {
-        let data_idx, ok_di = decode_u32_leb(code, ip); guard ok_di else { return TrapCode.InvalidCodeBody; }
-        guard ip < code.len && code[ip] == 0x00 else { return TrapCode.InvalidMemoryIndex; }
-        ip += 1;
-
-        let count_val, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let src_val, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        let dst_val, t3 = pop(inst.vs); guard t3 == TrapCode.None else { return t3; }
-
-        let count = as_u32(count_val);
-        let src_offset = as_u32(src_val);
-        let dst = as_u32(dst_val);
-        guard data_idx < mod.data_segments.len else { return TrapCode.MemoryOutOfBounds; }
-        if inst.data_dropped[data_idx as i64] {
-            guard count == 0 && src_offset == 0 && check_bounds(inst.mem, dst, 0) else {
-                return TrapCode.MemoryOutOfBounds;
-            }
-            return TrapCode.None;
-        }
-
-        let seg_bytes = data_segment_slice(mod, mod.data_segments[data_idx as i64]);
-        let src_end = (src_offset as u64) + count;
-        guard src_end <= (seg_bytes.len as u64) && check_bounds(inst.mem, dst, count) else {
-            return TrapCode.MemoryOutOfBounds;
-        }
-        if count > 0 {
-            let slice = seg_bytes[(src_offset as i64)..(src_end as i64)];
-            gosling_mem_init(inst.mem.bytes[..], dst, slice, count);
-        }
-        return TrapCode.None;
-    }
-    if sub_op == OP_FC_DATA_DROP {
-        let data_idx, ok_di = decode_u32_leb(code, ip); guard ok_di else { return TrapCode.InvalidCodeBody; }
-        guard data_idx < inst.data_dropped.len else { return TrapCode.MemoryOutOfBounds; }
-        inst.data_dropped[data_idx as i64] = true;
-        return TrapCode.None;
-    }
-    if sub_op == OP_FC_MEMORY_COPY {
-        guard ip + 2 <= code.len && code[ip] == 0x00 && code[ip + 1] == 0x00 else {
-            return TrapCode.InvalidMemoryIndex;
-        }
-        ip += 2;
-        let count_val, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let src_val, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        let dst_val, t3 = pop(inst.vs); guard t3 == TrapCode.None else { return t3; }
-        return memory_copy(inst.mem, as_u32(dst_val), as_u32(src_val), as_u32(count_val));
-    }
-    if sub_op == OP_FC_MEMORY_FILL {
-        guard ip < code.len && code[ip] == 0x00 else { return TrapCode.InvalidMemoryIndex; }
-        ip += 1;
-        let count_val, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let fill_val, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        let dst_val, t3 = pop(inst.vs); guard t3 == TrapCode.None else { return t3; }
-        return memory_fill(inst.mem, as_u32(dst_val), (as_u32(fill_val) & 0xFF) as! u8, as_u32(count_val));
-    }
-    if sub_op == OP_FC_TABLE_INIT {
-        let elem_idx, ok_ei = decode_u32_leb(code, ip); guard ok_ei else { return TrapCode.InvalidCodeBody; }
-        let table_idx, ok_ti = decode_u32_leb(code, ip); guard ok_ti else { return TrapCode.InvalidCodeBody; }
-        guard table_idx == 0 else { return TrapCode.InvalidTableIndex; }
-
-        let count_val, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let src_val, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        let dst_val, t3 = pop(inst.vs); guard t3 == TrapCode.None else { return t3; }
-
-        let count = as_u32(count_val);
-        let src_offset = as_u32(src_val);
-        let dst = as_u32(dst_val);
-        guard elem_idx < mod.elem_segments.len else { return TrapCode.TableOutOfBounds; }
-        if inst.elem_dropped[elem_idx as i64] {
-            guard count == 0 && src_offset == 0 && dst <= table_size(inst.tbl) else {
-                return TrapCode.TableOutOfBounds;
-            }
-            return TrapCode.None;
-        }
-
-        let seg = mod.elem_segments[elem_idx as i64];
-        let src_end = (src_offset as u64) + count;
-        let dst_end = (dst as u64) + count;
-        guard src_end <= seg.elem_len && dst_end <= table_size(inst.tbl) else {
-            return TrapCode.TableOutOfBounds;
-        }
-        let base = (seg.elem_start as i64) + src_offset;
-        for i in count as i64 {
-            let t_set = table_set(inst.tbl, dst + (i as! u32), mod.elem_funcs[base + i]);
-            guard t_set == TrapCode.None else { return t_set; }
-        }
-        return TrapCode.None;
-    }
-    if sub_op == OP_FC_ELEM_DROP {
-        let elem_idx, ok_ei = decode_u32_leb(code, ip); guard ok_ei else { return TrapCode.InvalidCodeBody; }
-        guard elem_idx < inst.elem_dropped.len else { return TrapCode.TableOutOfBounds; }
-        inst.elem_dropped[elem_idx as i64] = true;
-        return TrapCode.None;
-    }
-    if sub_op == OP_FC_TABLE_COPY {
-        let dst_t, ok_dt = decode_u32_leb(code, ip); guard ok_dt else { return TrapCode.InvalidCodeBody; }
-        let src_t, ok_st = decode_u32_leb(code, ip); guard ok_st else { return TrapCode.InvalidCodeBody; }
-        guard dst_t == 0 && src_t == 0 else { return TrapCode.InvalidTableIndex; }
-        let count_val, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let src_val, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        let dst_val, t3 = pop(inst.vs); guard t3 == TrapCode.None else { return t3; }
-        return table_copy(inst.tbl, as_u32(dst_val), as_u32(src_val), as_u32(count_val));
-    }
-    if sub_op == OP_FC_TABLE_GROW {
-        let table_idx, ok_ti = decode_u32_leb(code, ip); guard ok_ti else { return TrapCode.InvalidCodeBody; }
-        guard table_idx == 0 else { return TrapCode.InvalidTableIndex; }
-        let delta_val, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let init_val, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        return push(inst.vs, val_i32(table_grow(inst.tbl, as_u32(delta_val), as_u32(init_val))));
-    }
-    if sub_op == OP_FC_TABLE_SIZE {
-        let table_idx, ok_ti = decode_u32_leb(code, ip); guard ok_ti else { return TrapCode.InvalidCodeBody; }
-        guard table_idx == 0 else { return TrapCode.InvalidTableIndex; }
-        return push(inst.vs, val_u32(table_size(inst.tbl)));
-    }
-    if sub_op == OP_FC_TABLE_FILL {
-        let table_idx, ok_ti = decode_u32_leb(code, ip); guard ok_ti else { return TrapCode.InvalidCodeBody; }
-        guard table_idx == 0 else { return TrapCode.InvalidTableIndex; }
-        let count_val, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let val_item, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        let dst_val, t3 = pop(inst.vs); guard t3 == TrapCode.None else { return t3; }
-        return table_fill(inst.tbl, as_u32(dst_val), as_u32(val_item), as_u32(count_val));
-    }
-    return TrapCode.UnsupportedOpcode;
 }
 
 fn v128_i8x16_splat(val: i32) -> u64, u64 {
@@ -1035,14 +1478,10 @@ fn v128_i8x16_bitmask(lo: u64, hi: u64) -> u32 {
 }
 
 fn v128_i32x4_add_sub(lo1: u64, hi1: u64, lo2: u64, hi2: u64, is_sub: bool) -> u64, u64 {
-    let a0 = lo1 as! u32;
-    let b0 = lo2 as! u32;
-    let a1 = (lo1 >> 32) as! u32;
-    let b1 = (lo2 >> 32) as! u32;
-    let a2 = hi1 as! u32;
-    let b2 = hi2 as! u32;
-    let a3 = (hi1 >> 32) as! u32;
-    let b3 = (hi2 >> 32) as! u32;
+    let a0 = lo1 as! u32; let b0 = lo2 as! u32;
+    let a1 = (lo1 >> 32) as! u32; let b1 = (lo2 >> 32) as! u32;
+    let a2 = hi1 as! u32; let b2 = hi2 as! u32;
+    let a3 = (hi1 >> 32) as! u32; let b3 = (hi2 >> 32) as! u32;
     let w0 = (if is_sub { a0 - b0 } else { a0 + b0 }) as u64;
     let w1 = (if is_sub { a1 - b1 } else { a1 + b1 }) as u64;
     let w2 = (if is_sub { a2 - b2 } else { a2 + b2 }) as u64;
@@ -1050,143 +1489,539 @@ fn v128_i32x4_add_sub(lo1: u64, hi1: u64, lo2: u64, hi2: u64, is_sub: bool) -> u
     return w0 | (w1 << 32), w2 | (w3 << 32);
 }
 
-// Prefix 0xFD dispatcher (W3C WebAssembly 128-bit Fixed-Width SIMD).
-fn execute_fd_simd_op(inst: Instance&, code: const u8[:], ip: i64&) -> TrapCode {
-    let sub_op, ok_sub = decode_u32_leb(code, ip);
-    guard ok_sub else { return TrapCode.InvalidCodeBody; }
+fn exec_cold_conv(regs: u64[:], fp: i64, ins: IrInstr) -> TrapCode {
+    let r1_i: i64 = ins.r1;
+    let r0_i: i64 = ins.r0;
+    let src = regs[fp + r1_i];
+    let dst_i = fp + r0_i;
+    let sub = ins.imm;
 
-    if sub_op == OP_SIMD_V128_LOAD {
-        let _, ok_a = decode_u32_leb(code, ip); guard ok_a else { return TrapCode.InvalidCodeBody; }
-        let offset, ok_o = decode_u32_leb(code, ip); guard ok_o else { return TrapCode.InvalidCodeBody; }
-        let base_val, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        let eff_addr = (as_u32(base_val) as u64) + offset;
-        guard check_bounds(inst.mem, eff_addr, 16) else { return TrapCode.MemoryOutOfBounds; }
-        let lo, tr_lo = load_u64_le(inst.mem, eff_addr); guard tr_lo == TrapCode.None else { return tr_lo; }
-        let hi, tr_hi = load_u64_le(inst.mem, eff_addr + 8); guard tr_hi == TrapCode.None else { return tr_hi; }
-        return push(inst.vs, val_v128(lo, hi));
+    if sub >= 200 {
+        let fc = sub - 200;
+        if fc == OP_FC_I32_TRUNC_SAT_F32_S { regs[dst_i] = native_trunc_sat_f32_s(binary::f32_of_bits(src as! u32)) as! u32; return TrapCode.None; }
+        if fc == OP_FC_I32_TRUNC_SAT_F32_U { regs[dst_i] = native_trunc_sat_f32_u(binary::f32_of_bits(src as! u32)); return TrapCode.None; }
+        if fc == OP_FC_I32_TRUNC_SAT_F64_S { regs[dst_i] = native_trunc_sat_f64_s(binary::f64_of_bits(src)) as! u32; return TrapCode.None; }
+        if fc == OP_FC_I32_TRUNC_SAT_F64_U { regs[dst_i] = native_trunc_sat_f64_u(binary::f64_of_bits(src)); return TrapCode.None; }
+        if fc == OP_FC_I64_TRUNC_SAT_F32_S { regs[dst_i] = native_trunc_sat_f32_s64(binary::f32_of_bits(src as! u32)) as! u64; return TrapCode.None; }
+        if fc == OP_FC_I64_TRUNC_SAT_F32_U { regs[dst_i] = native_trunc_sat_f32_u64(binary::f32_of_bits(src as! u32)); return TrapCode.None; }
+        if fc == OP_FC_I64_TRUNC_SAT_F64_S { regs[dst_i] = native_trunc_sat_f64_s64(binary::f64_of_bits(src)) as! u64; return TrapCode.None; }
+        if fc == OP_FC_I64_TRUNC_SAT_F64_U { regs[dst_i] = native_trunc_sat_f64_u64(binary::f64_of_bits(src)); return TrapCode.None; }
+        return TrapCode.UnsupportedOpcode;
     }
-    if sub_op == OP_SIMD_V128_STORE {
-        let _, ok_a = decode_u32_leb(code, ip); guard ok_a else { return TrapCode.InvalidCodeBody; }
-        let offset, ok_o = decode_u32_leb(code, ip); guard ok_o else { return TrapCode.InvalidCodeBody; }
-        let val_to_store, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let base_val, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-        let eff_addr = (as_u32(base_val) as u64) + offset;
-        guard check_bounds(inst.mem, eff_addr, 16) else { return TrapCode.MemoryOutOfBounds; }
-        let tr_lo = store_u64_le(inst.mem, eff_addr, val_to_store.bits);
-        guard tr_lo == TrapCode.None else { return tr_lo; }
-        return store_u64_le(inst.mem, eff_addr + 8, val_to_store.bits_hi);
+
+    if sub == OP_I32_TRUNC_F32_S {
+        var out: i32 = 0; let rc = native_trunc_f32_s(binary::f32_of_bits(src as! u32), out);
+        guard rc == 0 else { return trunc_status_to_trap(rc); }
+        regs[dst_i] = out as! u32; return TrapCode.None;
     }
-    if sub_op == OP_SIMD_V128_CONST {
-        guard ip + 16 <= code.len else { return TrapCode.InvalidCodeBody; }
-        let lo = core::read_le_u64(code, ip);
-        let hi = core::read_le_u64(code, ip + 8);
-        ip += 16;
-        return push(inst.vs, val_v128(lo, hi));
+    if sub == OP_I32_TRUNC_F32_U {
+        var out: u32 = 0; let rc = native_trunc_f32_u(binary::f32_of_bits(src as! u32), out);
+        guard rc == 0 else { return trunc_status_to_trap(rc); }
+        regs[dst_i] = out; return TrapCode.None;
     }
-    if sub_op == OP_SIMD_I8X16_SPLAT {
-        let v, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        let lo, hi = v128_i8x16_splat(as_i32(v));
-        return push(inst.vs, val_v128(lo, hi));
+    if sub == OP_I32_TRUNC_F64_S {
+        var out: i32 = 0; let rc = native_trunc_f64_s(binary::f64_of_bits(src), out);
+        guard rc == 0 else { return trunc_status_to_trap(rc); }
+        regs[dst_i] = out as! u32; return TrapCode.None;
     }
-    if sub_op == OP_SIMD_I16X8_SPLAT {
-        let v, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        let w16 = (as_u32(v) & 0xFFFF) as u64;
+    if sub == OP_I32_TRUNC_F64_U {
+        var out: u32 = 0; let rc = native_trunc_f64_u(binary::f64_of_bits(src), out);
+        guard rc == 0 else { return trunc_status_to_trap(rc); }
+        regs[dst_i] = out; return TrapCode.None;
+    }
+    if sub == OP_I64_TRUNC_F32_S {
+        var out: i64 = 0; let rc = native_trunc_f32_s64(binary::f32_of_bits(src as! u32), out);
+        guard rc == 0 else { return trunc_status_to_trap(rc); }
+        regs[dst_i] = out as! u64; return TrapCode.None;
+    }
+    if sub == OP_I64_TRUNC_F32_U {
+        var out: u64 = 0; let rc = native_trunc_f32_u64(binary::f32_of_bits(src as! u32), out);
+        guard rc == 0 else { return trunc_status_to_trap(rc); }
+        regs[dst_i] = out; return TrapCode.None;
+    }
+    if sub == OP_I64_TRUNC_F64_S {
+        var out: i64 = 0; let rc = native_trunc_f64_s64(binary::f64_of_bits(src), out);
+        guard rc == 0 else { return trunc_status_to_trap(rc); }
+        regs[dst_i] = out as! u64; return TrapCode.None;
+    }
+    if sub == OP_I64_TRUNC_F64_U {
+        var out: u64 = 0; let rc = native_trunc_f64_u64(binary::f64_of_bits(src), out);
+        guard rc == 0 else { return trunc_status_to_trap(rc); }
+        regs[dst_i] = out; return TrapCode.None;
+    }
+    if sub == OP_F32_CONVERT_I64_S { regs[dst_i] = binary::bits_of_f32(src as! i64); return TrapCode.None; }
+    if sub == OP_F32_CONVERT_I64_U { regs[dst_i] = binary::bits_of_f32(src); return TrapCode.None; }
+    if sub == OP_F64_CONVERT_I64_S { regs[dst_i] = binary::bits_of_f64(src as! i64); return TrapCode.None; }
+    if sub == OP_F64_CONVERT_I64_U { regs[dst_i] = binary::bits_of_f64(src); return TrapCode.None; }
+    return TrapCode.UnsupportedOpcode;
+}
+
+fn exec_cold_simd(inst: Instance&, mod: const Module&, fp: i64, ins: IrInstr) -> TrapCode {
+    let r0_i: i64 = ins.r0;
+    let r1_i: i64 = ins.r1;
+    let r2_i: i64 = ins.r2;
+    let d_i = fp + r0_i;
+    let a_i = fp + r1_i;
+    let b_i = fp + r2_i;
+
+    if ins.op == IrOp.V128Load {
+        let base_u: u64 = inst.regs[a_i] as! u32;
+        let eff = base_u + ins.imm;
+        guard check_bounds(inst.mem, eff, 16) else { return TrapCode.MemoryOutOfBounds; }
+        inst.regs[d_i] = core::read_le_u64(inst.mem.bytes[..], eff as! i64);
+        inst.v128_hi[d_i] = core::read_le_u64(inst.mem.bytes[..], (eff + 8) as! i64);
+        return TrapCode.None;
+    }
+    if ins.op == IrOp.V128Store {
+        let base_u: u64 = inst.regs[a_i] as! u32;
+        let eff = base_u + ins.imm;
+        guard check_bounds(inst.mem, eff, 16) else { return TrapCode.MemoryOutOfBounds; }
+        core::write_le_u64_at(inst.mem.bytes[..], eff as! i64, inst.regs[b_i]);
+        core::write_le_u64_at(inst.mem.bytes[..], (eff + 8) as! i64, inst.v128_hi[b_i]);
+        return TrapCode.None;
+    }
+    if ins.op == IrOp.V128Const {
+        let ci: i64 = ins.imm;
+        inst.regs[d_i] = mod.const64[ci];
+        inst.v128_hi[d_i] = mod.const64[ci + 1];
+        return TrapCode.None;
+    }
+
+    let sub = ins.imm;
+    if sub == OP_SIMD_I8X16_SPLAT {
+        let lo, hi = v128_i8x16_splat((inst.regs[a_i] as! u32) as! i32);
+        inst.regs[d_i] = lo; inst.v128_hi[d_i] = hi; return TrapCode.None;
+    }
+    if sub == OP_SIMD_I16X8_SPLAT {
+        let w16 = inst.regs[a_i] & 0xFFFF;
         let w = w16 | (w16 << 16) | (w16 << 32) | (w16 << 48);
-        return push(inst.vs, val_v128(w, w));
+        inst.regs[d_i] = w; inst.v128_hi[d_i] = w; return TrapCode.None;
     }
-    if sub_op == OP_SIMD_I32X4_SPLAT {
-        let v, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        let u = as_u32(v) as u64;
+    if sub == OP_SIMD_I32X4_SPLAT {
+        let u: u64 = inst.regs[a_i] as! u32;
         let w32 = u | (u << 32);
-        return push(inst.vs, val_v128(w32, w32));
+        inst.regs[d_i] = w32; inst.v128_hi[d_i] = w32; return TrapCode.None;
     }
-    if sub_op == OP_SIMD_I64X2_SPLAT {
-        let v, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        return push(inst.vs, val_v128(v.bits, v.bits));
+    if sub == OP_SIMD_I64X2_SPLAT {
+        let u = inst.regs[a_i];
+        inst.regs[d_i] = u; inst.v128_hi[d_i] = u; return TrapCode.None;
     }
-    if sub_op == OP_SIMD_V128_NOT {
-        let a, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        return push(inst.vs, val_v128(~a.bits, ~a.bits_hi));
+    if sub == OP_SIMD_V128_NOT {
+        inst.regs[d_i] = ~inst.regs[a_i]; inst.v128_hi[d_i] = ~inst.v128_hi[a_i]; return TrapCode.None;
     }
-    if sub_op == OP_SIMD_I8X16_BITMASK {
-        let a, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        return push(inst.vs, val_u32(v128_i8x16_bitmask(a.bits, a.bits_hi)));
+    if sub == OP_SIMD_I8X16_BITMASK {
+        inst.regs[d_i] = v128_i8x16_bitmask(inst.regs[a_i], inst.v128_hi[a_i]);
+        return TrapCode.None;
     }
 
-    let b, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
-    let a, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-    if sub_op == OP_SIMD_I8X16_EQ {
-        let lo, hi = v128_i8x16_eq(a.bits, a.bits_hi, b.bits, b.bits_hi);
-        return push(inst.vs, val_v128(lo, hi));
+    let alo = inst.regs[a_i]; let ahi = inst.v128_hi[a_i];
+    let blo = inst.regs[b_i]; let bhi = inst.v128_hi[b_i];
+    if sub == OP_SIMD_I8X16_EQ {
+        let lo, hi = v128_i8x16_eq(alo, ahi, blo, bhi);
+        inst.regs[d_i] = lo; inst.v128_hi[d_i] = hi; return TrapCode.None;
     }
-    if sub_op == OP_SIMD_I8X16_NE {
-        let lo, hi = v128_i8x16_eq(a.bits, a.bits_hi, b.bits, b.bits_hi);
-        return push(inst.vs, val_v128(~lo, ~hi));
+    if sub == OP_SIMD_I8X16_NE {
+        let lo, hi = v128_i8x16_eq(alo, ahi, blo, bhi);
+        inst.regs[d_i] = ~lo; inst.v128_hi[d_i] = ~hi; return TrapCode.None;
     }
-    if sub_op == OP_SIMD_V128_AND {
-        return push(inst.vs, val_v128(a.bits & b.bits, a.bits_hi & b.bits_hi));
+    if sub == OP_SIMD_V128_AND { inst.regs[d_i] = alo & blo; inst.v128_hi[d_i] = ahi & bhi; return TrapCode.None; }
+    if sub == OP_SIMD_V128_ANDNOT { inst.regs[d_i] = alo & (~blo); inst.v128_hi[d_i] = ahi & (~bhi); return TrapCode.None; }
+    if sub == OP_SIMD_V128_OR { inst.regs[d_i] = alo | blo; inst.v128_hi[d_i] = ahi | bhi; return TrapCode.None; }
+    if sub == OP_SIMD_V128_XOR { inst.regs[d_i] = alo ^ blo; inst.v128_hi[d_i] = ahi ^ bhi; return TrapCode.None; }
+    if sub == OP_SIMD_I8X16_ADD || sub == OP_SIMD_I8X16_SUB {
+        let lo, hi = v128_i8x16_add_sub(alo, ahi, blo, bhi, sub == OP_SIMD_I8X16_SUB);
+        inst.regs[d_i] = lo; inst.v128_hi[d_i] = hi; return TrapCode.None;
     }
-    if sub_op == OP_SIMD_V128_ANDNOT {
-        return push(inst.vs, val_v128(a.bits & (~b.bits), a.bits_hi & (~b.bits_hi)));
+    if sub == OP_SIMD_I32X4_ADD || sub == OP_SIMD_I32X4_SUB {
+        let lo, hi = v128_i32x4_add_sub(alo, ahi, blo, bhi, sub == OP_SIMD_I32X4_SUB);
+        inst.regs[d_i] = lo; inst.v128_hi[d_i] = hi; return TrapCode.None;
     }
-    if sub_op == OP_SIMD_V128_OR {
-        return push(inst.vs, val_v128(a.bits | b.bits, a.bits_hi | b.bits_hi));
+    if sub == OP_SIMD_I64X2_ADD { inst.regs[d_i] = alo + blo; inst.v128_hi[d_i] = ahi + bhi; return TrapCode.None; }
+    if sub == OP_SIMD_I64X2_SUB { inst.regs[d_i] = alo - blo; inst.v128_hi[d_i] = ahi - bhi; return TrapCode.None; }
+    return TrapCode.UnsupportedOpcode;
+}
+
+fn exec_cold_bulk(inst: Instance&, mod: const Module&, fp: i64, ins: IrInstr) -> TrapCode {
+    let sub = ins.imm >> 24;
+    let seg_idx = ins.imm & 0x00FFFFFF;
+    let r0_i: i64 = ins.r0;
+    let r1_i: i64 = ins.r1;
+    let r2_i: i64 = ins.r2;
+    let r0 = fp + r0_i;
+    let r1 = fp + r1_i;
+    let r2 = fp + r2_i;
+
+    if sub == OP_FC_MEMORY_INIT {
+        let dst = inst.regs[r0] as! u32;
+        let src_offset = inst.regs[r1] as! u32;
+        let count = inst.regs[r2] as! u32;
+        guard seg_idx < mod.data_segments.len else { return TrapCode.MemoryOutOfBounds; }
+        if inst.data_dropped[seg_idx] {
+            guard count == 0 && src_offset == 0 && check_bounds(inst.mem, dst, 0) else {
+                return TrapCode.MemoryOutOfBounds;
+            }
+            return TrapCode.None;
+        }
+        let seg_bytes = data_segment_slice(mod, mod.data_segments[seg_idx]);
+        let src_u: u64 = src_offset;
+        let src_end = src_u + count;
+        guard src_end <= (seg_bytes.len as! u64) && check_bounds(inst.mem, dst, count) else {
+            return TrapCode.MemoryOutOfBounds;
+        }
+        if count > 0 {
+            let so_i: i64 = src_offset;
+            let se_i: i64 = src_end as! i64;
+            let slice = seg_bytes[so_i..se_i];
+            gosling_mem_init(inst.mem.bytes[..], dst, slice, count);
+        }
+        return TrapCode.None;
     }
-    if sub_op == OP_SIMD_V128_XOR {
-        return push(inst.vs, val_v128(a.bits ^ b.bits, a.bits_hi ^ b.bits_hi));
+    if sub == OP_FC_DATA_DROP {
+        guard seg_idx < inst.data_dropped.len else { return TrapCode.MemoryOutOfBounds; }
+        inst.data_dropped[seg_idx] = true;
+        return TrapCode.None;
     }
-    if sub_op == OP_SIMD_I8X16_ADD || sub_op == OP_SIMD_I8X16_SUB {
-        let lo, hi = v128_i8x16_add_sub(a.bits, a.bits_hi, b.bits, b.bits_hi, sub_op == OP_SIMD_I8X16_SUB);
-        return push(inst.vs, val_v128(lo, hi));
+    if sub == OP_FC_MEMORY_COPY {
+        return memory_copy(inst.mem, inst.regs[r0] as! u32, inst.regs[r1] as! u32, inst.regs[r2] as! u32);
     }
-    if sub_op == OP_SIMD_I32X4_ADD || sub_op == OP_SIMD_I32X4_SUB {
-        let lo, hi = v128_i32x4_add_sub(a.bits, a.bits_hi, b.bits, b.bits_hi, sub_op == OP_SIMD_I32X4_SUB);
-        return push(inst.vs, val_v128(lo, hi));
+    if sub == OP_FC_MEMORY_FILL {
+        return memory_fill(inst.mem, inst.regs[r0] as! u32, (inst.regs[r1] & 0xFF) as! u8, inst.regs[r2] as! u32);
     }
-    if sub_op == OP_SIMD_I64X2_ADD {
-        return push(inst.vs, val_v128(a.bits + b.bits, a.bits_hi + b.bits_hi));
+    if sub == OP_FC_TABLE_INIT {
+        let dst = inst.regs[r0] as! u32;
+        let src_offset = inst.regs[r1] as! u32;
+        let count = inst.regs[r2] as! u32;
+        guard seg_idx < mod.elem_segments.len else { return TrapCode.TableOutOfBounds; }
+        if inst.elem_dropped[seg_idx] {
+            guard count == 0 && src_offset == 0 && dst <= table_size(inst.tbl) else {
+                return TrapCode.TableOutOfBounds;
+            }
+            return TrapCode.None;
+        }
+        let seg = mod.elem_segments[seg_idx];
+        let src_u: u64 = src_offset;
+        let dst_u: u64 = dst;
+        let src_end = src_u + count;
+        let dst_end = dst_u + count;
+        guard src_end <= seg.elem_len && dst_end <= table_size(inst.tbl) else { return TrapCode.TableOutOfBounds; }
+        let es_i: i64 = seg.elem_start;
+        let so_i: i64 = src_offset;
+        let base = es_i + so_i;
+        let cnt_i: i64 = count;
+        for i in cnt_i {
+            let t_set = table_set(inst.tbl, dst + (i as! u32), mod.elem_funcs[base + i]);
+            guard t_set == TrapCode.None else { return t_set; }
+        }
+        return TrapCode.None;
     }
-    if sub_op == OP_SIMD_I64X2_SUB {
-        return push(inst.vs, val_v128(a.bits - b.bits, a.bits_hi - b.bits_hi));
+    if sub == OP_FC_ELEM_DROP {
+        guard seg_idx < inst.elem_dropped.len else { return TrapCode.TableOutOfBounds; }
+        inst.elem_dropped[seg_idx] = true;
+        return TrapCode.None;
+    }
+    if sub == OP_FC_TABLE_COPY {
+        return table_copy(inst.tbl, inst.regs[r0] as! u32, inst.regs[r1] as! u32, inst.regs[r2] as! u32);
+    }
+    if sub == OP_FC_TABLE_GROW {
+        let prev = table_grow(inst.tbl, inst.regs[r2] as! u32, inst.regs[r1] as! u32);
+        inst.regs[r0] = prev as! u32;
+        return TrapCode.None;
+    }
+    if sub == OP_FC_TABLE_SIZE {
+        inst.regs[r0] = table_size(inst.tbl);
+        return TrapCode.None;
+    }
+    if sub == OP_FC_TABLE_FILL {
+        return table_fill(inst.tbl, inst.regs[r0] as! u32, inst.regs[r1] as! u32, inst.regs[r2] as! u32);
     }
     return TrapCode.UnsupportedOpcode;
 }
 
-inline fn trunc_status_to_trap(rc: i32) -> TrapCode {
-    if rc == 1 { return TrapCode.InvalidConversionToInteger; }
-    return TrapCode.IntegerOverflow;
+fn ensure_reg_capacity(inst: Instance&, mod: const Module&, logical_needed: i64, frame_base: i64) -> TrapCode {
+    let max_regs = inst.limits.max_total_locals + inst.limits.max_value_stack;
+    guard logical_needed <= max_regs else { return TrapCode.ValueStackExhausted; }
+    let req_len = max(logical_needed, frame_base + MAX_FRAME_SLOTS);
+    if req_len > inst.regs.len {
+        let next_cap = max(max(inst.regs.len * 2, req_len), 512);
+        inst.regs.resize(next_cap, 0);
+        if mod.uses_v128 {
+            inst.v128_hi.resize(next_cap, 0);
+        }
+    }
+    return TrapCode.None;
 }
+
+// Executes a validated Wasm function whose arguments are already placed in `inst.regs[0..param_count-1]`.
+// Places return values in `inst.regs[0..result_count-1]` (and `inst.v128_hi` if v128).
+fn execute_ir_entry(inst: Instance&, mod: const Module&, raw_func_idx: u32) -> TrapCode {
+    if raw_func_idx < mod.import_func_count {
+        return dispatch_import_regs(inst, mod, raw_func_idx, 0);
+    }
+    let internal_idx: i64 = raw_func_idx - mod.import_func_count;
+    guard internal_idx >= 0 && internal_idx < mod.funcs.len else {
+        return TrapCode.InvalidFunctionIndex;
+    }
+    let entry_fn = mod.funcs[internal_idx];
+    let tr_cap = ensure_reg_capacity(inst, mod, entry_fn.frame_slots, 0);
+    guard tr_cap == TrapCode.None else { return tr_cap; }
+    if inst.fast_frames.len < inst.limits.max_call_depth {
+        inst.fast_frames.resize(inst.limits.max_call_depth, FastCallFrame { .. });
+    }
+
+    if entry_fn.non_param_locals > 0 {
+        if entry_fn.has_ref_locals {
+            init_ref_locals_for_fn(inst, mod, entry_fn, 0);
+        } else {
+            let lb: i64 = entry_fn.param_count;
+            let lc: i64 = entry_fn.non_param_locals;
+            for i in lc {
+                inst.regs[lb + i] = 0;
+            }
+        }
+    }
+
+    var pc:   i64 = entry_fn.ir_start;
+    var fp:   i64 = 0;
+    var csp:  i64 = 0;
+    var fuel: u64 = inst.fuel_remaining;
+    let fuel_on = inst.fuel_enabled;
+
+    while true {
+        let trap, status = run_ir_loop(
+            mod.ir[..], mod.const64[..], mod.funcs[..], mod.br_tables[..], mod.br_targets[..],
+            inst.regs[..], inst.fast_frames[..], inst.globals[..],
+            inst.mem.bytes[..],
+            pc, fp, csp, fuel, fuel_on,
+        );
+        inst.fuel_remaining = fuel;
+        if status == RUN_DONE { return TrapCode.None; }
+        if status == RUN_TRAP { return trap; }
+
+        if status == RUN_GROW_REGS {
+            let call_ins = mod.ir[pc];
+            let callee = mod.funcs[call_ins.imm];
+            let r0_i: i64 = call_ins.r0;
+            let new_fp = fp + r0_i;
+            let fs_i: i64 = callee.frame_slots;
+            let tr_g = ensure_reg_capacity(inst, mod, new_fp + fs_i, new_fp);
+            guard tr_g == TrapCode.None else { return tr_g; }
+            continue;
+        }
+        if status == RUN_INIT_REF_LOCALS {
+            let rpc: i64 = inst.fast_frames[csp - 1].return_pc;
+            let callee = mod.funcs[mod.ir[rpc - 1].imm];
+            init_ref_locals_for_fn(inst, mod, callee, fp);
+            continue;
+        }
+
+        // RUN_COLD: execute cold instruction at `pc` and advance `pc`
+        let ins = mod.ir[pc];
+        pc += 1;
+        let r0_i: i64 = ins.r0;
+        let r1_i: i64 = ins.r1;
+        let r2_i: i64 = ins.r2;
+
+        match ins.op {
+            MovV128 => {
+                inst.regs[fp + r0_i] = inst.regs[fp + r1_i];
+                inst.v128_hi[fp + r0_i] = inst.v128_hi[fp + r1_i];
+            },
+            CallImport => {
+                if !charge_fuel(fuel, ins.r1, fuel_on) {
+                    inst.fuel_remaining = 0;
+                    return TrapCode.OutOfFuel;
+                }
+                inst.fuel_remaining = fuel;
+                let tr_i = dispatch_import_regs(inst, mod, ins.imm, fp + r0_i);
+                guard tr_i == TrapCode.None else { return tr_i; }
+            },
+            CallIndirect => {
+                if !charge_fuel(fuel, ins.r2, fuel_on) {
+                    inst.fuel_remaining = 0;
+                    return TrapCode.OutOfFuel;
+                }
+                let elem_idx = inst.regs[fp + r1_i] as! u32;
+                let target_func, t_get = table_get(inst.tbl, elem_idx);
+                guard t_get == TrapCode.None else { return t_get; }
+                guard ins.imm < mod.types.len else { return TrapCode.InvalidTypeIndex; }
+                let expected_type = mod.types[ins.imm];
+                let actual_type = if target_func < mod.import_func_count {
+                    mod.types[mod.import_funcs[target_func].type_idx]
+                } else {
+                    mod.types[mod.funcs[target_func - mod.import_func_count].type_idx]
+                };
+                guard func_type_equals(mod.type_vals[..], expected_type, actual_type) else {
+                    return TrapCode.IndirectCallTypeMismatch;
+                }
+                let new_fp = fp + r0_i;
+                if target_func < mod.import_func_count {
+                    inst.fuel_remaining = fuel;
+                    let tr_i = dispatch_import_regs(inst, mod, target_func, new_fp);
+                    guard tr_i == TrapCode.None else { return tr_i; }
+                } else {
+                    guard csp < inst.fast_frames.len else { return TrapCode.CallStackExhausted; }
+                    let callee = mod.funcs[target_func - mod.import_func_count];
+                    let fs_i: i64 = callee.frame_slots;
+                    let tr_c = ensure_reg_capacity(inst, mod, new_fp + fs_i, new_fp);
+                    guard tr_c == TrapCode.None else { return tr_c; }
+                    inst.fast_frames[csp] = FastCallFrame {
+                        return_pc: pc as! u32, prev_fp: fp as! u32, ret_slot: ins.r0,
+                    };
+                    csp += 1;
+                    fp = new_fp;
+                    pc = callee.ir_start;
+                    if callee.non_param_locals > 0 {
+                        if callee.has_ref_locals {
+                            init_ref_locals_for_fn(inst, mod, callee, fp);
+                        } else {
+                            let pc_i: i64 = callee.param_count;
+                            let nl_i: i64 = callee.non_param_locals;
+                            let lb = fp + pc_i;
+                            for i in nl_i { inst.regs[lb + i] = 0; }
+                        }
+                    }
+                }
+            },
+            MemoryGrow => {
+                let delta = inst.regs[fp + r1_i] as! u32;
+                let prev = memory_grow(inst.mem, delta);
+                inst.regs[fp + r0_i] = prev as! u32;
+            },
+            TableGet => {
+                let raw_ref, t_g = table_get_raw(inst.tbl, inst.regs[fp + r1_i] as! u32);
+                guard t_g == TrapCode.None else { return t_g; }
+                inst.regs[fp + r0_i] = raw_ref;
+            },
+            TableSet => {
+                let t_s = table_set(inst.tbl, inst.regs[fp + r1_i] as! u32, inst.regs[fp + r2_i] as! u32);
+                guard t_s == TrapCode.None else { return t_s; }
+            },
+            F32Unary => {
+                let x = binary::f32_of_bits(inst.regs[fp + r1_i] as! u32);
+                let r = if ins.imm == FOP_ABS { native_f32_abs(x) }
+                    else if ins.imm == FOP_NEG { native_f32_neg(x) }
+                    else if ins.imm == FOP_CEIL { native_f32_ceil(x) }
+                    else if ins.imm == FOP_FLOOR { native_f32_floor(x) }
+                    else if ins.imm == FOP_TRUNC { native_f32_trunc(x) }
+                    else if ins.imm == FOP_NEAREST { native_f32_nearest(x) }
+                    else { native_f32_sqrt(x) };
+                inst.regs[fp + r0_i] = binary::bits_of_f32(r);
+            },
+            F32MinMax => {
+                let a = binary::f32_of_bits(inst.regs[fp + r1_i] as! u32);
+                let b = binary::f32_of_bits(inst.regs[fp + r2_i] as! u32);
+                let r = if ins.imm == FMM_MIN { native_f32_min(a, b) }
+                    else if ins.imm == FMM_MAX { native_f32_max(a, b) }
+                    else { native_f32_copysign(a, b) };
+                inst.regs[fp + r0_i] = binary::bits_of_f32(r);
+            },
+            F64Unary => {
+                let x = binary::f64_of_bits(inst.regs[fp + r1_i]);
+                let r = if ins.imm == FOP_ABS { native_f64_abs(x) }
+                    else if ins.imm == FOP_NEG { native_f64_neg(x) }
+                    else if ins.imm == FOP_CEIL { native_f64_ceil(x) }
+                    else if ins.imm == FOP_FLOOR { native_f64_floor(x) }
+                    else if ins.imm == FOP_TRUNC { native_f64_trunc(x) }
+                    else if ins.imm == FOP_NEAREST { native_f64_nearest(x) }
+                    else { native_f64_sqrt(x) };
+                inst.regs[fp + r0_i] = binary::bits_of_f64(r);
+            },
+            F64MinMax => {
+                let a = binary::f64_of_bits(inst.regs[fp + r1_i]);
+                let b = binary::f64_of_bits(inst.regs[fp + r2_i]);
+                let r = if ins.imm == FMM_MIN { native_f64_min(a, b) }
+                    else if ins.imm == FMM_MAX { native_f64_max(a, b) }
+                    else { native_f64_copysign(a, b) };
+                inst.regs[fp + r0_i] = binary::bits_of_f64(r);
+            },
+            ConvCold => {
+                let tr_c = exec_cold_conv(inst.regs[..], fp, ins);
+                guard tr_c == TrapCode.None else { return tr_c; }
+            },
+            BulkOp => {
+                let tr_b = exec_cold_bulk(inst, mod, fp, ins);
+                guard tr_b == TrapCode.None else { return tr_b; }
+            },
+            V128Load => {
+                let tr_s = exec_cold_simd(inst, mod, fp, ins);
+                guard tr_s == TrapCode.None else { return tr_s; }
+            },
+            V128Store => {
+                let tr_s = exec_cold_simd(inst, mod, fp, ins);
+                guard tr_s == TrapCode.None else { return tr_s; }
+            },
+            V128Const => {
+                let tr_s = exec_cold_simd(inst, mod, fp, ins);
+                guard tr_s == TrapCode.None else { return tr_s; }
+            },
+            SimdOp => {
+                let tr_s = exec_cold_simd(inst, mod, fp, ins);
+                guard tr_s == TrapCode.None else { return tr_s; }
+            },
+            _ => { return TrapCode.UnsupportedOpcode; },
+        }
+    }
+    return TrapCode.None;
+}
+
+// Stack-bridge entrypoint executing a function with arguments/results passed on `inst.vs`.
+fn execute_function(inst: Instance&, mod: const Module&, raw_func_idx: u32) -> TrapCode {
+    let type_idx = if raw_func_idx < mod.import_func_count {
+        guard raw_func_idx < mod.import_funcs.len else { return TrapCode.InvalidFunctionIndex; }
+        mod.import_funcs[raw_func_idx].type_idx
+    } else {
+        let ii: i64 = raw_func_idx - mod.import_func_count;
+        guard ii >= 0 && ii < mod.funcs.len else { return TrapCode.InvalidFunctionIndex; }
+        mod.funcs[ii].type_idx
+    };
+    let ft = mod.types[type_idx];
+    let p_cnt: i64 = ft.param_len;
+    let r_cnt: i64 = ft.result_len;
+
+    let tr_cap = ensure_reg_capacity(inst, mod, max(max(p_cnt, r_cnt), 16), 0);
+    guard tr_cap == TrapCode.None else { return tr_cap; }
+
+    var p = p_cnt - 1;
+    while p >= 0 {
+        let v, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
+        inst.regs[p] = v.bits;
+        if mod.uses_v128 { inst.v128_hi[p] = v.bits_hi; }
+        p -= 1;
+    }
+
+    let tr = execute_ir_entry(inst, mod, raw_func_idx);
+    guard tr == TrapCode.None else { return tr; }
+
+    let rs_i: i64 = ft.result_start;
+    for i in r_cnt {
+        let vt = mod.type_vals[rs_i + i];
+        let hi = if vt == ValType.V128 && mod.uses_v128 { inst.v128_hi[i] } else { 0 };
+        let tp = push(inst.vs, Val { kind: vt, bits: inst.regs[i], bits_hi: hi });
+        guard tp == TrapCode.None else { return tp; }
+    }
+    return TrapCode.None;
+}
+
+// ---- Direct ValueStack numeric evaluator (used by scalar conformance unit tests) ----
 
 fn execute_float_op(inst: Instance&, op: u8) -> TrapCode {
     if op >= OP_F32_EQ && op <= OP_F32_GE {
         let b, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
         let a, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let fa = as_f32(a);
-        let fb = as_f32(b);
+        let fa = as_f32(a); let fb = as_f32(b);
         let res = match op {
-            OP_F32_EQ => fa == fb,
-            OP_F32_NE => fa != fb,
-            OP_F32_LT => fa < fb,
-            OP_F32_GT => fa > fb,
-            OP_F32_LE => fa <= fb,
-            OP_F32_GE => fa >= fb,
-            _ => false,
+            OP_F32_EQ => fa == fb, OP_F32_NE => fa != fb, OP_F32_LT => fa < fb,
+            OP_F32_GT => fa > fb, OP_F32_LE => fa <= fb, OP_F32_GE => fa >= fb, _ => false,
         };
         return push(inst.vs, val_i32(if res { 1 } else { 0 }));
     }
     if op >= OP_F64_EQ && op <= OP_F64_GE {
         let b, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
         let a, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let fa = as_f64(a);
-        let fb = as_f64(b);
+        let fa = as_f64(a); let fb = as_f64(b);
         let res = match op {
-            OP_F64_EQ => fa == fb,
-            OP_F64_NE => fa != fb,
-            OP_F64_LT => fa < fb,
-            OP_F64_GT => fa > fb,
-            OP_F64_LE => fa <= fb,
-            OP_F64_GE => fa >= fb,
-            _ => false,
+            OP_F64_EQ => fa == fb, OP_F64_NE => fa != fb, OP_F64_LT => fa < fb,
+            OP_F64_GT => fa > fb, OP_F64_LE => fa <= fb, OP_F64_GE => fa >= fb, _ => false,
         };
         return push(inst.vs, val_i32(if res { 1 } else { 0 }));
     }
@@ -1194,31 +2029,21 @@ fn execute_float_op(inst: Instance&, op: u8) -> TrapCode {
         let a, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
         let x = as_f32(a);
         let res = match op {
-            OP_F32_ABS => native_f32_abs(x),
-            OP_F32_NEG => native_f32_neg(x),
-            OP_F32_CEIL => native_f32_ceil(x),
-            OP_F32_FLOOR => native_f32_floor(x),
-            OP_F32_TRUNC => native_f32_trunc(x),
-            OP_F32_NEAREST => native_f32_nearest(x),
-            OP_F32_SQRT => native_f32_sqrt(x),
-            _ => x,
+            OP_F32_ABS => native_f32_abs(x), OP_F32_NEG => native_f32_neg(x),
+            OP_F32_CEIL => native_f32_ceil(x), OP_F32_FLOOR => native_f32_floor(x),
+            OP_F32_TRUNC => native_f32_trunc(x), OP_F32_NEAREST => native_f32_nearest(x),
+            OP_F32_SQRT => native_f32_sqrt(x), _ => x,
         };
         return push(inst.vs, val_f32(res));
     }
     if op >= OP_F32_ADD && op <= OP_F32_COPYSIGN {
         let b, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
         let a, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let fa = as_f32(a);
-        let fb = as_f32(b);
+        let fa = as_f32(a); let fb = as_f32(b);
         let res = match op {
-            OP_F32_ADD => fa + fb,
-            OP_F32_SUB => fa - fb,
-            OP_F32_MUL => fa * fb,
-            OP_F32_DIV => fa / fb,
-            OP_F32_MIN => native_f32_min(fa, fb),
-            OP_F32_MAX => native_f32_max(fa, fb),
-            OP_F32_COPYSIGN => native_f32_copysign(fa, fb),
-            _ => fa,
+            OP_F32_ADD => fa + fb, OP_F32_SUB => fa - fb, OP_F32_MUL => fa * fb, OP_F32_DIV => fa / fb,
+            OP_F32_MIN => native_f32_min(fa, fb), OP_F32_MAX => native_f32_max(fa, fb),
+            OP_F32_COPYSIGN => native_f32_copysign(fa, fb), _ => fa,
         };
         return push(inst.vs, val_f32(res));
     }
@@ -1226,31 +2051,21 @@ fn execute_float_op(inst: Instance&, op: u8) -> TrapCode {
         let a, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
         let x = as_f64(a);
         let res = match op {
-            OP_F64_ABS => native_f64_abs(x),
-            OP_F64_NEG => native_f64_neg(x),
-            OP_F64_CEIL => native_f64_ceil(x),
-            OP_F64_FLOOR => native_f64_floor(x),
-            OP_F64_TRUNC => native_f64_trunc(x),
-            OP_F64_NEAREST => native_f64_nearest(x),
-            OP_F64_SQRT => native_f64_sqrt(x),
-            _ => x,
+            OP_F64_ABS => native_f64_abs(x), OP_F64_NEG => native_f64_neg(x),
+            OP_F64_CEIL => native_f64_ceil(x), OP_F64_FLOOR => native_f64_floor(x),
+            OP_F64_TRUNC => native_f64_trunc(x), OP_F64_NEAREST => native_f64_nearest(x),
+            OP_F64_SQRT => native_f64_sqrt(x), _ => x,
         };
         return push(inst.vs, val_f64(res));
     }
     if op >= OP_F64_ADD && op <= OP_F64_COPYSIGN {
         let b, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
         let a, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let fa = as_f64(a);
-        let fb = as_f64(b);
+        let fa = as_f64(a); let fb = as_f64(b);
         let res = match op {
-            OP_F64_ADD => fa + fb,
-            OP_F64_SUB => fa - fb,
-            OP_F64_MUL => fa * fb,
-            OP_F64_DIV => fa / fb,
-            OP_F64_MIN => native_f64_min(fa, fb),
-            OP_F64_MAX => native_f64_max(fa, fb),
-            OP_F64_COPYSIGN => native_f64_copysign(fa, fb),
-            _ => fa,
+            OP_F64_ADD => fa + fb, OP_F64_SUB => fa - fb, OP_F64_MUL => fa * fb, OP_F64_DIV => fa / fb,
+            OP_F64_MIN => native_f64_min(fa, fb), OP_F64_MAX => native_f64_max(fa, fb),
+            OP_F64_COPYSIGN => native_f64_copysign(fa, fb), _ => fa,
         };
         return push(inst.vs, val_f64(res));
     }
@@ -1259,55 +2074,46 @@ fn execute_float_op(inst: Instance&, op: u8) -> TrapCode {
 
 fn execute_conversion_op(inst: Instance&, op: u8) -> TrapCode {
     let v, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-
     if op == OP_I32_WRAP_I64 { return push(inst.vs, val_u32(as_u64(v) as! u32)); }
     if op == OP_I32_TRUNC_F32_S {
-        var out: i32 = 0;
-        let rc = native_trunc_f32_s(as_f32(v), out);
+        var out: i32 = 0; let rc = native_trunc_f32_s(as_f32(v), out);
         guard rc == 0 else { return trunc_status_to_trap(rc); }
         return push(inst.vs, val_i32(out));
     }
     if op == OP_I32_TRUNC_F32_U {
-        var out: u32 = 0;
-        let rc = native_trunc_f32_u(as_f32(v), out);
+        var out: u32 = 0; let rc = native_trunc_f32_u(as_f32(v), out);
         guard rc == 0 else { return trunc_status_to_trap(rc); }
         return push(inst.vs, val_u32(out));
     }
     if op == OP_I32_TRUNC_F64_S {
-        var out: i32 = 0;
-        let rc = native_trunc_f64_s(as_f64(v), out);
+        var out: i32 = 0; let rc = native_trunc_f64_s(as_f64(v), out);
         guard rc == 0 else { return trunc_status_to_trap(rc); }
         return push(inst.vs, val_i32(out));
     }
     if op == OP_I32_TRUNC_F64_U {
-        var out: u32 = 0;
-        let rc = native_trunc_f64_u(as_f64(v), out);
+        var out: u32 = 0; let rc = native_trunc_f64_u(as_f64(v), out);
         guard rc == 0 else { return trunc_status_to_trap(rc); }
         return push(inst.vs, val_u32(out));
     }
     if op == OP_I64_EXTEND_I32_S { return push(inst.vs, val_i64(as_i32(v))); }
     if op == OP_I64_EXTEND_I32_U { return push(inst.vs, val_u64(as_u32(v))); }
     if op == OP_I64_TRUNC_F32_S {
-        var out: i64 = 0;
-        let rc = native_trunc_f32_s64(as_f32(v), out);
+        var out: i64 = 0; let rc = native_trunc_f32_s64(as_f32(v), out);
         guard rc == 0 else { return trunc_status_to_trap(rc); }
         return push(inst.vs, val_i64(out));
     }
     if op == OP_I64_TRUNC_F32_U {
-        var out: u64 = 0;
-        let rc = native_trunc_f32_u64(as_f32(v), out);
+        var out: u64 = 0; let rc = native_trunc_f32_u64(as_f32(v), out);
         guard rc == 0 else { return trunc_status_to_trap(rc); }
         return push(inst.vs, val_u64(out));
     }
     if op == OP_I64_TRUNC_F64_S {
-        var out: i64 = 0;
-        let rc = native_trunc_f64_s64(as_f64(v), out);
+        var out: i64 = 0; let rc = native_trunc_f64_s64(as_f64(v), out);
         guard rc == 0 else { return trunc_status_to_trap(rc); }
         return push(inst.vs, val_i64(out));
     }
     if op == OP_I64_TRUNC_F64_U {
-        var out: u64 = 0;
-        let rc = native_trunc_f64_u64(as_f64(v), out);
+        var out: u64 = 0; let rc = native_trunc_f64_u64(as_f64(v), out);
         guard rc == 0 else { return trunc_status_to_trap(rc); }
         return push(inst.vs, val_u64(out));
     }
@@ -1325,30 +2131,14 @@ fn execute_conversion_op(inst: Instance&, op: u8) -> TrapCode {
     if op == OP_I64_REINTERPRET_F64 { return push(inst.vs, val_u64(as_u64(v))); }
     if op == OP_F32_REINTERPRET_I32 { return push(inst.vs, Val { kind: ValType.F32, bits: as_u32(v) }); }
     if op == OP_F64_REINTERPRET_I64 { return push(inst.vs, Val { kind: ValType.F64, bits: as_u64(v) }); }
-    if op == OP_I32_EXTEND8_S {
-        let s = ((as_u32(v) & 0xFF) as! u8) as! i8;
-        return push(inst.vs, val_i32(s));
-    }
-    if op == OP_I32_EXTEND16_S {
-        let s = ((as_u32(v) & 0xFFFF) as! u16) as! i16;
-        return push(inst.vs, val_i32(s));
-    }
-    if op == OP_I64_EXTEND8_S {
-        let s = ((as_u64(v) & 0xFF) as! u8) as! i8;
-        return push(inst.vs, val_i64(s));
-    }
-    if op == OP_I64_EXTEND16_S {
-        let s = ((as_u64(v) & 0xFFFF) as! u16) as! i16;
-        return push(inst.vs, val_i64(s));
-    }
-    if op == OP_I64_EXTEND32_S {
-        let s = ((as_u64(v) & 0xFFFFFFFF) as! u32) as! i32;
-        return push(inst.vs, val_i64(s));
-    }
+    if op == OP_I32_EXTEND8_S { return push(inst.vs, val_i32(((as_u32(v) & 0xFF) as! u8) as! i8)); }
+    if op == OP_I32_EXTEND16_S { return push(inst.vs, val_i32(((as_u32(v) & 0xFFFF) as! u16) as! i16)); }
+    if op == OP_I64_EXTEND8_S { return push(inst.vs, val_i64(((as_u64(v) & 0xFF) as! u8) as! i8)); }
+    if op == OP_I64_EXTEND16_S { return push(inst.vs, val_i64(((as_u64(v) & 0xFFFF) as! u16) as! i16)); }
+    if op == OP_I64_EXTEND32_S { return push(inst.vs, val_i64(((as_u64(v) & 0xFFFFFFFF) as! u32) as! i32)); }
     return TrapCode.UnsupportedOpcode;
 }
 
-// Numerical & comparison dispatcher covering all Wasm 1.0/2.0 scalar opcodes (0x45..0xC4).
 fn execute_numeric_op(inst: Instance&, op: u8) -> TrapCode {
     if (op >= OP_F32_EQ && op <= OP_F64_GE) || (op >= OP_F32_ABS && op <= OP_F64_COPYSIGN) {
         return execute_float_op(inst, op);
@@ -1356,95 +2146,45 @@ fn execute_numeric_op(inst: Instance&, op: u8) -> TrapCode {
     if op >= OP_I32_WRAP_I64 && op <= OP_I64_EXTEND32_S {
         return execute_conversion_op(inst, op);
     }
-    if op == OP_I32_EQZ {
-        let a, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        return push(inst.vs, val_i32(if as_i32(a) == 0 { 1 } else { 0 }));
-    }
-    if op == OP_I64_EQZ {
-        let a, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        return push(inst.vs, val_i32(if as_i64(a) == 0 { 1 } else { 0 }));
-    }
-    if op == OP_I32_CLZ {
-        let a, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        let u = as_u32(a);
-        return push(inst.vs, val_u32(if u == 0 { 32 } else { (clz(u) - 32) as! u32 }));
-    }
-    if op == OP_I32_CTZ {
-        let a, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        let u = as_u32(a);
-        return push(inst.vs, val_u32(if u == 0 { 32 } else { ctz(u) as! u32 }));
-    }
-    if op == OP_I32_POPCNT {
-        let a, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        return push(inst.vs, val_u32(popcount(as_u32(a)) as! u32));
-    }
-    if op == OP_I64_CLZ {
-        let a, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        return push(inst.vs, val_u64(clz(as_u64(a)) as! u64));
-    }
-    if op == OP_I64_CTZ {
-        let a, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        return push(inst.vs, val_u64(ctz(as_u64(a)) as! u64));
-    }
-    if op == OP_I64_POPCNT {
-        let a, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
-        return push(inst.vs, val_u64(popcount(as_u64(a)) as! u64));
-    }
+    if op == OP_I32_EQZ { let a, t = pop(inst.vs); guard t == TrapCode.None else { return t; }; return push(inst.vs, val_i32(if as_i32(a) == 0 { 1 } else { 0 })); }
+    if op == OP_I64_EQZ { let a, t = pop(inst.vs); guard t == TrapCode.None else { return t; }; return push(inst.vs, val_i32(if as_i64(a) == 0 { 1 } else { 0 })); }
+    if op == OP_I32_CLZ { let a, t = pop(inst.vs); guard t == TrapCode.None else { return t; }; let u = as_u32(a); return push(inst.vs, val_u32(if u == 0 { 32 } else { (clz(u) - 32) as! u32 })); }
+    if op == OP_I32_CTZ { let a, t = pop(inst.vs); guard t == TrapCode.None else { return t; }; let u = as_u32(a); return push(inst.vs, val_u32(if u == 0 { 32 } else { ctz(u) as! u32 })); }
+    if op == OP_I32_POPCNT { let a, t = pop(inst.vs); guard t == TrapCode.None else { return t; }; return push(inst.vs, val_u32(popcount(as_u32(a)) as! u32)); }
+    if op == OP_I64_CLZ { let a, t = pop(inst.vs); guard t == TrapCode.None else { return t; }; return push(inst.vs, val_u64(clz(as_u64(a)) as! u64)); }
+    if op == OP_I64_CTZ { let a, t = pop(inst.vs); guard t == TrapCode.None else { return t; }; return push(inst.vs, val_u64(ctz(as_u64(a)) as! u64)); }
+    if op == OP_I64_POPCNT { let a, t = pop(inst.vs); guard t == TrapCode.None else { return t; }; return push(inst.vs, val_u64(popcount(as_u64(a)) as! u64)); }
 
     if op >= OP_I32_EQ && op <= OP_I32_GE_U {
         let b, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
         let a, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let s_a = as_i32(a);
-        let s_b = as_i32(b);
-        let u_a = as_u32(a);
-        let u_b = as_u32(b);
+        let s_a = as_i32(a); let s_b = as_i32(b); let u_a = as_u32(a); let u_b = as_u32(b);
         let res = match op {
-            OP_I32_EQ => s_a == s_b,
-            OP_I32_NE => s_a != s_b,
-            OP_I32_LT_S => s_a < s_b,
-            OP_I32_LT_U => u_a < u_b,
-            OP_I32_GT_S => s_a > s_b,
-            OP_I32_GT_U => u_a > u_b,
-            OP_I32_LE_S => s_a <= s_b,
-            OP_I32_LE_U => u_a <= u_b,
-            OP_I32_GE_S => s_a >= s_b,
-            OP_I32_GE_U => u_a >= u_b,
-            _ => false,
+            OP_I32_EQ => s_a == s_b, OP_I32_NE => s_a != s_b,
+            OP_I32_LT_S => s_a < s_b, OP_I32_LT_U => u_a < u_b,
+            OP_I32_GT_S => s_a > s_b, OP_I32_GT_U => u_a > u_b,
+            OP_I32_LE_S => s_a <= s_b, OP_I32_LE_U => u_a <= u_b,
+            OP_I32_GE_S => s_a >= s_b, OP_I32_GE_U => u_a >= u_b, _ => false,
         };
         return push(inst.vs, val_i32(if res { 1 } else { 0 }));
     }
-
     if op >= OP_I64_EQ && op <= OP_I64_GE_U {
         let b, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
         let a, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let s_a = as_i64(a);
-        let s_b = as_i64(b);
-        let u_a = as_u64(a);
-        let u_b = as_u64(b);
+        let s_a = as_i64(a); let s_b = as_i64(b); let u_a = as_u64(a); let u_b = as_u64(b);
         let res = match op {
-            OP_I64_EQ => s_a == s_b,
-            OP_I64_NE => s_a != s_b,
-            OP_I64_LT_S => s_a < s_b,
-            OP_I64_LT_U => u_a < u_b,
-            OP_I64_GT_S => s_a > s_b,
-            OP_I64_GT_U => u_a > u_b,
-            OP_I64_LE_S => s_a <= s_b,
-            OP_I64_LE_U => u_a <= u_b,
-            OP_I64_GE_S => s_a >= s_b,
-            OP_I64_GE_U => u_a >= u_b,
-            _ => false,
+            OP_I64_EQ => s_a == s_b, OP_I64_NE => s_a != s_b,
+            OP_I64_LT_S => s_a < s_b, OP_I64_LT_U => u_a < u_b,
+            OP_I64_GT_S => s_a > s_b, OP_I64_GT_U => u_a > u_b,
+            OP_I64_LE_S => s_a <= s_b, OP_I64_LE_U => u_a <= u_b,
+            OP_I64_GE_S => s_a >= s_b, OP_I64_GE_U => u_a >= u_b, _ => false,
         };
         return push(inst.vs, val_i32(if res { 1 } else { 0 }));
     }
-
     if op >= OP_I32_ADD && op <= OP_I32_ROTR {
         let b, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
         let a, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let s_a = as_i32(a);
-        let s_b = as_i32(b);
-        let u_a = as_u32(a);
-        let u_b = as_u32(b);
-
+        let s_a = as_i32(a); let s_b = as_i32(b); let u_a = as_u32(a); let u_b = as_u32(b);
         if op == OP_I32_ADD { return push(inst.vs, val_u32(u_a + u_b)); }
         if op == OP_I32_SUB { return push(inst.vs, val_u32(u_a - u_b)); }
         if op == OP_I32_MUL { return push(inst.vs, val_u32(u_a * u_b)); }
@@ -1454,20 +2194,14 @@ fn execute_numeric_op(inst: Instance&, op: u8) -> TrapCode {
             let q, _ = wasm_div_rem_i32_s(s_a, s_b);
             return push(inst.vs, val_i32(q));
         }
-        if op == OP_I32_DIV_U {
-            guard u_b != 0 else { return TrapCode.IntegerDivideByZero; }
-            return push(inst.vs, val_u32(u_a / u_b));
-        }
+        if op == OP_I32_DIV_U { guard u_b != 0 else { return TrapCode.IntegerDivideByZero; }; return push(inst.vs, val_u32(u_a / u_b)); }
         if op == OP_I32_REM_S {
             guard s_b != 0 else { return TrapCode.IntegerDivideByZero; }
             if s_a == (-2147483647 - 1) && s_b == -1 { return push(inst.vs, val_i32(0)); }
             let _, rem = wasm_div_rem_i32_s(s_a, s_b);
             return push(inst.vs, val_i32(rem));
         }
-        if op == OP_I32_REM_U {
-            guard u_b != 0 else { return TrapCode.IntegerDivideByZero; }
-            return push(inst.vs, val_u32(u_a % u_b));
-        }
+        if op == OP_I32_REM_U { guard u_b != 0 else { return TrapCode.IntegerDivideByZero; }; return push(inst.vs, val_u32(u_a % u_b)); }
         if op == OP_I32_AND { return push(inst.vs, val_u32(u_a & u_b)); }
         if op == OP_I32_OR { return push(inst.vs, val_u32(u_a | u_b)); }
         if op == OP_I32_XOR { return push(inst.vs, val_u32(u_a ^ u_b)); }
@@ -1477,49 +2211,36 @@ fn execute_numeric_op(inst: Instance&, op: u8) -> TrapCode {
         if op == OP_I32_ROTL { return push(inst.vs, val_u32(core::rotl32(u_a, u_b))); }
         if op == OP_I32_ROTR { return push(inst.vs, val_u32(core::rotr32(u_a, u_b))); }
     }
-
     if op >= OP_I64_ADD && op <= OP_I64_ROTR {
         let b, t2 = pop(inst.vs); guard t2 == TrapCode.None else { return t2; }
         let a, t1 = pop(inst.vs); guard t1 == TrapCode.None else { return t1; }
-        let s_a = as_i64(a);
-        let s_b = as_i64(b);
-        let u_a = as_u64(a);
-        let u_b = as_u64(b);
-
+        let s_a = as_i64(a); let s_b = as_i64(b); let u_a = as_u64(a); let u_b = as_u64(b);
         if op == OP_I64_ADD { return push(inst.vs, val_u64(u_a + u_b)); }
         if op == OP_I64_SUB { return push(inst.vs, val_u64(u_a - u_b)); }
         if op == OP_I64_MUL { return push(inst.vs, val_u64(u_a * u_b)); }
         if op == OP_I64_DIV_S {
             guard s_b != 0 else { return TrapCode.IntegerDivideByZero; }
-            guard !(s_a == (-9223372036854775807 - 1) && s_b == -1) else {
-                return TrapCode.IntegerOverflow;
-            }
+            guard !(s_a == (-9223372036854775807 - 1) && s_b == -1) else { return TrapCode.IntegerOverflow; }
             let q, _ = wasm_div_rem_i64_s(s_a, s_b);
             return push(inst.vs, val_i64(q));
         }
-        if op == OP_I64_DIV_U {
-            guard u_b != 0 else { return TrapCode.IntegerDivideByZero; }
-            return push(inst.vs, val_u64(u_a / u_b));
-        }
+        if op == OP_I64_DIV_U { guard u_b != 0 else { return TrapCode.IntegerDivideByZero; }; return push(inst.vs, val_u64(u_a / u_b)); }
         if op == OP_I64_REM_S {
             guard s_b != 0 else { return TrapCode.IntegerDivideByZero; }
             if s_a == (-9223372036854775807 - 1) && s_b == -1 { return push(inst.vs, val_i64(0)); }
             let _, rem = wasm_div_rem_i64_s(s_a, s_b);
             return push(inst.vs, val_i64(rem));
         }
-        if op == OP_I64_REM_U {
-            guard u_b != 0 else { return TrapCode.IntegerDivideByZero; }
-            return push(inst.vs, val_u64(u_a % u_b));
-        }
+        if op == OP_I64_REM_U { guard u_b != 0 else { return TrapCode.IntegerDivideByZero; }; return push(inst.vs, val_u64(u_a % u_b)); }
         if op == OP_I64_AND { return push(inst.vs, val_u64(u_a & u_b)); }
         if op == OP_I64_OR { return push(inst.vs, val_u64(u_a | u_b)); }
         if op == OP_I64_XOR { return push(inst.vs, val_u64(u_a ^ u_b)); }
-        let sh_count = (u_b & 63) as! u32;
-        if op == OP_I64_SHL { return push(inst.vs, val_u64(u_a << sh_count)); }
-        if op == OP_I64_SHR_S { return push(inst.vs, val_i64(s_a >> sh_count)); }
-        if op == OP_I64_SHR_U { return push(inst.vs, val_u64(u_a >> sh_count)); }
-        if op == OP_I64_ROTL { return push(inst.vs, val_u64(core::rotl64(u_a, sh_count))); }
-        if op == OP_I64_ROTR { return push(inst.vs, val_u64(core::rotr64(u_a, sh_count))); }
+        let sh = (u_b & 63) as! u32;
+        if op == OP_I64_SHL { return push(inst.vs, val_u64(u_a << sh)); }
+        if op == OP_I64_SHR_S { return push(inst.vs, val_i64(s_a >> sh)); }
+        if op == OP_I64_SHR_U { return push(inst.vs, val_u64(u_a >> sh)); }
+        if op == OP_I64_ROTL { return push(inst.vs, val_u64(core::rotl64(u_a, sh))); }
+        if op == OP_I64_ROTR { return push(inst.vs, val_u64(core::rotr64(u_a, sh))); }
     }
     return TrapCode.UnsupportedOpcode;
 }
