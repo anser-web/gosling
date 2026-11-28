@@ -22,6 +22,26 @@ lit pattern="tests":
 crap target="." threshold="25.0":
     goose-lit crap "{{ target }}" --threshold {{ threshold }}
 
+# Run stage profiler and three-channel memory benchmark (ns/op, cycles/op, net/scratch/peak B)
+profile benchtime="50":
+    goose-lit profile bench/profile_gosling.goose --benchtime {{ benchtime }}
+
+# Save stage profiler baseline for benchstat comparisons
+profile-save out=".lit/profile_base.tsv" benchtime="50":
+    goose-lit profile bench/profile_gosling.goose --benchtime {{ benchtime }} --save "{{ out }}"
+
+# Compare current stage profile against a saved baseline
+profile-compare base=".lit/profile_base.tsv" benchtime="50":
+    goose-lit profile bench/profile_gosling.goose --benchtime {{ benchtime }} --compare "{{ base }}"
+
+# Verify O(1) constant memory (0 B surviving data-stack growth, 0 pool allocs)
+const-mem:
+    goose-lit tests/constant_memory_test.goose
+
+# Run SanCov coverage-guided fuzzer with O(n) complexity and constant-RAM RSS drift gate
+fuzz runs="20000":
+    goose-lit fuzz tests/fuzz/gosling_fuzz.goose --runs {{ runs }} --check-complexity --corpus tests/fuzz/corpus
+
 # Format all Goose source files
 fmt:
     goose format core.goose gosling.goose core wasm tests examples

@@ -45,12 +45,12 @@ struct CompCtrl {
     has_single_res: bool    = false,
     has_else:       bool    = false,
     unreachable:    bool    = false,
-    has_fixups:     bool    = false,
+    fixup_head:     i32     = -1,
 }
 
 struct JumpFixup {
     ir_idx:   u32  = 0,
-    ctrl_idx: u16  = 0,
+    next:     i32  = -1,
     in_table: bool = false,
 }
 
@@ -62,6 +62,7 @@ root struct CompState {
     fn_param_len:      u16            = 0,
     fn_local_start:    u32            = 0,
     fn_local_decl_len: u32            = 0,
+    local_fast_len:    i64            = 0,
     last_dst_ir:       i64            = -1,
     last_cmp_ir:       i64            = -1,
     last_tee_ir:       i64            = -1,
@@ -71,6 +72,7 @@ root struct CompState {
     ext_locals:        bool           = false,
     vstack_len:        i64            = 0,
     ctrl_len:          i64            = 0,
+    local_fast:        ValType[64]    = default<ValType[64]>(),
     vstack:            VSlot[>..]     = [],
     ctrl:              CompCtrl[>..]  = [],
     fixups:            JumpFixup[>..] = [],
@@ -94,6 +96,7 @@ fn reset_comp_state(
     st.fn_param_len = fn_param_len;
     st.fn_local_start = fn_local_start;
     st.fn_local_decl_len = fn_local_decl_len;
+    st.local_fast_len = 0;
     st.last_dst_ir = -1;
     st.last_cmp_ir = -1;
     st.last_tee_ir = -1;
@@ -106,9 +109,12 @@ fn reset_comp_state(
     if st.fixups.len > 0 { st.fixups.clear(); }
 }
 
-// Resolves local `li`'s `ValType` directly from `mod.type_vals` and `mod.local_decls` without allocation.
+// Resolves local `li`'s `ValType` in O(1) via inline 64-slot cache, falling back to `local_decls`.
 fn lookup_local_type(mod: const Module&, st: const CompState&, li: i64) -> ValType, bool {
     guard li >= 0 && li < st.num_locals else { return ValType.EmptyBlock, false; }
+    if li < st.local_fast_len {
+        return st.local_fast[li], true;
+    }
     let p_len: i64 = st.fn_param_len;
     if li < p_len {
         let idx = st.fn_param_start + li;
@@ -246,6 +252,10 @@ inline fn home_slot(st: CompState&, depth: i64) -> u8 {
 inline fn touch_reg(st: CompState&, reg: u8) {
     let end: i64 = (reg as i64) + 1;
     if end > st.max_reg { st.max_reg = end; }
+}
+
+inline fn is_last_ir(idx: i64, ir_len: i64) -> bool {
+    return idx >= 0 && idx == ir_len - 1;
 }
 
 inline fn clear_peephole(st: CompState&) {
@@ -534,29 +544,30 @@ fn materialize_range_to_base(mod: Module&, st: CompState&, target_base: i64, cou
     return true;
 }
 
+// Appends a forward branch fixup onto `ctrl_idx`'s intrusive list in O(1).
 fn add_fixup(st: CompState&, ir_idx: i64, ctrl_idx: i64, in_table: bool = false) -> bool {
     guard ctrl_idx >= 0 && ctrl_idx < st.ctrl_len else { return false; }
-    st.fixups.push(JumpFixup { ir_idx: ir_idx as! u32, ctrl_idx: ctrl_idx as! u16, in_table: in_table });
-    st.ctrl[ctrl_idx].has_fixups = true;
+    let idx = st.fixups.len as! i32;
+    let prev = st.ctrl[ctrl_idx].fixup_head;
+    st.fixups.push(JumpFixup { ir_idx: ir_idx as! u32, next: prev, in_table: in_table });
+    st.ctrl[ctrl_idx].fixup_head = idx;
     return true;
 }
 
+// Patches only the fixups targeting `ctrl_idx` in O(fixups_for_block), avoiding O(B * F) scans.
 fn patch_fixups(mod: Module&, st: CompState&, ctrl_idx: i64, target_pc: u32) {
-    var write_i: i64 = 0;
-    for i in st.fixups.len {
-        let f = st.fixups[i];
-        if f.ctrl_idx == ctrl_idx {
-            if f.in_table {
-                mod.br_targets[f.ir_idx as i64] = target_pc;
-            } else {
-                mod.ir[f.ir_idx as i64].imm = target_pc;
-            }
+    guard ctrl_idx >= 0 && ctrl_idx < st.ctrl.len else { return; }
+    var cur = st.ctrl[ctrl_idx].fixup_head;
+    st.ctrl[ctrl_idx].fixup_head = -1;
+    while cur >= 0 && cur < st.fixups.len {
+        let f = st.fixups[cur];
+        if f.in_table {
+            mod.br_targets[f.ir_idx] = target_pc;
         } else {
-            st.fixups[write_i] = f;
-            write_i += 1;
+            mod.ir[f.ir_idx].imm = target_pc;
         }
+        cur = f.next;
     }
-    st.fixups.resize(write_i, JumpFixup { .. });
 }
 
 fn emit_return_epilogue(mod: Module&, st: CompState&, res_count: i64, fuel: u8) -> bool {
@@ -568,7 +579,7 @@ fn emit_return_epilogue(mod: Module&, st: CompState&, res_count: i64, fuel: u8) 
     }
     if res_count == 1 {
         let v = st.vstack[st.vstack_len - 1];
-        if v.kind == VK_TEMP && v.vt != ValType.V128 && st.last_dst_ir == mod.ir.len - 1
+        if v.kind == VK_TEMP && v.vt != ValType.V128 && is_last_ir(st.last_dst_ir, mod.ir.len)
             && mod.ir[st.last_dst_ir].op == IrOp.I32Add && mod.ir[st.last_dst_ir].r0 == v.reg
         {
             let prev = mod.ir[st.last_dst_ir];

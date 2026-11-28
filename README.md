@@ -113,6 +113,15 @@ goose-lit tests
 # Run a single test suite
 goose-lit tests/sandbox_spec_test.goose
 
+# Run stage profiler & three-channel memory benchmark (cycles/op, net/scratch/peak B)
+goose-lit profile --benchtime 50
+
+# Verify O(1) constant memory (0 B surviving data-stack growth, 0 pool allocs)
+goose-lit tests/constant_memory_test.goose
+
+# Run SanCov coverage-guided fuzzer with O(n) complexity & constant-RAM gate
+goose-lit fuzz --runs 20000 --check-complexity --corpus tests/fuzz/corpus
+
 # Check formatting, licensing, and C shim compilation
 just fmt-check
 just license-check

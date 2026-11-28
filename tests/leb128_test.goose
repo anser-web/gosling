@@ -92,6 +92,12 @@ fn test_unsigned_leb32(t: lit::T&) {
         cur = 0;
         let _, ok_inc = gosling::decode_u32_leb(incomplete[..], cur);
         sub.assert_false(ok_inc, "incomplete sequence reports false");
+        sub.assert_eq(cur, 0, "failed u32 decode leaves cursor unchanged");
+
+        cur = 0;
+        let _, ok_inc_s = gosling::decode_i32_leb(incomplete[..], cur);
+        sub.assert_false(ok_inc_s, "incomplete signed sequence reports false");
+        sub.assert_eq(cur, 0, "failed i32 decode leaves cursor unchanged");
     };
 }
 

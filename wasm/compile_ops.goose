@@ -201,7 +201,7 @@ fn compile_i32_binop(mod: Module&, st: CompState&, op: u8) -> WasmError {
     }
 
     if rhs.kind == VK_CONST32 && non_trapping {
-        if op == OP_I32_ROTL && lhs.kind == VK_TEMP && st.last_dst_ir == mod.ir.len - 1
+        if op == OP_I32_ROTL && lhs.kind == VK_TEMP && is_last_ir(st.last_dst_ir, mod.ir.len)
             && mod.ir[st.last_dst_ir].r0 == lhs.reg
         {
             let prev = mod.ir[st.last_dst_ir];
@@ -229,7 +229,7 @@ fn compile_i32_binop(mod: Module&, st: CompState&, op: u8) -> WasmError {
         return emit_push(mod, st, IrInstr { op: imm_op, r0: dst, r1: r_a, imm: rhs.bits as! u32, .. }, ValType.I32);
     }
 
-    if op == OP_I32_XOR && st.last_dst_ir == mod.ir.len - 1 && mod.ir[st.last_dst_ir].op == IrOp.I32ShrUImm {
+    if op == OP_I32_XOR && is_last_ir(st.last_dst_ir, mod.ir.len) && mod.ir[st.last_dst_ir].op == IrOp.I32ShrUImm {
         let prev = mod.ir[st.last_dst_ir];
         let a_is_prev = lhs.kind == VK_TEMP && lhs.reg == prev.r0
             && (rhs.kind == VK_LOCAL || rhs.kind == VK_TEMP) && rhs.reg != prev.r0;
@@ -378,7 +378,7 @@ fn compile_numeric_op(mod: Module&, st: CompState&, op: u8) -> WasmError {
         if op == OP_I64_MUL && (b.kind == VK_CONST64 || a.kind == VK_CONST64) {
             let lhs = if b.kind == VK_CONST64 { a } else { b };
             let cval = if b.kind == VK_CONST64 { b.bits } else { a.bits };
-            if lhs.kind == VK_TEMP && st.last_dst_ir == mod.ir.len - 1
+            if lhs.kind == VK_TEMP && is_last_ir(st.last_dst_ir, mod.ir.len)
                 && mod.ir[st.last_dst_ir].op == IrOp.I64Xor && mod.ir[st.last_dst_ir].r0 == lhs.reg
             {
                 let cidx = add_const64(mod, cval);
@@ -498,7 +498,7 @@ fn compile_numeric_op(mod: Module&, st: CompState&, op: u8) -> WasmError {
             let cidx = add_const64(mod, b.bits);
             return emit_push(mod, st, IrInstr { op: IrOp.F64SubConst, r0: dst, r1: r_a, imm: cidx, .. }, ValType.F64);
         }
-        if op == OP_F64_ADD && st.last_dst_ir == mod.ir.len - 1 {
+        if op == OP_F64_ADD && is_last_ir(st.last_dst_ir, mod.ir.len) {
             let prev = mod.ir[st.last_dst_ir];
             if prev.op == IrOp.F64Mul || prev.op == IrOp.F64Sub {
                 let a_is_prev = a.kind == VK_TEMP && a.reg == prev.r0 && (b.kind == VK_LOCAL || b.kind == VK_TEMP) && b.reg != prev.r0;
@@ -658,7 +658,7 @@ fn compile_memory_op(mod: Module&, st: CompState&, op: u8, code: const u8[:], ip
         guard ok else { return WasmError.TypeValidationFailed; }
         guard !cur_unreach(st) else { return WasmError.Ok; }
         let base_d = st.vstack_len;
-        let can_fuse_add = offset == 0 && base_v.kind == VK_TEMP && st.last_dst_ir == mod.ir.len - 1
+        let can_fuse_add = offset == 0 && base_v.kind == VK_TEMP && is_last_ir(st.last_dst_ir, mod.ir.len)
             && mod.ir[st.last_dst_ir].op == IrOp.I32AddImm && mod.ir[st.last_dst_ir].r0 == base_v.reg;
         if op == OP_I32_STORE8 && val_v.kind == VK_CONST32 {
             if can_fuse_add {
@@ -723,7 +723,7 @@ fn compile_memory_op(mod: Module&, st: CompState&, op: u8, code: const u8[:], ip
     let base_d = st.vstack_len;
     let dst = home_slot(st, base_d);
     if (op == OP_I32_LOAD8_U || op == OP_I32_LOAD || op == OP_F32_LOAD) && offset == 0
-        && base_v.kind == VK_TEMP && st.last_dst_ir == mod.ir.len - 1
+        && base_v.kind == VK_TEMP && is_last_ir(st.last_dst_ir, mod.ir.len)
         && mod.ir[st.last_dst_ir].op == IrOp.I32AddImm && mod.ir[st.last_dst_ir].r0 == base_v.reg
     {
         let prev = mod.ir[st.last_dst_ir];

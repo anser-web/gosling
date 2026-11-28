@@ -26,7 +26,7 @@ fn try_fuse_cmp_branch(
     target: u32,
     fuel:   u8,
 ) -> i64 {
-    guard !cur_unreach(st) && cond.kind == VK_TEMP && st.last_cmp_ir == mod.ir.len - 1 else { return -1; }
+    guard !cur_unreach(st) && cond.kind == VK_TEMP && is_last_ir(st.last_cmp_ir, mod.ir.len) else { return -1; }
     let idx = st.last_cmp_ir;
     let prev = mod.ir[idx];
     guard prev.r0 == cond.reg else { return -1; }
@@ -248,7 +248,7 @@ fn compile_branch(mod: Module&, st: CompState&, depth: u32, is_cond: bool) -> Wa
         }
         let target_pc = if tf.kind == CTRL_KIND_LOOP { tf.start_pc } else { 0 };
         var br_idx = try_fuse_cmp_branch(mod, st, cond_v, false, target_pc, fuel);
-        if br_idx < 0 && cond_v.kind == VK_LOCAL && st.last_tee_ir == mod.ir.len - 1 {
+        if br_idx < 0 && cond_v.kind == VK_LOCAL && is_last_ir(st.last_tee_ir, mod.ir.len) {
             let prev_t = mod.ir[st.last_tee_ir];
             if prev_t.op == IrOp.I32AddImm && prev_t.r0 == cond_v.reg && prev_t.r1 == cond_v.reg
                 && prev_t.imm == 0xFFFFFFFF
@@ -593,7 +593,7 @@ fn compile_non_ctrl_op(
         let k = l_idx as! u8;
         if !cur_unreach(st) {
             let preserved = preserve_local(mod, st, k, st.vstack_len);
-            if !preserved && val.kind == VK_TEMP && st.last_dst_ir == mod.ir.len - 1
+            if !preserved && val.kind == VK_TEMP && is_last_ir(st.last_dst_ir, mod.ir.len)
                 && mod.ir[st.last_dst_ir].r0 == val.reg
             {
                 let patched_idx = st.last_dst_ir;
@@ -751,11 +751,17 @@ fn validate_function(mod: Module&, st: CompState&, fn_idx: i64) -> WasmError {
     );
 
     var has_ref = false;
+    var fast_i: i64 = 0;
     let ps_i: i64 = ft.param_start;
     guard ps_i >= 0 && ps_i <= mod.type_vals.len - p_len else { return WasmError.TypeValidationFailed; }
     let pvals = mod.type_vals[ps_i..ps_i + p_len];
     for i in p_len {
-        if pvals[i] == ValType.V128 { mod.uses_v128 = true; }
+        let vt = pvals[i];
+        if vt == ValType.V128 { mod.uses_v128 = true; }
+        if fast_i < 64 {
+            st.local_fast[fast_i] = vt;
+            fast_i += 1;
+        }
     }
     let ld_start: i64 = fn_body.local_start;
     let ld_len:   i64 = fn_body.local_decl_len;
@@ -765,7 +771,13 @@ fn validate_function(mod: Module&, st: CompState&, fn_idx: i64) -> WasmError {
         let decl = ldecls[g];
         if decl.val_type == ValType.FuncRef || decl.val_type == ValType.ExternRef { has_ref = true; }
         if decl.val_type == ValType.V128 { mod.uses_v128 = true; }
+        let take = min(decl.count as i64, 64 - fast_i);
+        for _ in take {
+            st.local_fast[fast_i] = decl.val_type;
+            fast_i += 1;
+        }
     }
+    st.local_fast_len = fast_i;
 
     push_ctrl(st, CompCtrl {
         kind:          CTRL_KIND_FUNC,
@@ -788,7 +800,7 @@ fn validate_function(mod: Module&, st: CompState&, fn_idx: i64) -> WasmError {
         if op == OP_BLOCK || op == OP_LOOP || op == OP_IF {
             var next_ctrl = CompCtrl { .. };
             guard parse_block_ctrl(mod, code, ip, next_ctrl)
-                && st.ctrl_len < 256 && st.ctrl_len < mod.limits.max_control_depth
+                && st.ctrl_len < mod.limits.max_control_depth
             else {
                 return WasmError.ValidationFailed;
             }
@@ -895,7 +907,7 @@ fn validate_function(mod: Module&, st: CompState&, fn_idx: i64) -> WasmError {
                 st.ctrl_len = 0;
                 guard ip == code.len else { return WasmError.ValidationFailed; }
                 let fuel = ir_fuel_byte(st.block_ops);
-                if closed.has_fixups {
+                if closed.fixup_head >= 0 {
                     if !closed.unreachable && ra_i > 0 {
                         guard materialize_range_to_base(mod, st, 0, ra_i) else {
                             return WasmError.ValidationFailed;

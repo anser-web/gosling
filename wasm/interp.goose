@@ -1284,6 +1284,8 @@ fn begin_call(
     return TrapCode.None;
 }
 
+const ZERO_CONSTS256: u64[256] = default<u64[256]>();
+
 // Advances a Sans-IO execution cursor until completion, trap, host import call, fuel yield,
 // or (when `exec.intercept_grow` is enabled) a `memory.grow` request.
 fn step(inst: Instance&, mod: const Module&, exec: ExecState&) -> StepEvent {
@@ -1299,8 +1301,7 @@ fn step(inst: Instance&, mod: const Module&, exec: ExecState&) -> StepEvent {
         };
     }
 
-    let zero_consts = default<u64[256]>();
-    let consts_slice: const u64[:] = if mod.const64.len >= 256 { mod.const64[..] } else { zero_consts[..] };
+    let consts_slice: const u64[:] = if mod.const64.len >= 256 { mod.const64[..] } else { ZERO_CONSTS256[..] };
 
     while true {
         guard exec.base_fp >= 0 && exec.base_fp <= inst.regs.len else {

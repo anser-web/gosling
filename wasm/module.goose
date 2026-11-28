@@ -22,9 +22,10 @@ enum ExternalKind {
 }
 
 struct ExportItem {
-    name:  u8[..128]    = [],
-    kind:  ExternalKind = ExternalKind.Function,
-    index: u32          = 0,
+    name:      u8[..128]    = [],
+    name_hash: u32          = 0,
+    kind:      ExternalKind = ExternalKind.Function,
+    index:     u32          = 0,
 }
 
 struct ImportItem {
@@ -153,11 +154,23 @@ inline fn data_segment_slice(mod: const Module&, seg: const DataSegment&) -> con
     return mod.raw_wasm[start..end];
 }
 
+// FNV-1a 32-bit hash for fast export lookup and O(1) Bloom-filtered duplicate rejection.
+inline fn hash_export_name(name: const u8[:]) -> u32 {
+    var h: u32 = 0x811C9DC5;
+    for b in name {
+        h ^= b;
+        h *= 0x01000193;
+    }
+    return h;
+}
+
 // Looks up export by exact UTF-8 name.
 fn find_export(mod: const Module&, name: const u8[:]) -> ExportItem, bool {
+    let h = hash_export_name(name);
     for i in mod.exports.len {
-        if mod.exports[i].name[..] == name {
-            return mod.exports[i], true;
+        let e = mod.exports[i];
+        if e.name_hash == h && e.name[..] == name {
+            return e, true;
         }
     }
     return ExportItem { .. }, false;
@@ -462,6 +475,7 @@ fn parse_export_section(mod: Module&, data: const u8[:]) -> WasmError {
     guard count <= mod.limits.max_exports else { return WasmError.TooManyExports; }
 
     let total_funcs = mod.import_func_count + (mod.funcs.len as! u32);
+    var bloom = default<u64[8]>();
     for _ in count as i64 {
         let name, err_n = read_wasm_name(data, cursor);
         guard err_n == WasmError.Ok else { return err_n; }
@@ -490,10 +504,23 @@ fn parse_export_section(mod: Module&, data: const u8[:]) -> WasmError {
             return WasmError.InvalidCodeBody;
         }
 
-        let _, dup = find_export(mod, name);
-        guard !dup else { return WasmError.DuplicateExport; }
+        let nh = hash_export_name(name);
+        let b1 = (nh & 511) as i64;
+        let b2 = ((nh >> 9) & 511) as i64;
+        let m1: u64 = (1 as u64) << ((b1 & 63) as! u64);
+        let m2: u64 = (1 as u64) << ((b2 & 63) as! u64);
+        if (bloom[b1 >> 6] & m1) != 0 && (bloom[b2 >> 6] & m2) != 0 {
+            for j in mod.exports.len {
+                let prev = mod.exports[j];
+                if prev.name_hash == nh && prev.name[..] == name {
+                    return WasmError.DuplicateExport;
+                }
+            }
+        }
+        bloom[b1 >> 6] |= m1;
+        bloom[b2 >> 6] |= m2;
 
-        var exp = ExportItem { name: [], kind: kind, index: idx };
+        var exp = ExportItem { name: [], name_hash: nh, kind: kind, index: idx };
         guard name.len <= exp.name.cap else { return WasmError.InvalidCodeBody; }
         exp.name.append(name);
         mod.exports.push(exp);
