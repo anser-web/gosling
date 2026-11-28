@@ -1,10 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lemon4ksan
 
-// Linear-time O(1)-per-op basic-block + inner-loop GPR & XMM register cache for gosling JIT.
-// Caches virtual Wasm frame slots (`r12 + vreg*8`) in 6 GPRs (`rsi, rdi, r8..r11`) and
-// 6 XMMs (`xmm2..xmm7`). Every cache op emits only MOV/MOVSD/MOVSS, preserving all scratch
-// registers (`rax, rcx, rdx, xmm0, xmm1`) and CPU EFLAGS.
+// O(1) bitmask + direct-mapped (`u8[256]`) basic-block & inner-loop GPR/XMM register cache.
+// Also tracks basic-block linear-memory bounds checks (`mchk_*`) and loop-pinned `CTX_CONSTS`
+// GPR (`consts_gpr`) with 100% compile-time BCE elision (`0` kept checks).
 namespace gosling;
 
 import std;
@@ -12,27 +11,62 @@ import .jit_x64;
 
 const RC_GPR_COUNT:  i64 = 6;
 const RC_XMM_COUNT:  i64 = 6;
+const RC_SLOT_MASK:  u8  = 0x3F;
+const RC_NO_SLOT:    u8  = 0xFF;
 const RC_NO_PROTECT: u8  = 0xFF;
 
 // Fixed-size register cache (zero data stacks; lives on host stack).
 // Invariant: any virtual register `vreg` resides in at most ONE cache (GPR or XMM, never both).
 struct RegCache {
-    g_vreg:   u8[6]   = [0, 0, 0, 0, 0, 0],
-    g_valid:  bool[6] = [false, false, false, false, false, false],
-    g_dirty:  bool[6] = [false, false, false, false, false, false],
-    g_pinned: bool[6] = [false, false, false, false, false, false],
-    g_age:    u32[6]  = [0, 0, 0, 0, 0, 0],
-    x_vreg:   u8[6]   = [0, 0, 0, 0, 0, 0],
-    x_valid:  bool[6] = [false, false, false, false, false, false],
-    x_dirty:  bool[6] = [false, false, false, false, false, false],
-    x_pinned: bool[6] = [false, false, false, false, false, false],
-    x_is_f64: bool[6] = [false, false, false, false, false, false],
-    x_age:    u32[6]  = [0, 0, 0, 0, 0, 0],
-    clock:    u32     = 0,
+    g_vreg:          u8[6]   = [0, 0, 0, 0, 0, 0],
+    g_age:           u32[6]  = [0, 0, 0, 0, 0, 0],
+    x_vreg:          u8[6]   = [0, 0, 0, 0, 0, 0],
+    x_age:           u32[6]  = [0, 0, 0, 0, 0, 0],
+    g_slot:          u8[256] = default<u8[256]>(),
+    x_slot:          u8[256] = default<u8[256]>(),
+    g_valid:         u8      = 0,
+    g_dirty:         u8      = 0,
+    g_pinned:        u8      = 0,
+    x_valid:         u8      = 0,
+    x_dirty:         u8      = 0,
+    x_pinned:        u8      = 0,
+    x_is_f64:        u8      = 0,
+    consts_gpr:      u8      = RC_NO_PROTECT,
+    mchk_hoist_vreg: u8      = RC_NO_PROTECT,
+    mchk_valid:      bool    = false,
+    mchk_wrap32:     bool    = false,
+    mchk_vreg:       u8      = 0,
+    mchk_width:      u8      = 0,
+    mchk_off:        u32     = 0,
+    clock:           u32     = 0,
+}
+
+fn rc_init(rc: RegCache&) {
+    for &s in rc.g_slot { s = RC_NO_SLOT; }
+    for &s in rc.x_slot { s = RC_NO_SLOT; }
+    rc.g_valid = 0;
+    rc.g_dirty = 0;
+    rc.g_pinned = 0;
+    rc.x_valid = 0;
+    rc.x_dirty = 0;
+    rc.x_pinned = 0;
+    rc.x_is_f64 = 0;
+    rc.consts_gpr = RC_NO_PROTECT;
+    rc.mchk_hoist_vreg = RC_NO_PROTECT;
+    rc.mchk_valid = false;
+    rc.clock = 0;
 }
 
 inline fn rc_reg_off(vreg: u8) -> i32 {
     return (vreg as i32) * 8;
+}
+
+inline fn rc_bit(slot: i64) -> u8 {
+    return ((1 as u32) << ((slot & 7) as! u32)) as! u8;
+}
+
+inline fn rc_ctz_slot(mask: u8) -> i64 {
+    return ctz(mask) & 7;
 }
 
 inline fn rc_gpr_phys(slot: i64) -> u8 {
@@ -46,8 +80,31 @@ inline fn rc_gpr_phys(slot: i64) -> u8 {
     };
 }
 
+inline fn rc_gpr_prot_bit(phys: u8) -> u8 {
+    return match phys {
+        RSI => 1,
+        RDI => 2,
+        R8 => 4,
+        R9 => 8,
+        R10 => 16,
+        R11 => 32,
+        _ => 0,
+    };
+}
+
 inline fn rc_xmm_phys(slot: i64) -> u8 {
     return (slot + 2) as! u8;
+}
+
+inline fn rc_xmm_prot_bit(phys: u8) -> u8 {
+    if phys >= 2 && phys < 8 {
+        return ((1 as u32) << (phys - 2)) as! u8;
+    }
+    return 0;
+}
+
+inline fn rc_xmm_is_f64(rc: const RegCache&, slot: i64) -> bool {
+    return (rc.x_is_f64 & rc_bit(slot)) != 0;
 }
 
 inline fn rc_store_xmm(c: u8[>..]&, vreg: u8, xmm: u8, is_f64: bool) {
@@ -58,120 +115,112 @@ inline fn rc_store_xmm(c: u8[>..]&, vreg: u8, xmm: u8, is_f64: bool) {
     x64_xmm_store_disp(c, is_f64, R12, off, xmm);
 }
 
-fn rc_find_gpr(rc: const RegCache&, vreg: u8) -> i64 {
-    for i in RC_GPR_COUNT {
-        if rc.g_valid[i] && rc.g_vreg[i] == vreg { return i; }
-    }
-    return -1;
+inline fn rc_find_gpr(rc: const RegCache&, vreg: u8) -> i64 {
+    let s: i64 = rc.g_slot[vreg];
+    return if s >= 0 && s < RC_GPR_COUNT { s } else { -1 };
 }
 
-fn rc_find_xmm(rc: const RegCache&, vreg: u8) -> i64 {
-    for i in RC_XMM_COUNT {
-        if rc.x_valid[i] && rc.x_vreg[i] == vreg { return i; }
+inline fn rc_find_xmm(rc: const RegCache&, vreg: u8) -> i64 {
+    let s: i64 = rc.x_slot[vreg];
+    return if s >= 0 && s < RC_XMM_COUNT { s } else { -1 };
+}
+
+inline fn rc_invalidate_mchk(rc: RegCache&, vreg: u8) {
+    if rc.mchk_valid && rc.mchk_vreg == vreg {
+        rc.mchk_valid = false;
     }
-    return -1;
 }
 
 fn rc_evict_gpr_vreg(c: u8[>..]&, rc: RegCache&, vreg: u8) {
-    let s = rc_find_gpr(rc, vreg);
-    if s >= 0 && s < RC_GPR_COUNT {
-        if rc.g_dirty[s] {
-            x64_store_disp(c, true, R12, rc_reg_off(vreg), rc_gpr_phys(s));
-        }
-        rc.g_valid[s] = false;
-        rc.g_dirty[s] = false;
-        rc.g_pinned[s] = false;
+    let s: i64 = rc.g_slot[vreg];
+    guard s >= 0 && s < RC_GPR_COUNT else { return; }
+    let bit = rc_bit(s);
+    if (rc.g_dirty & bit) != 0 {
+        x64_store_disp(c, true, R12, rc_reg_off(vreg), rc_gpr_phys(s));
     }
+    rc.g_slot[vreg] = RC_NO_SLOT;
+    rc.g_valid &= ~bit;
+    rc.g_dirty &= ~bit;
+    rc.g_pinned &= ~bit;
 }
 
 fn rc_evict_xmm_vreg(c: u8[>..]&, rc: RegCache&, vreg: u8) {
-    let s = rc_find_xmm(rc, vreg);
-    if s >= 0 && s < RC_XMM_COUNT {
-        if rc.x_dirty[s] {
-            rc_store_xmm(c, vreg, rc_xmm_phys(s), rc.x_is_f64[s]);
-        }
-        rc.x_valid[s] = false;
-        rc.x_dirty[s] = false;
-        rc.x_pinned[s] = false;
+    let s: i64 = rc.x_slot[vreg];
+    guard s >= 0 && s < RC_XMM_COUNT else { return; }
+    let bit = rc_bit(s);
+    if (rc.x_dirty & bit) != 0 {
+        rc_store_xmm(c, vreg, rc_xmm_phys(s), (rc.x_is_f64 & bit) != 0);
     }
+    rc.x_slot[vreg] = RC_NO_SLOT;
+    rc.x_valid &= ~bit;
+    rc.x_dirty &= ~bit;
+    rc.x_pinned &= ~bit;
 }
 
-fn rc_mark_gpr_dirty(rc: RegCache&, vreg: u8) {
-    let s = rc_find_gpr(rc, vreg);
+inline fn rc_mark_gpr_dirty(rc: RegCache&, vreg: u8) {
+    rc_invalidate_mchk(rc, vreg);
+    let s: i64 = rc.g_slot[vreg];
     if s >= 0 && s < RC_GPR_COUNT {
-        rc.g_dirty[s] = true;
+        rc.g_dirty |= rc_bit(s);
         rc.clock += 1;
         rc.g_age[s] = rc.clock;
     }
 }
 
-fn rc_pick_gpr_slot(rc: const RegCache&, prot1: u8, prot2: u8) -> i64 {
-    for i in RC_GPR_COUNT {
-        let p = rc_gpr_phys(i);
-        if !rc.g_valid[i] && !rc.g_pinned[i] && p != prot1 && p != prot2 { return i; }
+checkfree fn rc_pick_slot(valid: u8, pinned: u8, prot_mask: u8, ages: const u32[:]) -> i64 {
+    let free = (~(valid | pinned | prot_mask)) & RC_SLOT_MASK;
+    if free != 0 {
+        return rc_ctz_slot(free);
     }
-    var best:     i64 = -1;
-    var best_age: u32 = 0xFFFFFFFF;
-    for i in RC_GPR_COUNT {
-        let p = rc_gpr_phys(i);
-        if rc.g_pinned[i] || p == prot1 || p == prot2 { continue; }
-        if rc.g_age[i] < best_age {
-            best_age = rc.g_age[i];
-            best = i;
+    var cand = (~(pinned | prot_mask)) & RC_SLOT_MASK;
+    if cand == 0 {
+        cand = (~prot_mask) & RC_SLOT_MASK;
+    }
+    guard cand != 0 else { return 0; }
+    var best = rc_ctz_slot(cand);
+    var best_age: u32 = if best >= 0 && best < ages.len { ages[best] } else { 0xFFFFFFFF };
+    cand &= cand - 1;
+    while cand != 0 {
+        let s = rc_ctz_slot(cand);
+        if s >= 0 && s < ages.len && ages[s] < best_age {
+            best_age = ages[s];
+            best = s;
         }
+        cand &= cand - 1;
     }
-    if best >= 0 { return best; }
-    for i in RC_GPR_COUNT {
-        let p = rc_gpr_phys(i);
-        if p != prot1 && p != prot2 { return i; }
-    }
-    return 0;
-}
-
-fn rc_pick_xmm_slot(rc: const RegCache&, prot1: u8, prot2: u8) -> i64 {
-    for i in RC_XMM_COUNT {
-        let p = rc_xmm_phys(i);
-        if !rc.x_valid[i] && !rc.x_pinned[i] && p != prot1 && p != prot2 { return i; }
-    }
-    var best:     i64 = -1;
-    var best_age: u32 = 0xFFFFFFFF;
-    for i in RC_XMM_COUNT {
-        let p = rc_xmm_phys(i);
-        if rc.x_pinned[i] || p == prot1 || p == prot2 { continue; }
-        if rc.x_age[i] < best_age {
-            best_age = rc.x_age[i];
-            best = i;
-        }
-    }
-    if best >= 0 { return best; }
-    for i in RC_XMM_COUNT {
-        let p = rc_xmm_phys(i);
-        if p != prot1 && p != prot2 { return i; }
-    }
-    return 0;
+    return best;
 }
 
 // Loads `vreg` into a cached GPR (64-bit load) if absent and returns its physical GPR id.
 fn rc_get_gpr(c: u8[>..]&, rc: RegCache&, vreg: u8, prot1: u8 = RC_NO_PROTECT, prot2: u8 = RC_NO_PROTECT) -> u8 {
-    let hit = rc_find_gpr(rc, vreg);
+    let hit: i64 = rc.g_slot[vreg];
     if hit >= 0 && hit < RC_GPR_COUNT {
         rc.clock += 1;
         rc.g_age[hit] = rc.clock;
         return rc_gpr_phys(hit);
     }
-    rc_evict_xmm_vreg(c, rc, vreg);
-    let slot = rc_pick_gpr_slot(rc, prot1, prot2);
+    if rc.x_slot[vreg] < RC_XMM_COUNT {
+        rc_evict_xmm_vreg(c, rc, vreg);
+    }
+    let pm = rc_gpr_prot_bit(prot1) | rc_gpr_prot_bit(prot2) | rc_gpr_prot_bit(rc.consts_gpr);
+    let slot = rc_pick_slot(rc.g_valid, rc.g_pinned, pm, rc.g_age[..]);
     guard slot >= 0 && slot < RC_GPR_COUNT else { return RSI; }
+    let bit = rc_bit(slot);
     let phys = rc_gpr_phys(slot);
-    if rc.g_valid[slot] && rc.g_dirty[slot] {
-        x64_store_disp(c, true, R12, rc_reg_off(rc.g_vreg[slot]), phys);
+    if (rc.g_valid & bit) != 0 {
+        let old_v = rc.g_vreg[slot];
+        if (rc.g_dirty & bit) != 0 {
+            x64_store_disp(c, true, R12, rc_reg_off(old_v), phys);
+        }
+        rc.g_slot[old_v] = RC_NO_SLOT;
     }
     x64_load_disp(c, true, phys, R12, rc_reg_off(vreg));
     rc.clock += 1;
     rc.g_vreg[slot] = vreg;
-    rc.g_valid[slot] = true;
-    rc.g_dirty[slot] = false;
-    rc.g_pinned[slot] = false;
+    rc.g_slot[vreg] = slot as! u8;
+    rc.g_valid |= bit;
+    rc.g_dirty &= ~bit;
+    rc.g_pinned &= ~bit;
     rc.g_age[slot] = rc.clock;
     return phys;
 }
@@ -184,30 +233,40 @@ fn rc_alloc_gpr_dst(
     prot1: u8 = RC_NO_PROTECT,
     prot2: u8 = RC_NO_PROTECT,
 ) -> u8 {
-    let xs = rc_find_xmm(rc, vreg);
+    rc_invalidate_mchk(rc, vreg);
+    let xs: i64 = rc.x_slot[vreg];
     if xs >= 0 && xs < RC_XMM_COUNT {
-        rc.x_valid[xs] = false;
-        rc.x_dirty[xs] = false;
-        rc.x_pinned[xs] = false;
+        let xb = rc_bit(xs);
+        rc.x_slot[vreg] = RC_NO_SLOT;
+        rc.x_valid &= ~xb;
+        rc.x_dirty &= ~xb;
+        rc.x_pinned &= ~xb;
     }
-    let hit = rc_find_gpr(rc, vreg);
+    let hit: i64 = rc.g_slot[vreg];
     if hit >= 0 && hit < RC_GPR_COUNT {
         rc.clock += 1;
-        rc.g_dirty[hit] = true;
+        rc.g_dirty |= rc_bit(hit);
         rc.g_age[hit] = rc.clock;
         return rc_gpr_phys(hit);
     }
-    let slot = rc_pick_gpr_slot(rc, prot1, prot2);
+    let pm = rc_gpr_prot_bit(prot1) | rc_gpr_prot_bit(prot2) | rc_gpr_prot_bit(rc.consts_gpr);
+    let slot = rc_pick_slot(rc.g_valid, rc.g_pinned, pm, rc.g_age[..]);
     guard slot >= 0 && slot < RC_GPR_COUNT else { return RSI; }
+    let bit = rc_bit(slot);
     let phys = rc_gpr_phys(slot);
-    if rc.g_valid[slot] && rc.g_dirty[slot] {
-        x64_store_disp(c, true, R12, rc_reg_off(rc.g_vreg[slot]), phys);
+    if (rc.g_valid & bit) != 0 {
+        let old_v = rc.g_vreg[slot];
+        if (rc.g_dirty & bit) != 0 {
+            x64_store_disp(c, true, R12, rc_reg_off(old_v), phys);
+        }
+        rc.g_slot[old_v] = RC_NO_SLOT;
     }
     rc.clock += 1;
     rc.g_vreg[slot] = vreg;
-    rc.g_valid[slot] = true;
-    rc.g_dirty[slot] = true;
-    rc.g_pinned[slot] = false;
+    rc.g_slot[vreg] = slot as! u8;
+    rc.g_valid |= bit;
+    rc.g_dirty |= bit;
+    rc.g_pinned &= ~bit;
     rc.g_age[slot] = rc.clock;
     return phys;
 }
@@ -221,29 +280,38 @@ fn rc_get_xmm(
     prot1:  u8 = RC_NO_PROTECT,
     prot2:  u8 = RC_NO_PROTECT,
 ) -> u8 {
-    let hit = rc_find_xmm(rc, vreg);
+    let hit: i64 = rc.x_slot[vreg];
     if hit >= 0 && hit < RC_XMM_COUNT {
-        if rc.x_is_f64[hit] == is_f64 {
+        if rc_xmm_is_f64(rc, hit) == is_f64 {
             rc.clock += 1;
             rc.x_age[hit] = rc.clock;
             return rc_xmm_phys(hit);
         }
         rc_evict_xmm_vreg(c, rc, vreg);
     }
-    rc_evict_gpr_vreg(c, rc, vreg);
-    let slot = rc_pick_xmm_slot(rc, prot1, prot2);
+    if rc.g_slot[vreg] < RC_GPR_COUNT {
+        rc_evict_gpr_vreg(c, rc, vreg);
+    }
+    let pm = rc_xmm_prot_bit(prot1) | rc_xmm_prot_bit(prot2);
+    let slot = rc_pick_slot(rc.x_valid, rc.x_pinned, pm, rc.x_age[..]);
     guard slot >= 0 && slot < RC_XMM_COUNT else { return 2; }
+    let bit = rc_bit(slot);
     let phys = rc_xmm_phys(slot);
-    if rc.x_valid[slot] && rc.x_dirty[slot] {
-        rc_store_xmm(c, rc.x_vreg[slot], phys, rc.x_is_f64[slot]);
+    if (rc.x_valid & bit) != 0 {
+        let old_v = rc.x_vreg[slot];
+        if (rc.x_dirty & bit) != 0 {
+            rc_store_xmm(c, old_v, phys, (rc.x_is_f64 & bit) != 0);
+        }
+        rc.x_slot[old_v] = RC_NO_SLOT;
     }
     x64_xmm_load_disp(c, is_f64, phys, R12, rc_reg_off(vreg));
     rc.clock += 1;
     rc.x_vreg[slot] = vreg;
-    rc.x_valid[slot] = true;
-    rc.x_dirty[slot] = false;
-    rc.x_pinned[slot] = false;
-    rc.x_is_f64[slot] = is_f64;
+    rc.x_slot[vreg] = slot as! u8;
+    rc.x_valid |= bit;
+    rc.x_dirty &= ~bit;
+    rc.x_pinned &= ~bit;
+    if is_f64 { rc.x_is_f64 |= bit; } else { rc.x_is_f64 &= ~bit; }
     rc.x_age[slot] = rc.clock;
     return phys;
 }
@@ -257,75 +325,140 @@ fn rc_alloc_xmm_dst(
     prot1:  u8 = RC_NO_PROTECT,
     prot2:  u8 = RC_NO_PROTECT,
 ) -> u8 {
-    let gs = rc_find_gpr(rc, vreg);
+    rc_invalidate_mchk(rc, vreg);
+    let gs: i64 = rc.g_slot[vreg];
     if gs >= 0 && gs < RC_GPR_COUNT {
-        rc.g_valid[gs] = false;
-        rc.g_dirty[gs] = false;
-        rc.g_pinned[gs] = false;
+        let gb = rc_bit(gs);
+        rc.g_slot[vreg] = RC_NO_SLOT;
+        rc.g_valid &= ~gb;
+        rc.g_dirty &= ~gb;
+        rc.g_pinned &= ~gb;
     }
-    let hit = rc_find_xmm(rc, vreg);
+    let hit: i64 = rc.x_slot[vreg];
     if hit >= 0 && hit < RC_XMM_COUNT {
+        let hb = rc_bit(hit);
         rc.clock += 1;
-        rc.x_dirty[hit] = true;
-        rc.x_is_f64[hit] = is_f64;
+        rc.x_dirty |= hb;
+        if is_f64 { rc.x_is_f64 |= hb; } else { rc.x_is_f64 &= ~hb; }
         rc.x_age[hit] = rc.clock;
         return rc_xmm_phys(hit);
     }
-    let slot = rc_pick_xmm_slot(rc, prot1, prot2);
+    let pm = rc_xmm_prot_bit(prot1) | rc_xmm_prot_bit(prot2);
+    let slot = rc_pick_slot(rc.x_valid, rc.x_pinned, pm, rc.x_age[..]);
     guard slot >= 0 && slot < RC_XMM_COUNT else { return 2; }
+    let bit = rc_bit(slot);
     let phys = rc_xmm_phys(slot);
-    if rc.x_valid[slot] && rc.x_dirty[slot] {
-        rc_store_xmm(c, rc.x_vreg[slot], phys, rc.x_is_f64[slot]);
+    if (rc.x_valid & bit) != 0 {
+        let old_v = rc.x_vreg[slot];
+        if (rc.x_dirty & bit) != 0 {
+            rc_store_xmm(c, old_v, phys, (rc.x_is_f64 & bit) != 0);
+        }
+        rc.x_slot[old_v] = RC_NO_SLOT;
     }
     rc.clock += 1;
     rc.x_vreg[slot] = vreg;
-    rc.x_valid[slot] = true;
-    rc.x_dirty[slot] = true;
-    rc.x_pinned[slot] = false;
-    rc.x_is_f64[slot] = is_f64;
+    rc.x_slot[vreg] = slot as! u8;
+    rc.x_valid |= bit;
+    rc.x_dirty |= bit;
+    rc.x_pinned &= ~bit;
+    if is_f64 { rc.x_is_f64 |= bit; } else { rc.x_is_f64 &= ~bit; }
     rc.x_age[slot] = rc.clock;
     return phys;
 }
 
-// Emits stores for all dirty cached registers without clearing cache state (taken branch path).
-fn rc_flush_dirty_keep(c: u8[>..]&, rc: const RegCache&) {
-    for i in RC_GPR_COUNT {
-        if rc.g_valid[i] && rc.g_dirty[i] {
-            x64_store_disp(c, true, R12, rc_reg_off(rc.g_vreg[i]), rc_gpr_phys(i));
+// Pins a preloaded GPR slot for a promoted inner loop.
+inline fn rc_pin_gpr(rc: RegCache&, slot: i64, vreg: u8, dirty: bool) {
+    guard slot >= 0 && slot < RC_GPR_COUNT else { return; }
+    let bit = rc_bit(slot);
+    rc.g_vreg[slot] = vreg;
+    rc.g_slot[vreg] = slot as! u8;
+    rc.g_valid |= bit;
+    if dirty { rc.g_dirty |= bit; } else { rc.g_dirty &= ~bit; }
+    rc.g_pinned |= bit;
+    rc.clock += 1;
+    rc.g_age[slot] = rc.clock;
+}
+
+// Pins a preloaded XMM slot for a promoted inner loop.
+inline fn rc_pin_xmm(rc: RegCache&, slot: i64, vreg: u8, dirty: bool, is_f64: bool) {
+    guard slot >= 0 && slot < RC_XMM_COUNT else { return; }
+    let bit = rc_bit(slot);
+    rc.x_vreg[slot] = vreg;
+    rc.x_slot[vreg] = slot as! u8;
+    rc.x_valid |= bit;
+    if dirty { rc.x_dirty |= bit; } else { rc.x_dirty &= ~bit; }
+    rc.x_pinned |= bit;
+    if is_f64 { rc.x_is_f64 |= bit; } else { rc.x_is_f64 &= ~bit; }
+    rc.clock += 1;
+    rc.x_age[slot] = rc.clock;
+}
+
+// Emits stores for dirty slots matching `gm`/`xm` bitmasks (O(popcount) with zero work when empty).
+inline fn rc_flush_masks(c: u8[>..]&, rc: const RegCache&, gm_in: u8, xm_in: u8) {
+    var gm = gm_in;
+    while gm != 0 {
+        let s = rc_ctz_slot(gm);
+        if s >= 0 && s < RC_GPR_COUNT {
+            x64_store_disp(c, true, R12, rc_reg_off(rc.g_vreg[s]), rc_gpr_phys(s));
         }
+        gm &= gm - 1;
     }
-    for i in RC_XMM_COUNT {
-        if rc.x_valid[i] && rc.x_dirty[i] {
-            rc_store_xmm(c, rc.x_vreg[i], rc_xmm_phys(i), rc.x_is_f64[i]);
+    var xm = xm_in;
+    while xm != 0 {
+        let s = rc_ctz_slot(xm);
+        if s >= 0 && s < RC_XMM_COUNT {
+            rc_store_xmm(c, rc.x_vreg[s], rc_xmm_phys(s), rc_xmm_is_f64(rc, s));
         }
+        xm &= xm - 1;
     }
 }
 
+// Emits stores for all dirty cached registers without clearing cache state (taken branch path).
+inline fn rc_flush_dirty_keep(c: u8[>..]&, rc: const RegCache&) {
+    rc_flush_masks(c, rc, rc.g_valid & rc.g_dirty, rc.x_valid & rc.x_dirty);
+}
+
 // Flushes only dirty unpinned slots (used on promoted inner-loop back-edges).
-fn rc_flush_unpinned_dirty_keep(c: u8[>..]&, rc: const RegCache&) {
-    for i in RC_GPR_COUNT {
-        if rc.g_valid[i] && rc.g_dirty[i] && !rc.g_pinned[i] {
-            x64_store_disp(c, true, R12, rc_reg_off(rc.g_vreg[i]), rc_gpr_phys(i));
-        }
+inline fn rc_flush_unpinned_dirty_keep(c: u8[>..]&, rc: const RegCache&) {
+    rc_flush_masks(
+        c, rc,
+        rc.g_valid & rc.g_dirty & (~rc.g_pinned),
+        rc.x_valid & rc.x_dirty & (~rc.x_pinned),
+    );
+}
+
+// Clears all cache metadata without emitting memory stores (used on dead-frame function returns).
+fn rc_clear_no_flush(rc: RegCache&) {
+    rc.consts_gpr = RC_NO_PROTECT;
+    rc.mchk_hoist_vreg = RC_NO_PROTECT;
+    rc.mchk_valid = false;
+    if (rc.g_valid | rc.x_valid) == 0 { return; }
+    var gv = rc.g_valid;
+    while gv != 0 {
+        let s = rc_ctz_slot(gv);
+        if s >= 0 && s < RC_GPR_COUNT { rc.g_slot[rc.g_vreg[s]] = RC_NO_SLOT; }
+        gv &= gv - 1;
     }
-    for i in RC_XMM_COUNT {
-        if rc.x_valid[i] && rc.x_dirty[i] && !rc.x_pinned[i] {
-            rc_store_xmm(c, rc.x_vreg[i], rc_xmm_phys(i), rc.x_is_f64[i]);
-        }
+    var xv = rc.x_valid;
+    while xv != 0 {
+        let s = rc_ctz_slot(xv);
+        if s >= 0 && s < RC_XMM_COUNT { rc.x_slot[rc.x_vreg[s]] = RC_NO_SLOT; }
+        xv &= xv - 1;
     }
+    rc.g_valid = 0;
+    rc.g_dirty = 0;
+    rc.g_pinned = 0;
+    rc.x_valid = 0;
+    rc.x_dirty = 0;
+    rc.x_pinned = 0;
 }
 
 // Emits stores for all dirty cached registers and invalidates the entire cache (unpinning all).
 fn rc_flush_all_and_clear(c: u8[>..]&, rc: RegCache&) {
+    rc.consts_gpr = RC_NO_PROTECT;
+    rc.mchk_hoist_vreg = RC_NO_PROTECT;
+    rc.mchk_valid = false;
+    if (rc.g_valid | rc.x_valid) == 0 { return; }
     rc_flush_dirty_keep(c, rc);
-    for i in RC_GPR_COUNT {
-        rc.g_valid[i] = false;
-        rc.g_dirty[i] = false;
-        rc.g_pinned[i] = false;
-    }
-    for i in RC_XMM_COUNT {
-        rc.x_valid[i] = false;
-        rc.x_dirty[i] = false;
-        rc.x_pinned[i] = false;
-    }
+    rc_clear_no_flush(rc);
 }

@@ -60,57 +60,60 @@ inline fn v128_set_u32(lo: u64&, hi: u64&, lane: u32, val: u32) {
     }
 }
 
-fn lane8_eq(a: u64, b: u64) -> u64 {
-    var res: u64 = 0;
-    for i in 8 {
-        let sh = (i as u64) * 8;
-        if ((a >> sh) & 0xFF) == ((b >> sh) & 0xFF) { res |= (0xFF as u64) << sh; }
-    }
-    return res;
+const SWAR_LO_BYTES:  u64 = 0x0101010101010101;
+const SWAR_HI_BYTES:  u64 = 0x8080808080808080;
+const SWAR_LOW7_MASK: u64 = 0x7F7F7F7F7F7F7F7F;
+const SWAR_PACK_MSB:  u64 = 0x0102040810204080;
+
+// Branchless 8-lane byte equality mask via Mycroft zero-byte detection (0 loops).
+inline fn lane8_eq(a: u64, b: u64) -> u64 {
+    let x = a ^ b;
+    let z = ((x - SWAR_LO_BYTES) & (~x)) & SWAR_HI_BYTES;
+    return (z >> 7) * 0xFF;
 }
 
-fn lane8_add_sub(a: u64, b: u64, is_sub: bool) -> u64 {
-    var res: u64 = 0;
-    for i in 8 {
-        let sh = (i as u64) * 8;
-        let x = ((a >> sh) & 0xFF) as! u8;
-        let y = ((b >> sh) & 0xFF) as! u8;
-        let z = if is_sub { x - y } else { x + y };
-        res |= (z as u64) << sh;
+// Branchless 8-lane wrapping byte add/sub via SWAR high-bit carry isolation (0 loops).
+inline fn lane8_add_sub(a: u64, b: u64, is_sub: bool) -> u64 {
+    if is_sub {
+        let d = (a | SWAR_HI_BYTES) - (b & SWAR_LOW7_MASK);
+        return d ^ ((a ^ (~b)) & SWAR_HI_BYTES);
     }
-    return res;
+    let s = (a & SWAR_LOW7_MASK) + (b & SWAR_LOW7_MASK);
+    return s ^ ((a ^ b) & SWAR_HI_BYTES);
 }
 
 fn lane16_arith(a: u64, b: u64, sub_op: u32) -> u64 {
-    var res: u64 = 0;
-    for i in 4 {
-        let sh = (i as u64) * 16;
-        let x = ((a >> sh) & 0xFFFF) as! u16;
-        let y = ((b >> sh) & 0xFFFF) as! u16;
-        let z = if sub_op == OP_SIMD_I16X8_ADD { x + y }
-            else if sub_op == OP_SIMD_I16X8_SUB { x - y }
-            else { x * y };
-        res |= (z as u64) << sh;
+    let a0 = (a & 0xFFFF) as! u16;
+    let b0 = (b & 0xFFFF) as! u16;
+    let a1 = ((a >> 16) & 0xFFFF) as! u16;
+    let b1 = ((b >> 16) & 0xFFFF) as! u16;
+    let a2 = ((a >> 32) & 0xFFFF) as! u16;
+    let b2 = ((b >> 32) & 0xFFFF) as! u16;
+    let a3 = ((a >> 48) & 0xFFFF) as! u16;
+    let b3 = ((b >> 48) & 0xFFFF) as! u16;
+    if sub_op == OP_SIMD_I16X8_ADD {
+        return (a0 + b0) | (((a1 + b1) as u64) << 16)
+            | (((a2 + b2) as u64) << 32) | (((a3 + b3) as u64) << 48);
     }
-    return res;
+    if sub_op == OP_SIMD_I16X8_SUB {
+        return (a0 - b0) | (((a1 - b1) as u64) << 16)
+            | (((a2 - b2) as u64) << 32) | (((a3 - b3) as u64) << 48);
+    }
+    return (a0 * b0) | (((a1 * b1) as u64) << 16)
+        | (((a2 * b2) as u64) << 32) | (((a3 * b3) as u64) << 48);
 }
 
-fn v128_i8x16_all_true(lo: u64, hi: u64) -> u32 {
-    for i in 8 {
-        let sh = (i as u64) * 8;
-        if ((lo >> sh) & 0xFF) == 0 || ((hi >> sh) & 0xFF) == 0 { return 0; }
-    }
-    return 1;
+// Branchless 16-byte all-nonzero check via Mycroft SWAR zero-byte test (0 loops).
+inline fn v128_i8x16_all_true(lo: u64, hi: u64) -> u32 {
+    let has_zero = (((lo - SWAR_LO_BYTES) & (~lo)) | ((hi - SWAR_LO_BYTES) & (~hi))) & SWAR_HI_BYTES;
+    return if has_zero == 0 { 1 } else { 0 };
 }
 
-fn v128_i8x16_bitmask(lo: u64, hi: u64) -> u32 {
-    var mask: u32 = 0;
-    for i in 8 {
-        let sh = (i as u64) * 8;
-        if ((lo >> sh) & 0x80) != 0 { mask |= (1 as u32) << (i as! u32); }
-        if ((hi >> sh) & 0x80) != 0 { mask |= (1 as u32) << ((i + 8) as! u32); }
-    }
-    return mask;
+// Branchless 16-byte MSB bitmask extraction via SWAR magic multiplication (0 loops).
+inline fn v128_i8x16_bitmask(lo: u64, hi: u64) -> u32 {
+    let ml = (((lo & SWAR_HI_BYTES) >> 7) * SWAR_PACK_MSB) >> 56;
+    let mh = (((hi & SWAR_HI_BYTES) >> 7) * SWAR_PACK_MSB) >> 56;
+    return (ml as! u32) | ((mh as! u32) << 8);
 }
 
 fn v128_i32x4_all_true(lo: u64, hi: u64) -> u32 {

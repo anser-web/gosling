@@ -32,6 +32,7 @@ const CC_E:  u8 = 0x4; // ==          (ZF=1)
 const CC_NE: u8 = 0x5; // !=          (ZF=0)
 const CC_BE: u8 = 0x6; // unsigned <= (CF=1 || ZF=1)
 const CC_A:  u8 = 0x7; // unsigned >  (CF=0 && ZF=0)
+const CC_S:  u8 = 0x8; // sign        (SF=1, negative)
 const CC_P:  u8 = 0xA; // parity      (PF=1, NaN after ucomis*)
 const CC_NP: u8 = 0xB; // no parity   (PF=0, ordered)
 const CC_L:  u8 = 0xC; // signed <
@@ -102,6 +103,16 @@ fn emit_modrm_disp(c: u8[>..]&, reg: u8, base: u8, disp: i32) {
     }
 }
 
+// Emits ModRM + SIB + disp32 for `[base + index + disp32]` (scale = 1).
+inline fn emit_modrm_sib_disp32(c: u8[>..]&, reg: u8, base: u8, index: u8, disp: i32) {
+    let b3 = base & 7;
+    let i3 = index & 7;
+    let r3 = (reg & 7) << 3;
+    c.push(0x80 | r3 | 4);
+    c.push((i3 << 3) | b3);
+    emit_i32_le(c, disp);
+}
+
 // Emits ModRM + SIB for `[base + index * scale]` (`scale_log2` in 0..3).
 fn emit_modrm_sib(c: u8[>..]&, reg: u8, base: u8, index: u8, scale_log2: u8) {
     let b3 = base & 7;
@@ -123,6 +134,18 @@ inline fn x64_push(c: u8[>..]&, r: u8) { if (r & 8) != 0 { c.push(0x41); } c.pus
 inline fn x64_pop(c: u8[>..]&, r: u8) { if (r & 8) != 0 { c.push(0x41); } c.push(0x58 | (r & 7)); }
 inline fn x64_push_imm32(c: u8[>..]&, imm: i32) { c.push(0x68); emit_i32_le(c, imm); }
 inline fn x64_ret(c: u8[>..]&) { c.push(0xC3); }
+inline fn x64_jmp_to(c: u8[>..]&, target_off: i64) {
+    let rel8 = target_off - (c.len + 2);
+    if rel8 >= -128 && rel8 <= 127 {
+        c.push(0xEB);
+        c.push((rel8 as! i8) as! u8);
+    } else {
+        c.push(0xE9);
+        let d = c.len;
+        emit_u32_le(c, 0);
+        patch_rel32(c, d, target_off);
+    }
+}
 inline fn x64_mov_rr(c: u8[>..]&, w: bool, dst: u8, src: u8) { emit_rex(c, w, src, 0, dst); c.push(0x89); emit_modrm_reg(c, src, dst); }
 
 inline fn x64_mov_ri32(c: u8[>..]&, dst: u8, imm: u32) {
@@ -232,6 +255,7 @@ inline fn x64_store_sib(c: u8[>..]&, w: bool, base: u8, index: u8, scale_log2: u
 
 // Byte/word/dword indexed loads & stores for linear memory `[r13 + idx]`
 inline fn x64_load8u_sib(c: u8[>..]&, dst: u8, base: u8, idx: u8) { emit_rex(c, false, dst, idx, base); c.push(0x0F); c.push(0xB6); emit_modrm_sib(c, dst, base, idx, 0); }
+inline fn x64_load8u_sib_disp32(c: u8[>..]&, dst: u8, base: u8, idx: u8, disp: i32) { emit_rex(c, false, dst, idx, base); c.push(0x0F); c.push(0xB6); emit_modrm_sib_disp32(c, dst, base, idx, disp); }
 inline fn x64_load8s_sib(c: u8[>..]&, w: bool, dst: u8, base: u8, idx: u8) { emit_rex(c, w, dst, idx, base); c.push(0x0F); c.push(0xBE); emit_modrm_sib(c, dst, base, idx, 0); }
 inline fn x64_load16u_sib(c: u8[>..]&, dst: u8, base: u8, idx: u8) { emit_rex(c, false, dst, idx, base); c.push(0x0F); c.push(0xB7); emit_modrm_sib(c, dst, base, idx, 0); }
 inline fn x64_load16s_sib(c: u8[>..]&, w: bool, dst: u8, base: u8, idx: u8) { emit_rex(c, w, dst, idx, base); c.push(0x0F); c.push(0xBF); emit_modrm_sib(c, dst, base, idx, 0); }
@@ -251,6 +275,13 @@ inline fn x64_store8_imm_sib(c: u8[>..]&, base: u8, idx: u8, imm: u8) {
     emit_rex(c, false, 0, idx, base);
     c.push(0xC6);
     emit_modrm_sib(c, 0, base, idx, 0);
+    c.push(imm);
+}
+
+inline fn x64_store8_imm_sib_disp32(c: u8[>..]&, base: u8, idx: u8, disp: i32, imm: u8) {
+    emit_rex(c, false, 0, idx, base);
+    c.push(0xC6);
+    emit_modrm_sib_disp32(c, 0, base, idx, disp);
     c.push(imm);
 }
 

@@ -142,12 +142,19 @@ inline fn jit_emit_xmm_bin(c: u8[>..]&, rc: RegCache&, is_f64: bool, op: u8, ins
 inline fn jit_emit_f64_const_bin(c: u8[>..]&, rc: RegCache&, op: u8, ins: IrInstr) {
     let x1 = rc_get_xmm(c, rc, ins.r1, true);
     let xd = rc_alloc_xmm_dst(c, rc, ins.r0, true, x1);
-    x64_xmm_mov_rr(c, xd, x1);
-    x64_load_disp(c, true, RDX, RBX, CTX_CONSTS);
-    x64_xmm_alu_mem(c, true, op, xd, RDX, (ins.imm as! i32) * 8);
+    if xd != x1 { x64_xmm_mov_rr(c, xd, x1); }
+    let base = if rc.consts_gpr != RC_NO_PROTECT {
+        rc.consts_gpr
+    } else {
+        x64_load_disp(c, true, RDX, RBX, CTX_CONSTS);
+        RDX
+    };
+    x64_xmm_alu_mem(c, true, op, xd, base, (ins.imm as! i32) * 8);
 }
 
 // Computes effective address in `rax` and verifies `rax + width <= r14` (unsigned).
+// Elides duplicate checks on identical `(r_base, off, wrap32, width)` within the same basic block
+// and uses single-op `cmp rax, r14; jae` for 1-byte loads/stores.
 fn jit_emit_mem_addr_check(b: JitBuilder&, rc: RegCache&, cur_pc: u32, r_base: u8, off: u32, width: i32, wrap32: bool) {
     let c .= b.code;
     let rb = rc_get_gpr(c, rc, r_base);
@@ -163,10 +170,28 @@ fn jit_emit_mem_addr_check(b: JitBuilder&, rc: RegCache&, cur_pc: u32, r_base: u
         x64_mov_ri32(c, RDX, off);
         x64_alu_rr(c, true, 0x01, RAX, RDX);
     }
-    x64_lea_disp(c, RCX, RAX, width);
-    x64_alu_rr(c, true, 0x39, RCX, R14); // cmp rcx, r14 (end vs mem_len)
-    let oob = x64_jcc_rel32(c, CC_A);
-    jit_add_bail(b, oob, cur_pc + 1, JIT_TRAP_MEM_OOB, RUN_TRAP);
+    if rc.mchk_hoist_vreg == r_base {
+        return;
+    }
+    let w8 = width as! u8;
+    if rc.mchk_valid && rc.mchk_vreg == r_base && rc.mchk_off == off && rc.mchk_wrap32 == wrap32 && w8 <= rc.mchk_width {
+        return;
+    }
+    if width == 1 {
+        x64_alu_rr(c, true, 0x39, RAX, R14); // cmp rax, r14 (rax >= mem_len <=> rax + 1 > mem_len)
+        let oob = x64_jcc_rel32(c, CC_AE);
+        jit_add_bail(b, oob, cur_pc + 1, JIT_TRAP_MEM_OOB, RUN_TRAP);
+    } else {
+        x64_lea_disp(c, RCX, RAX, width);
+        x64_alu_rr(c, true, 0x39, RCX, R14); // cmp rcx, r14 (end vs mem_len)
+        let oob = x64_jcc_rel32(c, CC_A);
+        jit_add_bail(b, oob, cur_pc + 1, JIT_TRAP_MEM_OOB, RUN_TRAP);
+    }
+    rc.mchk_valid = true;
+    rc.mchk_vreg = r_base;
+    rc.mchk_off = off;
+    rc.mchk_wrap32 = wrap32;
+    rc.mchk_width = w8;
 }
 
 // Emits all linear memory load/store/size IR instructions. Returns true if handled.
@@ -174,9 +199,15 @@ fn jit_emit_mem_op(b: JitBuilder&, rc: RegCache&, cur_pc: u32, ins: IrInstr) -> 
     let c .= b.code;
     match ins.op {
         I32Load, F32Load, I64Load32U => {
-            jit_emit_mem_addr_check(b, rc, cur_pc, ins.r1, ins.imm, 4, false);
-            let rd = rc_alloc_gpr_dst(c, rc, ins.r0);
-            x64_load_sib(c, false, rd, R13, RAX, 0);
+            if rc.mchk_hoist_vreg == ins.r1 && ins.imm == 0 {
+                let rb = rc_get_gpr(c, rc, ins.r1);
+                let rd = rc_alloc_gpr_dst(c, rc, ins.r0, rb);
+                x64_load_sib(c, false, rd, R13, rb, 0);
+            } else {
+                jit_emit_mem_addr_check(b, rc, cur_pc, ins.r1, ins.imm, 4, false);
+                let rd = rc_alloc_gpr_dst(c, rc, ins.r0);
+                x64_load_sib(c, false, rd, R13, RAX, 0);
+            }
         },
         I32LoadAdd => {
             jit_emit_mem_addr_check(b, rc, cur_pc, ins.r1, ins.imm, 4, true);
@@ -199,9 +230,19 @@ fn jit_emit_mem_op(b: JitBuilder&, rc: RegCache&, cur_pc: u32, ins: IrInstr) -> 
             x64_load8u_sib(c, rd, R13, RAX);
         },
         I32Load8UAdd => {
-            jit_emit_mem_addr_check(b, rc, cur_pc, ins.r1, ins.imm, 1, true);
-            let rd = rc_alloc_gpr_dst(c, rc, ins.r0);
-            x64_load8u_sib(c, rd, R13, RAX);
+            if rc.mchk_hoist_vreg == ins.r1 && ins.imm <= 0x7FFFFFFF {
+                let rb = rc_get_gpr(c, rc, ins.r1);
+                let rd = rc_alloc_gpr_dst(c, rc, ins.r0, rb);
+                if ins.imm == 0 {
+                    x64_load8u_sib(c, rd, R13, rb);
+                } else {
+                    x64_load8u_sib_disp32(c, rd, R13, rb, ins.imm as! i32);
+                }
+            } else {
+                jit_emit_mem_addr_check(b, rc, cur_pc, ins.r1, ins.imm, 1, true);
+                let rd = rc_alloc_gpr_dst(c, rc, ins.r0);
+                x64_load8u_sib(c, rd, R13, RAX);
+            }
         },
         I32Load16S, I64Load16S => {
             jit_emit_mem_addr_check(b, rc, cur_pc, ins.r1, ins.imm, 2, false);
@@ -219,9 +260,15 @@ fn jit_emit_mem_op(b: JitBuilder&, rc: RegCache&, cur_pc: u32, ins: IrInstr) -> 
             x64_load32s_sib(c, rd, R13, RAX);
         },
         I32Store, I64Store32 => {
-            jit_emit_mem_addr_check(b, rc, cur_pc, ins.r1, ins.imm, 4, false);
-            let rv = rc_get_gpr(c, rc, ins.r2);
-            x64_store_sib(c, false, R13, RAX, 0, rv);
+            if rc.mchk_hoist_vreg == ins.r1 && ins.imm == 0 {
+                let rb = rc_get_gpr(c, rc, ins.r1);
+                let rv = rc_get_gpr(c, rc, ins.r2, rb);
+                x64_store_sib(c, false, R13, rb, 0, rv);
+            } else {
+                jit_emit_mem_addr_check(b, rc, cur_pc, ins.r1, ins.imm, 4, false);
+                let rv = rc_get_gpr(c, rc, ins.r2);
+                x64_store_sib(c, false, R13, RAX, 0, rv);
+            }
         },
         I32StoreAdd => {
             jit_emit_mem_addr_check(b, rc, cur_pc, ins.r1, ins.imm, 4, true);
@@ -239,8 +286,17 @@ fn jit_emit_mem_op(b: JitBuilder&, rc: RegCache&, cur_pc: u32, ins: IrInstr) -> 
             x64_store8_sib(c, R13, RAX, rv);
         },
         I32Store8Imm, I32Store8ImmAdd => {
-            jit_emit_mem_addr_check(b, rc, cur_pc, ins.r1, ins.imm, 1, ins.op == IrOp.I32Store8ImmAdd);
-            x64_store8_imm_sib(c, R13, RAX, ins.r0);
+            if rc.mchk_hoist_vreg == ins.r1 && ins.imm <= 0x7FFFFFFF {
+                let rb = rc_get_gpr(c, rc, ins.r1);
+                if ins.imm == 0 {
+                    x64_store8_imm_sib(c, R13, rb, ins.r0);
+                } else {
+                    x64_store8_imm_sib_disp32(c, R13, rb, ins.imm as! i32, ins.r0);
+                }
+            } else {
+                jit_emit_mem_addr_check(b, rc, cur_pc, ins.r1, ins.imm, 1, ins.op == IrOp.I32Store8ImmAdd);
+                x64_store8_imm_sib(c, R13, RAX, ins.r0);
+            }
         },
         I32Store16, I64Store16 => {
             jit_emit_mem_addr_check(b, rc, cur_pc, ins.r1, ins.imm, 2, false);
@@ -353,13 +409,21 @@ fn jit_emit_i64_op(b: JitBuilder&, rc: RegCache&, cur_pc: u32, ins: IrInstr) -> 
             let p1 = rc_get_gpr(c, rc, ins.r1);
             let rd = rc_alloc_gpr_dst(c, rc, ins.r0, p1);
             if rd != p1 { x64_mov_rr(c, true, rd, p1); }
-            jit_load_const64(c, RCX, ins.imm);
+            if rc.consts_gpr != RC_NO_PROTECT {
+                x64_load_disp(c, true, RCX, rc.consts_gpr, (ins.imm as! i32) * 8);
+            } else {
+                jit_load_const64(c, RCX, ins.imm);
+            }
             x64_imul_rr(c, true, rd, RCX);
         },
         I64XorMulConst => {
             jit_emit_alu_rr(c, rc, true, 0x31, true, ins);
             let rd = rc_get_gpr(c, rc, ins.r0);
-            jit_load_const64(c, RCX, ins.imm);
+            if rc.consts_gpr != RC_NO_PROTECT {
+                x64_load_disp(c, true, RCX, rc.consts_gpr, (ins.imm as! i32) * 8);
+            } else {
+                jit_load_const64(c, RCX, ins.imm);
+            }
             x64_imul_rr(c, true, rd, RCX);
             rc_mark_gpr_dirty(rc, ins.r0);
         },
@@ -425,12 +489,19 @@ fn jit_emit_float_and_conv(b: JitBuilder&, rc: RegCache&, ins: IrInstr) -> bool 
         F64MulAdd, F64SubAdd => {
             let x1 = rc_get_xmm(c, rc, ins.r1, true);
             let x2 = rc_get_xmm(c, rc, ins.r2, true, x1);
-            x64_xmm_mov_rr(c, 0, x1);
-            x64_xmm_alu(c, true, if ins.op == IrOp.F64MulAdd { 0x59 } else { 0x5C }, 0, x2);
-            let x3 = rc_get_xmm(c, rc, ins.imm as! u8, true);
-            x64_xmm_alu(c, true, 0x58, 0, x3);
-            let xd = rc_alloc_xmm_dst(c, rc, ins.r0, true);
-            x64_xmm_mov_rr(c, xd, 0);
+            let x3 = rc_get_xmm(c, rc, ins.imm as! u8, true, x1, x2);
+            let xd = rc_alloc_xmm_dst(c, rc, ins.r0, true, x2, x3);
+            let op1: u8 = if ins.op == IrOp.F64MulAdd { 0x59 } else { 0x5C };
+            if xd != x2 && xd != x3 {
+                if xd != x1 { x64_xmm_mov_rr(c, xd, x1); }
+                x64_xmm_alu(c, true, op1, xd, x2);
+                x64_xmm_alu(c, true, 0x58, xd, x3);
+            } else {
+                x64_xmm_mov_rr(c, 0, x1);
+                x64_xmm_alu(c, true, op1, 0, x2);
+                x64_xmm_alu(c, true, 0x58, 0, x3);
+                x64_xmm_mov_rr(c, xd, 0);
+            }
         },
         F64Cmp => {
             let x1 = rc_get_xmm(c, rc, ins.r1, true);

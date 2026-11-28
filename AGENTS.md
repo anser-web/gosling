@@ -4,193 +4,160 @@ This file (`AGENTS.md`) and [`.agents/AGENTS.md`](file:///.agents/AGENTS.md)
 form the two-part rulebook for `gosling`. Both are loaded into `<user_rules>`;
 keep each under 13.5 KB so neither is truncated.
 
-- **Part 1 (`AGENTS.md`)**: Repository map, acyclic import DAG, canonical
-  `core::` and `gosling::` API catalog, C shim bindings, Goose memory model,
-  and verified compiler idioms.
+- **Part 1 (`AGENTS.md`)**: Repository map, acyclic import DAG, Goose-First
+  Design Gate, Goose-Native pattern catalog, canonical `core::`/`gosling::`
+  APIs, and verified compiler idioms.
 - **Part 2 ([`.agents/AGENTS.md`](file:///.agents/AGENTS.md))**: CI,
   `goose-lit`, sandbox and code-clarity invariants, specification fidelity,
   code geometry, `goosemarklint`, and communication rules.
 
 ## Repository architecture and module map
 
-`gosling` is a sandboxed W3C WebAssembly 1.0/2.0 runtime and WASI Preview 1
-host written in Goose with a C11 platform shim. It exposes two namespaces:
+`gosling` is a sandboxed W3C WebAssembly 1.0/2.0/3.0 runtime, strict W^X x86-64
+baseline JIT, and Sans-IO WASI Preview 1 host written in Goose with C11 shims.
+It exposes two namespaces:
 
 - [`core.goose`](file:///core.goose) (`namespace core`): Minimal shared
   primitives (`core/bytes/utf8.goose`, `core/math/{ct,bits,arithmetic,random}`,
-  `core/time/clock.goose`). Keep `core/` minimal; do not re-import unused I/O,
-  calendar, HTTP-date, or custom test-runner modules.
+  `core/time/clock.goose`). Keep `core/` minimal.
 - [`gosling.goose`](file:///gosling.goose) (`namespace gosling`): WebAssembly
-  runtime subsystems assembled in strict acyclic import order:
-  - [`wasm/types.goose`](file:///wasm/types.goose): `ValType`, `Val`,
-    `SandboxLimits`, `Limits`, `MemoryType`, `TableType`, `GlobalType`,
-    compact `FuncType` spans + `func_type_equals`, `JumpEntry`, `TrapCode`,
-    `WasmError`, `REF_NULL_BITS`, and C shim `extern fn` bindings.
-  - [`wasm/leb128.goose`](file:///wasm/leb128.goose): 32/64-bit signed and
-    unsigned LEB128 codecs (`decode_*_leb`, `encode_*_leb`) with overlong and
-    final-byte sign-extension checks (W3C Wasm Core Spec Section 5.2.2).
-  - [`wasm/opcodes.goose`](file:///wasm/opcodes.goose): Named opcode constants
-    for Core 1.0/2.0, `0xFC` (saturating trunc + bulk memory/table), and `0xFD`
-    (128-bit fixed-width SIMD).
-  - [`wasm/memory.goose`](file:///wasm/memory.goose): `Memory` (`64 KiB` pages,
-    trailing `bytes: u8[>..]`), fail-closed `init_memory`, `memory_grow`,
-    overflow-free 64-bit `check_bounds(mem, offset: u64, size: u64)`, scalar
-    `load_*`/`store_*`, and bulk `memory_copy`/`memory_fill`/`memory_init`.
-  - [`wasm/table.goose`](file:///wasm/table.goose): `Table` (`funcref` /
-    `externref`, trailing `elements: u32[>..]`), fail-closed `init_table`,
-    `table_get_raw`, `table_get`, `table_set`, `table_grow`, `table_init`,
-    `table_copy`, `table_fill`.
-  - [`wasm/stack.goose`](file:///wasm/stack.goose): Limit-bounded resizable
-    `ValueStack`, `ControlStack`, `CallStack`, and `LocalStorage`.
-  - [`wasm/module.goose`](file:///wasm/module.goose): Immutable blueprint
-    `root struct Module`, `decode_module` (sections 1 to 12 including Wasm 2.0
-    `DataCount`, exact section consumption, UTF-8 names, duplicate export
-    rejection), `func_code_slice`, `data_segment_slice`, `find_export`,
-    `parse_limits`, and `evaluate_constant_expr`.
-  - [`wasm/validate.goose`](file:///wasm/validate.goose): Single-pass bytecode
-    validator (`validate_module`, `validate_function`), `parse_block_type`,
-    ascending `JumpEntry` table builder, binary-search `find_jump_entry`, and
-    public `parse_module(mod, raw_bytes, limits)`.
-  - [`wasm/wasi.goose`](file:///wasm/wasi.goose): Sandboxed WASI Preview 1
-    host (`WasiContext`), strict stdio-only FD checks (`0..2`), atomic `defer`
-    rollback on `fd_read`/`fd_write` faults, `fd_fdstat_get` (`fs_flags` at
-    `+2`), OS CSPRNG `random_get` + optional deterministic WyRand, real
-    `args_*`/`environ_*` serialization, and fail-closed `NOSYS` for sockets and
-    `poll_oneoff`.
-  - [`wasm/interp.goose`](file:///wasm/interp.goose): Mutable sandbox state
-    `root struct Instance`, `execute_function` stackless trampoline with fuel
-    metering (`TrapCode.OutOfFuel`), `O(1)` structured branches, truncated
-    signed `wasm_div_rem_i32_s`/`i64_s`, full IEEE-754 `f32`/`f64`, reference
-    ops, bulk ops, and 128-bit SIMD.
-  - [`wasm/instance.goose`](file:///wasm/instance.goose): `instantiate`
-    (single-pass active data/elem init, per-instance `data_dropped`/
-    `elem_dropped`, `start` execution), `set_fuel`, `remaining_fuel`, typed
-    `call`, `get_export_global`, `get_memory_slice`, `captured_stdout`,
-    `captured_stderr`.
-- [`shim/simd.c`](file:///shim/simd.c): C11 bounds-checked `gosling_mem_*` and
-  `gosling_read/write_u*_le`, exact IEEE-754 unary and min/max float helpers,
-  trapping and saturating float-to-int conversions, and OS CSPRNG
-  `gosling_os_random` (`BCryptGenRandom` via dynamic `bcrypt.dll` load on
-  Windows, `arc4random_buf` on macOS, `getrandom`/`/dev/urandom` on POSIX).
-- [`tests/`](file:///tests/) & [`examples/`](file:///examples/): `goose-lit`
-  verification suites importing `github.com/Lemon4ksan/goose-lit@v0.1.0` and
-  standalone examples (`fibonacci.goose`, `wasi_hello.goose`).
+  runtime assembled in strict acyclic import order:
+  - [`wasm/types.goose`](file:///wasm/types.goose),
+    [`wasm/leb128.goose`](file:///wasm/leb128.goose),
+    [`wasm/opcodes.goose`](file:///wasm/opcodes.goose),
+    [`wasm/ir.goose`](file:///wasm/ir.goose): core types, `SandboxLimits`,
+    LEB128 codecs, Wasm 1.0/2.0/3.0 opcodes, 8-byte `IrInstr`, 12-byte
+    `FastCallFrame`.
+  - [`wasm/memory.goose`](file:///wasm/memory.goose),
+    [`wasm/table.goose`](file:///wasm/table.goose),
+    [`wasm/stack.goose`](file:///wasm/stack.goose): page-bounded linear memory,
+    reference tables, and stack bridge.
+  - [`wasm/module.goose`](file:///wasm/module.goose),
+    [`wasm/decode.goose`](file:///wasm/decode.goose): `root struct Module`,
+    zero-copy `export_name_slice`, binary section decoders (sections 1..13).
+  - [`wasm/ir_builder.goose`](file:///wasm/ir_builder.goose),
+    [`wasm/compile_ctrl.goose`](file:///wasm/compile_ctrl.goose),
+    [`wasm/compile_numeric.goose`](file:///wasm/compile_numeric.goose),
+    [`wasm/compile_ops.goose`](file:///wasm/compile_ops.goose),
+    [`wasm/compile_simd.goose`](file:///wasm/compile_simd.goose),
+    [`wasm/validate.goose`](file:///wasm/validate.goose): single-pass W3C
+    Section 3 validator and 8-byte register-IR compiler (tail calls,
+    multi-memory, 128-bit SIMD, wide arithmetic, extended >192-local frames).
+  - [`wasm/wasi.goose`](file:///wasm/wasi.goose),
+    [`wasm/vfs.goose`](file:///wasm/vfs.goose): WASI Preview 1 stdio/clocks/
+    OS CSPRNG/args/env + 11-syscall Sans-IO in-memory `WasiVfs`.
+  - [`wasm/state.goose`](file:///wasm/state.goose),
+    [`wasm/simd_exec.goose`](file:///wasm/simd_exec.goose),
+    [`wasm/interp_cold.goose`](file:///wasm/interp_cold.goose),
+    [`wasm/interp.goose`](file:///wasm/interp.goose),
+    [`wasm/exec.goose`](file:///wasm/exec.goose): `root struct Instance`
+    (`mem0..mem3`, `tbl0..tbl3`), `ExecState`, hot `run_ir_loop`, cold handlers,
+    and Sans-IO `step()` / `step_exec()`.
+  - [`wasm/jit_x64.goose`](file:///wasm/jit_x64.goose),
+    [`wasm/jit_regcache.goose`](file:///wasm/jit_regcache.goose),
+    [`wasm/jit_loop.goose`](file:///wasm/jit_loop.goose),
+    [`wasm/jit_emit.goose`](file:///wasm/jit_emit.goose),
+    [`wasm/jit_ops.goose`](file:///wasm/jit_ops.goose),
+    [`wasm/jit_branch.goose`](file:///wasm/jit_branch.goose),
+    [`wasm/jit.goose`](file:///wasm/jit.goose): O(N) strict W^X x86-64 SSE2
+    JIT (`JitModule`, RSB `call`/`ret`, GPR/XMM regcache, inner-loop promotion).
+  - [`wasm/instance.goose`](file:///wasm/instance.goose),
+    [`wasm/host.goose`](file:///wasm/host.goose),
+    [`wasm/snapshot.goose`](file:///wasm/snapshot.goose): instantiation,
+    `HostRouter` O(1) import dispatch, `InstanceSnapshot` fork/restore.
+- [`shim/simd.c`](file:///shim/simd.c) & [`shim/jit.c`](file:///shim/jit.c):
+  C11 IEEE-754/memory/CSPRNG helpers and strict W^X (`RW -> RX`) allocator +
+  x86-64 Win64/SysV ABI trampoline.
 
-### Acyclic import graph (strict)
-
-```text
-types -> leb128, opcodes -> memory, table, stack -> module -> validate -> wasi -> interp -> instance
-```
+### Acyclic import rules (strict)
 
 - Inside `gosling.goose` and `wasm/*.goose`: import `core` as `import core;`
-  (never `import core from ".";` or `import core from "..";`, which creates a
-  duplicate package root error or compiler crash).
-- Inside `wasm/*.goose`: import sibling modules via `import .types;`,
-  `import .memory;`, etc. (never `import wasm.types;`).
-- Inside `tests/*_test.goose`: import only `import std;`,
-  `import gosling from "..";`, and
-  `import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";`. Do not add a
-  separate `import core from "..";`.
+  and sibling modules via `import .types;`, `import .memory;`, etc.
+- Inside `tests/*_test.goose`: import `std`, `gosling from ".."`, and
+  `lit from "github.com/Lemon4ksan/goose-lit@v0.1.0"`. Do not add a separate
+  `import core from "..";`.
 
-## Canonical `core::` and `gosling::` primitives catalog
+## Goose-First Design Gate (mandatory before performance or data-structure work)
 
-Do not re-implement UTF-8 validators, endian codecs, bit rotations, PRNGs,
-clocks, LEB128 decoders, or IEEE-754 edge-case math. Reuse:
+Never port C/Rust/Go idioms (heap pointers, hash maps, dynamic scratch vectors,
+branchy multi-pass ASTs) blindly into Goose. Before editing hot code or adding
+a new data structure, run `python tools/goose_evolve.py analyze` (or
+`goose check --stats --bce-lines --stacks`) and answer these 5 questions:
 
-1. **UTF-8 (`core/bytes/utf8.goose`)**: `core::validate_utf8(data)`,
-   `core::is_pure_ascii(data)`.
-2. **Endian and bitwise (`core/math/bits.goose`)**:
-   `core::read_le_u16/u24/u32/u64(data, off)`,
-   `core::read_be_u16/u24/u32/u64(data, off)`,
-   `core::write_le_u16/u32/u64`, `core::write_be_u16/u32/u64`,
-   `core::rotl32/rotr32/rotl64/rotr64`, `core::bswap16/32/64`.
-3. **Math and PRNG (`core/math/{ct,arithmetic,random}.goose`)**:
-   `core::mul_wide_u64`, `core::add_sat_u32/u64/i64`,
-   `core::sub_sat_u32/u64/i64`, `core::mul_sat_u32/u64`, `core::shl_sat_u64`,
-   `core::WyRand`, `core::new_wyrand(seed)`, `core::next_u32(rng)`,
-   `core::next_u64(rng)`.
-4. **Clocks (`core/time/clock.goose`)**: `core::monotonic_now().nanos`,
-   `core::wall_now_ns()`.
-5. **Public runtime lifecycle (`wasm/{validate,instance,wasi}.goose`)**:
-   - `var mod = gosling::Module { .. };`
-   - `let err = gosling::parse_module(mod, raw_wasm, limits);`
-   - `var inst = gosling::Instance { .. };`
-   - `gosling::wasi_set_stdin` / `wasi_add_arg` / `wasi_add_env` /
-     `wasi_set_deterministic_rng` (preserved across `instantiate`)
-   - `let trap = gosling::instantiate(inst, mod, limits);`
-   - `let results, trap = gosling::call(inst, mod, "export", args[..]);`
-   - `gosling::set_fuel(inst, n)`, `gosling::remaining_fuel(inst)`,
-     `gosling::captured_stdout(inst)`, `gosling::captured_stderr(inst)`.
+1. **BCE by construction (`checkfree fn`)**: Can the data layout make bounds
+   provable statically (power-of-two windows like `regs[fp..fp+256]` indexed by
+   `u8`, `u32 in arr` / `i64 upto slice`, `for i in n` instead of `u64` loops)?
+2. **Zero extra data stacks**: Every local `T[>..]` reserves a 2 GB virtual
+   data stack and lowers `hardware_threads()`. Can scratch buffers be fixed
+   `T[..N]` on the call stack, or hoisted into a caller-owned `root struct`?
+3. **Compile-time LUTs and bitmasks over giant `match`**: Can 30-100 arm enum
+   classifiers or 6-element linear searches become a `u64[4]` bitset
+   (`(MASK[op >> 6] >> (op & 63)) & 1`), `u8` bitmasks + `ctz()`, or a flat
+   `u8[256]` reverse map?
+4. **C-backend friendliness**: Are there `u64_loop` / `while_len` smells,
+   short-circuit `&&`/`||` blocking if-conversion/SIMD, or accidental copies of
+   fixed structs (`for x in xs` instead of `for &x in xs`, `=` instead of `.=`)?
+5. **Single-pass fusion**: Can two passes over the same slice be merged into
+   one pass with intrusive `u32` fixups and `defer`-based rollback?
 
-## Goose language rules and compiler idioms
+### Anti-pattern -> Goose-Native pattern catalog
 
-### 1. Data-stack memory model and size classes
+| C/Rust/Go default | Goose-Native replacement |
+| :--- | :--- |
+| Linear scan over 4-8 cache slots | `u8` bitmasks (`valid`/`dirty`/`pinned`) + `ctz()` + `u8[256]` slot map |
+| 30-100 arm `match` predicate on `enum` | Static `u64[4]` bitset LUT (`(LUT[tag >> 6] >> (tag & 63)) & 1`) |
+| Local `var tmp: T[>..] = []` in fn | Stack `var tmp: T[..N] = []` or reused `root struct` scratch field |
+| Graph/list with pointers or handles | `root struct` SoA arrays + `u32` intrusive index chains |
+| `while i < s.len` or `u64` loop index | `for &x, i in s` / `i64` index + entry `guard` + `checkfree fn` |
+| Runtime closure / function pointer | Compile-time `<T, F>` trailing block or flat `step() -> StepEvent` |
+| Byte-by-byte `buf.push(b)` in hot emitter | Local `u8[..16]` batch / `u64` pack or hoisted slice window |
+| Checking bounds inside inner loop | Hoist invariant bound proof before loop (host `guard` or JIT preheader) |
 
-- Goose has no heap allocator, GC, reference counting, destructors, or lifetime
-  annotations. Memory lives on the native call stack, static data, and
-  compile-time **data stacks**.
-- Three size classes:
-  - **Fixed** (compile-time size): scalars, `T[k]`, `T[..k]`, fixed structs,
-    `T&`, `T[:]`, fixed enums.
-  - **Variable** (construction-time size, frozen): `T[]`, `T[varint]`, `T[..]`.
-  - **Resizable** (growable on a data stack): `T[>..]` (grow-only; references
-    into it remain valid across pushes) and `T[>..<]` (grow-shrink). Ordinary
-    structs may have at most one resizable field as their **final field**
-    (`Memory`, `Table`, `ValueStack`, `ControlStack`, `CallStack`,
-    `LocalStorage`).
-- **Root owners (`root struct`)**: Structs owning multiple independently
-  growable fields (`Module`, `Instance`) must be `root struct`. They live only
-  in local or global variables and are passed by reference (`Module&`,
-  `const Module&`, `Instance&`). Never return a `root struct` by value.
+Use the `goose-evolve` skill (`.agents/skills/goose-evolve/SKILL.md`)
+and `python tools/goose_evolve.py` to evaluate every candidate on the Pareto
+frontier (`jit_geo_us`, `cold_start_us`, `bce_kept`, `main_stacks`, `smells`).
 
-### 2. References, copies, arithmetic, and `checkfree fn`
+## Canonical `core::` and `gosling::` primitives
 
-- References (`T&`) and nullable references (`T?`, narrowed via `if x`,
-  `guard x`, `while x`, `assert(x)`) are transparent. Use `.=` to bind or
-  rebind a reference and `.==` / `.!=` for identity.
-- Fixed-size values copy implicitly on `=` and in `for x in xs`. Use
-  `for &x in xs` to mutate elements or borrow slices that outlive an iteration.
-  Non-fixed values (`T[>..]`) alias on `var b = a;`; write `copy(a)` to copy.
-- Arithmetic has no implicit cross-width promotion. Unsigned overflow wraps;
-  **signed overflow aborts in `--debug` builds**.
-- **Goose `%` is Euclidean (`-7 % 3 == 2`)**: Never use Goose `/` or `%`
-  directly for Wasm `i32/i64.div_s` or `rem_s` (which truncate toward zero:
-  `-7 rem_s 3 == -1`). Always route signed Wasm division/remainder through
-  unsigned magnitude arithmetic (`wasm_div_rem_i32_s`, `wasm_div_rem_i64_s`).
-- Narrowing and bit-reinterpretation require `as` (checked in debug) or `as!`
-  (unchecked). Use `as!` for two's-complement narrowing (`0xFF as! i8`), and
-  omit redundant widening casts (`u32` -> `u64` / `i64` widens implicitly in
-  many positions; keep `goose check` at 0 warnings).
-- `checkfree fn` turns any uneliminated bounds check into a compile error
-  (`goose check --stats` / `--bce-lines`).
-- Extern syntax (Goose §7.10):
-  `extern fn native_os_random(dst: u8[:]) -> i32 = "gosling_os_random";`
-  (never deprecated prefix `extern "sym" fn`).
+Reuse existing primitives; never re-implement UTF-8, endian, rotations, PRNG,
+clocks, LEB128, or IEEE-754 edge cases:
 
-### 3. Verified Goose compiler idioms and anti-hallucination rules
+- `core/bytes/utf8.goose`: `core::validate_utf8`, `core::is_pure_ascii`.
+- `core/math/bits.goose`: `core::read_le_u16/u24/u32/u64`, `core::read_be_*`,
+  `core::write_le_*`, `core::write_be_*`, `core::rotl32/rotr32/rotl64/rotr64`,
+  `core::bswap16/32/64`.
+- `core/math/{ct,arithmetic,random}.goose`: `core::mul_wide_u64`,
+  `core::add_sat_*`, `core::sub_sat_*`, `core::mul_sat_*`, `core::shl_sat_u64`,
+  `core::WyRand`, `core::new_wyrand`, `core::next_u32`, `core::next_u64`.
+- `core/time/clock.goose`: `core::monotonic_now().nanos`, `core::wall_now_ns()`.
+- Public runtime lifecycle: `parse_module`, `jit_compile_module`, `jit_free`,
+  `instantiate`, `instantiate_with_globals`, `instantiate_with_host`,
+  `begin_export_call`, `step`, `jit_step`, `finish_export_call`, `call`,
+  `jit_call`, `snapshot_instance`, `restore_instance`, `fork_instance`,
+  `host_router_bind`, `host_router_resolve`, `vfs_add_dir`, `vfs_add_file`.
 
-- **Zero integer suffixes or `usize`/`isize`**: `1u64`, `0xFFu32`, `usize`, and
-  `isize` do not exist. Slice `.len` and indexing use `i64`.
-- **Built-in `min(a, b)` and `max(a, b)`**: Use `min` and `max` from `std`
-  instead of ternary clamping to keep `EffCC` and `G-CRAP` low.
-- **`clz(u32)` width quirk**: Goose built-in `clz` returns a 64-bit leading-zero
-  count, so 32-bit Wasm `i32.clz(u)` must compute
-  `if u == 0 { 32 } else { (clz(u) - 32) as! u32 }`.
-- **Generic trailing blocks (`<T, F>`)**: Function values are compile-time only;
-  pass callbacks as a generic parameter `F`.
-- **Slice caret (`^k`) vs element indexing**: `^k` (`len - k`) works only in
-  slice bounds (`s[..^1]`). Single-element end indexing uses `s[s.len - 1]`.
-- **Transactional rollback (`defer` pattern)**: Protect cursor mutations and
-  WASI output buffers with a `committed` guard:
-  ```goose
-  let saved_cursor = cursor;
-  var committed = false;
-  defer if !committed { cursor = saved_cursor; };
-  // ... early failure paths roll back automatically ...
-  committed = true;
-  return true;
-  ```
-- **`print` spacing**: `print(a, b)` concatenates arguments without spaces;
-  pass explicit `" "` separators (`print("n = ", n, "\n")`).
+## Verified Goose language rules and compiler idioms
+
+- **Data stacks & size classes**: Fixed (`T[k]`, `T[..k]`, `T&`, `T[:]`),
+  Variable (`T[]`, `T[..]`), Resizable (`T[>..]`, `T[>..<]`). Ordinary structs
+  allow at most one resizable field as their **final field**; multi-array
+  owners (`Module`, `Instance`, `JitModule`, `InstanceSnapshot`, `WasiVfs`)
+  must be `root struct`, passed by reference (`&`).
+- **References & copies**: Use `.=` to bind/rebind references and `for &x in xs`
+  to avoid copying fixed structs. Non-fixed values alias on `=`; use `copy(a)`
+  for explicit copies.
+- **Arithmetic & Euclidean `%`**: No integer suffixes (`1u64`) or `usize`/
+  `isize`. Signed overflow aborts in `--debug`. Goose `%` is Euclidean
+  (`-7 % 3 == 2`); route signed Wasm `div_s`/`rem_s` through
+  `wasm_div_rem_i32_s` / `wasm_div_rem_i64_s`.
+- **`clz(u32)` width quirk**: `clz` returns 64-bit leading zeros, so 32-bit
+  Wasm `i32.clz(u)` computes `if u == 0 { 32 } else { (clz(u) - 32) as! u32 }`.
+- **Slice caret (`^k`)**: Valid only in slice bounds (`s[..^1]`), not element
+  indexing (`s[s.len - 1]`).
+- **Extern syntax**: `extern fn native_os_random(dst: u8[:]) -> i32 = "gosling_os_random";`.
+- **Transactional rollback**: Guard cursor/buffer mutations with
+  `var committed = false; defer if !committed { ... };`.
+- **`print` spacing**: `print(a, b)` concatenates without spaces; pass explicit
+  `" "` separators.
 
 See [`.agents/AGENTS.md`](file:///.agents/AGENTS.md) for Part 2.

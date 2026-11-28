@@ -38,8 +38,7 @@ fn jit_emit_cond_branch_rc(
             let need_res = !cur_is_leader;
             jit_record_loop_bail(b, rc, fb, cur_pc, target_pc, cost, need_res);
         }
-        let back = x64_jmp_rel32(c);
-        patch_rel32(c, back, loop_plan.hot_off);
+        x64_jmp_to(c, loop_plan.hot_off);
         patch_rel32(c, skip, c.len);
         rc_flush_all_and_clear(c, rc);
         return;
@@ -70,16 +69,17 @@ fn jit_emit_loop_branch_rc(
 ) {
     let c .= b.code;
     if loop_plan.active && cur_pc == loop_plan.tail_pc && target_pc == loop_plan.head_pc {
-        let skip = x64_jcc_rel32(c, inv_cc);
-        rc_flush_unpinned_dirty_keep(c, rc);
+        let all_pinned = (rc.g_valid & rc.g_dirty & (~rc.g_pinned)) == 0
+            && (rc.x_valid & rc.x_dirty & (~rc.x_pinned)) == 0;
+        let skip = if all_pinned { x64_jcc_rel8(c, inv_cc) } else { x64_jcc_rel32(c, inv_cc) };
+        if !all_pinned { rc_flush_unpinned_dirty_keep(c, rc); }
         if cost > 0 {
             x64_alu_ri(c, true, 5, R15, cost);
             let fb = x64_jcc_rel32(c, CC_B);
             jit_record_loop_bail(b, rc, fb, target_pc, target_pc, cost, false);
         }
-        let back = x64_jmp_rel32(c);
-        patch_rel32(c, back, loop_plan.hot_off);
-        patch_rel32(c, skip, c.len);
+        x64_jmp_to(c, loop_plan.hot_off);
+        if all_pinned { patch_rel8(c, skip, c.len); } else { patch_rel32(c, skip, c.len); }
         rc_flush_all_and_clear(c, rc);
         return;
     }
@@ -287,8 +287,13 @@ fn jit_emit_branch_op(
             let x1 = rc_get_xmm(c, rc, ins.r1, true, x0);
             x64_xmm_mov_rr(c, 0, x0);
             x64_xmm_alu(c, true, 0x58, 0, x1);
-            x64_load_disp(c, true, RDX, RBX, CTX_CONSTS);
-            x64_ucomi_mem(c, true, 0, RDX, (ins.r2 as i32) * 8);
+            let base = if rc.consts_gpr != RC_NO_PROTECT {
+                rc.consts_gpr
+            } else {
+                x64_load_disp(c, true, RDX, RBX, CTX_CONSTS);
+                RDX
+            };
+            x64_ucomi_mem(c, true, 0, base, (ins.r2 as i32) * 8);
             jit_emit_cond_branch_rc(b, rc, pc_offsets, lp, cur_pc, CC_BE, 2, ins.imm, cur_is_leader, next_is_leader);
         },
         BrTable => {
@@ -328,7 +333,7 @@ fn jit_emit_misc_op(b: JitBuilder&, rc: RegCache&, cur_pc: u32, ins: IrInstr) ->
             let xhit = rc_find_xmm(rc, ins.r1);
             if xhit >= 0 && xhit < RC_XMM_COUNT {
                 let x1 = rc_xmm_phys(xhit);
-                let is_f64 = rc.x_is_f64[xhit];
+                let is_f64 = rc_xmm_is_f64(rc, xhit);
                 rc.clock += 1;
                 rc.x_age[xhit] = rc.clock;
                 let xd = rc_alloc_xmm_dst(c, rc, ins.r0, is_f64, x1);

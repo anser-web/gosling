@@ -98,7 +98,7 @@ root struct JitBuilder {
     code:        u8[>..]           = [],
     pc_fixups:   JitPcFixup[>..]   = [],
     bail_fixups: JitBailFixup[>..] = [],
-    loop_bails:  JitLoopBail[>..]  = [],
+    loop_bails:  JitLoopBail[..64] = [],
 }
 
 inline fn jit_reg_off(r: u8) -> i32 {
