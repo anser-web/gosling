@@ -181,9 +181,29 @@ fn jit_emit_ir_instr(
         return false;
     }
     if ins.op == IrOp.Ret0 || ins.op == IrOp.Ret1 || ins.op == IrOp.RetI32Add || ins.op == IrOp.RetN {
-        rc_flush_all_and_clear(b.code, rc);
+        var ret_gpr: u8 = RC_NO_PROTECT;
+        if ins.op == IrOp.Ret0 {
+            rc_clear_no_flush(rc);
+        } else if ins.op == IrOp.Ret1 {
+            let s1 = rc_find_gpr(rc, ins.r1);
+            if s1 >= 0 && ins.r1 != 0 && ins.r2 == 0 {
+                ret_gpr = rc_gpr_phys(s1);
+            } else {
+                rc_evict_gpr_vreg(b.code, rc, ins.r1);
+                rc_evict_xmm_vreg(b.code, rc, ins.r1);
+            }
+            rc_clear_no_flush(rc);
+        } else if ins.op == IrOp.RetI32Add {
+            rc_evict_gpr_vreg(b.code, rc, ins.r0);
+            rc_evict_xmm_vreg(b.code, rc, ins.r0);
+            rc_evict_gpr_vreg(b.code, rc, ins.r1);
+            rc_evict_xmm_vreg(b.code, rc, ins.r1);
+            rc_clear_no_flush(rc);
+        } else {
+            rc_flush_all_and_clear(b.code, rc);
+        }
         if pc < pc_offsets.len { pc_offsets[pc] = b.code.len as! u32; }
-        jit_emit_return(b, cur_pc, ins);
+        jit_emit_return(b, cur_pc, ins, ret_gpr);
         return false;
     }
     let handled = match jit_op_category(ins.op) {
@@ -350,7 +370,7 @@ fn jit_compile_module(jit: JitModule&, mod: const Module&) -> bool {
             patch_rel32(b.code, pf.disp_off, slow_r1_r0_off);
         } else {
             let tpc: i64 = pf.target_pc;
-            guard tpc < jit.pc_offsets.len else {
+            guard tpc >= 0 && tpc < jit.pc_offsets.len else {
                 jit_free(jit);
                 return false;
             }

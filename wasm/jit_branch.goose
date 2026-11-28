@@ -298,7 +298,7 @@ fn jit_emit_branch_op(
         },
         BrTable => {
             let bi: i64 = ins.imm;
-            guard bi < br_tables.len else { return false; }
+            guard bi >= 0 && bi < br_tables.len else { return false; }
             rc_flush_all_and_clear(c, rc);
             if cur_pc < pc_offsets.len { pc_offsets[cur_pc] = c.len as! u32; }
             jit_emit_fuel_check(b, ins.r0, cur_pc);
@@ -351,7 +351,7 @@ fn jit_emit_misc_op(b: JitBuilder&, rc: RegCache&, const64: const u64[:], cur_pc
         Const64 => {
             let rd = rc_alloc_gpr_dst(c, rc, ins.r0);
             let ci: i64 = ins.imm;
-            if ci < const64.len {
+            if ci >= 0 && ci < const64.len {
                 x64_mov_ri64(c, rd, const64[ci]);
             } else {
                 jit_load_const64(c, rd, ins.imm);

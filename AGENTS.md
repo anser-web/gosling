@@ -119,6 +119,7 @@ a new data structure, run `python tools/goose_evolve.py analyze` (or
 | Runtime closure / function pointer | Compile-time `<T, F>` trailing block or flat `step() -> StepEvent` |
 | Byte-by-byte `buf.push(b)` in hot emitter | `inline fn` emitters so Goose caches `stk->top`/`hdr->len` per op |
 | Checking bounds inside inner loop | Hoist invariant bound proof before loop (host `guard` or JIT preheader) |
+| Reassigning `var s = a[p..p+256]` in loop | Immutable `let s = a[p..p+256]` per frame so BCE keeps `len == 256` |
 
 Use the `goose-evolve` skill (`.agents/skills/goose-evolve/SKILL.md`)
 and `python tools/goose_evolve.py` to evaluate every candidate on the Pareto

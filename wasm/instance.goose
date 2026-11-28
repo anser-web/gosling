@@ -62,7 +62,15 @@ fn instantiate_with_globals(
                 return TrapCode.MemoryOutOfBounds;
             }
         } else {
-            let _ = inst_init_memory(inst, mi as! u32, 0, 0, false, limits.max_memory_pages);
+            let need_clear = match mi {
+                0 => inst.mem.pages > 0 || inst.mem.bytes.len > 0,
+                1 => inst.mem1.pages > 0 || inst.mem1.bytes.len > 0,
+                2 => inst.mem2.pages > 0 || inst.mem2.bytes.len > 0,
+                _ => inst.mem3.pages > 0 || inst.mem3.bytes.len > 0,
+            };
+            if need_clear {
+                let _ = inst_init_memory(inst, mi as! u32, 0, 0, false, limits.max_memory_pages);
+            }
         }
     }
 
@@ -80,14 +88,13 @@ fn instantiate_with_globals(
                 return TrapCode.TableOutOfBounds;
             }
         }
-    } else {
+    } else if inst.tbl.size > 0 || inst.tbl.elements.len > 0 {
         let _ = inst_init_table(inst, 0, ValType.FuncRef, 0, 0, false, limits.max_table_elements);
     }
 
     if inst.globals.len > 0 { inst.globals.clear(); }
     var imp_g_pos: i64 = 0;
-    for i in mod.globals.len {
-        let g = mod.globals[i];
+    for &g in mod.globals {
         var val_bits: u64 = 0;
         if g.is_import {
             if imp_g_pos < import_globals.len {
@@ -99,8 +106,9 @@ fn instantiate_with_globals(
                 val_bits = g.init_val.bits;
             }
         } else if g.init_global_idx >= 0 {
-            guard g.init_global_idx < inst.globals.len else { return TrapCode.InvalidGlobalIndex; }
-            val_bits = inst.globals[g.init_global_idx as i64];
+            let gi: i64 = g.init_global_idx;
+            guard gi >= 0 && gi < inst.globals.len else { return TrapCode.InvalidGlobalIndex; }
+            val_bits = inst.globals[gi];
         } else {
             val_bits = g.init_val.bits;
         }
@@ -109,14 +117,14 @@ fn instantiate_with_globals(
 
     // Active/declarative segments become dropped after instantiation; passive segments stay live.
     if inst.data_dropped.len > 0 { inst.data_dropped.clear(); }
-    for i in mod.data_segments.len {
-        let seg = mod.data_segments[i];
+    for &seg in mod.data_segments {
         if !seg.is_passive {
             let off = if seg.offset_global_idx >= 0 {
-                guard seg.offset_global_idx < inst.globals.len else {
+                let gi: i64 = seg.offset_global_idx;
+                guard gi >= 0 && gi < inst.globals.len else {
                     return TrapCode.InvalidGlobalIndex;
                 }
-                inst.globals[seg.offset_global_idx as i64] as! u32
+                inst.globals[gi] as! u32
             } else {
                 seg.offset
             };
@@ -129,19 +137,22 @@ fn instantiate_with_globals(
     }
 
     if inst.elem_dropped.len > 0 { inst.elem_dropped.clear(); }
-    for i in mod.elem_segments.len {
-        let seg = mod.elem_segments[i];
+    for &seg in mod.elem_segments {
         if !seg.is_passive && !seg.is_declarative {
             let off = if seg.offset_global_idx >= 0 {
-                guard seg.offset_global_idx < inst.globals.len else {
+                let gi: i64 = seg.offset_global_idx;
+                guard gi >= 0 && gi < inst.globals.len else {
                     return TrapCode.InvalidGlobalIndex;
                 }
-                inst.globals[seg.offset_global_idx as i64] as! u32
+                inst.globals[gi] as! u32
             } else {
                 seg.offset
             };
             let start = seg.elem_start as i64;
             let end = start + seg.elem_len;
+            guard start >= 0 && start <= end && end <= mod.elem_funcs.len else {
+                return TrapCode.TableOutOfBounds;
+            }
             let trap_e = inst_table_init(inst, seg.table_idx, off, mod.elem_funcs[start..end]);
             guard trap_e == TrapCode.None else { return trap_e; }
             inst.elem_dropped.push(true);
@@ -162,7 +173,7 @@ fn instantiate_with_globals(
 }
 
 // Instantiates a validated `Module` into `inst` under `limits` with default imported globals.
-fn instantiate(
+inline fn instantiate(
     inst:   Instance&,
     mod:    const Module&,
     limits: SandboxLimits = SandboxLimits { .. },
@@ -199,33 +210,40 @@ fn begin_export_call(
         return FuncType { .. }, TrapCode.InvalidFunctionIndex;
     }
     let type_idx = if exp.index < mod.import_func_count {
-        guard exp.index < mod.import_funcs.len else { return FuncType { .. }, TrapCode.InvalidFunctionIndex; }
-        mod.import_funcs[exp.index as i64].type_idx
+        let ii: i64 = exp.index;
+        guard ii >= 0 && ii < mod.import_funcs.len else { return FuncType { .. }, TrapCode.InvalidFunctionIndex; }
+        mod.import_funcs[ii].type_idx
     } else {
-        let fidx = exp.index - mod.import_func_count;
-        guard fidx < mod.funcs.len else { return FuncType { .. }, TrapCode.InvalidFunctionIndex; }
-        mod.funcs[fidx as i64].type_idx
+        let fidx: i64 = exp.index - mod.import_func_count;
+        guard fidx >= 0 && fidx < mod.funcs.len else { return FuncType { .. }, TrapCode.InvalidFunctionIndex; }
+        mod.funcs[fidx].type_idx
     };
-    guard type_idx < mod.types.len else { return FuncType { .. }, TrapCode.InvalidTypeIndex; }
-    let ft = mod.types[type_idx as i64];
+    let tidx: i64 = type_idx;
+    guard tidx >= 0 && tidx < mod.types.len else { return FuncType { .. }, TrapCode.InvalidTypeIndex; }
+    let ft = mod.types[tidx];
     guard args.len == ft.param_len else { return FuncType { .. }, TrapCode.TypeMismatch; }
     let ps: i64 = ft.param_start;
     let pl: i64 = ft.param_len;
-    guard ps >= 0 && pl >= 0 && ps <= mod.type_vals.len - pl else {
+    let pe = ps + pl;
+    guard ps >= 0 && pl >= 0 && ps <= pe && pe <= mod.type_vals.len else {
         return FuncType { .. }, TrapCode.TypeMismatch;
     }
-    let pvals = mod.type_vals[ps..ps + pl];
+    let pvals = mod.type_vals[ps..pe];
+    guard pvals.len == args.len else { return FuncType { .. }, TrapCode.TypeMismatch; }
     for i in args.len {
         if args[i].kind != pvals[i] { return FuncType { .. }, TrapCode.TypeMismatch; }
     }
     let min_regs = base_fp + max(max(args.len, ft.result_len), 16);
     let tr_cap = ensure_reg_capacity(inst, mod, min_regs, base_fp);
     guard tr_cap == TrapCode.None else { return FuncType { .. }, tr_cap; }
-    guard base_fp >= 0 && base_fp <= inst.regs.len - args.len else {
+    let arg_end = base_fp + args.len;
+    guard base_fp >= 0 && base_fp <= arg_end && arg_end <= inst.regs.len else {
         return FuncType { .. }, TrapCode.ValueStackExhausted;
     }
+    let dst_regs = inst.regs[base_fp..arg_end];
+    guard dst_regs.len == args.len else { return FuncType { .. }, TrapCode.ValueStackExhausted; }
     for i in args.len {
-        inst.regs[base_fp + i] = args[i].bits;
+        dst_regs[i] = args[i].bits;
         if mod.uses_v128 && base_fp + i < inst.v128_hi.len { inst.v128_hi[base_fp + i] = args[i].bits_hi; }
     }
     let tr_b = begin_call(inst, mod, exp.index, exec, base_fp, base_csp, intercept_grow);
@@ -242,13 +260,19 @@ fn finish_export_call(
     var results: Val[..8] = [];
     let rs: i64 = ft.result_start;
     let return_arity = ft.result_len as i64;
-    guard return_arity <= results.cap && base_fp >= 0 && base_fp <= inst.regs.len - return_arity else {
+    let re = rs + return_arity;
+    let reg_end = base_fp + return_arity;
+    guard return_arity >= 0 && return_arity <= results.cap && base_fp >= 0 && base_fp <= reg_end && reg_end <= inst.regs.len else {
         return results, TrapCode.ValueStackExhausted;
     }
-    guard rs >= 0 && return_arity >= 0 && rs <= mod.type_vals.len - return_arity else {
+    guard rs >= 0 && rs <= re && re <= mod.type_vals.len else {
         return results, TrapCode.TypeMismatch;
     }
-    let rvals = mod.type_vals[rs..rs + return_arity];
+    let rvals = mod.type_vals[rs..re];
+    let src_regs = inst.regs[base_fp..reg_end];
+    guard rvals.len == return_arity && src_regs.len == return_arity else {
+        return results, TrapCode.ValueStackExhausted;
+    }
     for i in return_arity {
         let vt = rvals[i];
         let hi = if vt == ValType.V128 && mod.uses_v128 && base_fp + i < inst.v128_hi.len {
@@ -256,7 +280,7 @@ fn finish_export_call(
         } else {
             0
         };
-        results.push(Val { kind: vt, bits: inst.regs[base_fp + i], bits_hi: hi });
+        results.push(Val { kind: vt, bits: src_regs[i], bits_hi: hi });
     }
     return results, TrapCode.None;
 }
@@ -284,8 +308,9 @@ fn call(
             },
             MemoryGrow => {
                 let prev = inst_memory_grow(inst, ev.grow_mem_idx, ev.grow_delta);
-                if ev.grow_dst >= 0 && ev.grow_dst < inst.regs.len {
-                    inst.regs[ev.grow_dst] = prev as! u32;
+                let gdst = ev.grow_dst;
+                if gdst >= 0 && gdst < inst.regs.len {
+                    inst.regs[gdst] = prev as! u32;
                 }
             },
         }

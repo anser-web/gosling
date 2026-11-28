@@ -57,11 +57,13 @@ fn init_memory(
         if old_len > 0 {
             gosling_mem_fill(mem.bytes[..], 0, 0, old_len);
         }
-    } else {
+    } else if target_len < old_len {
         mem.bytes.resize(target_len, 0);
         if target_len > 0 {
             gosling_mem_fill(mem.bytes[..], 0, 0, target_len);
         }
+    } else {
+        gosling_mem_fill(mem.bytes[..], 0, 0, target_len);
     }
     return true;
 }
@@ -81,10 +83,8 @@ fn memory_grow(mem: Memory&, delta_pages: u32) -> i32 {
         return -1;
     }
 
-    let prev_bytes = mem.byte_length;
     let new_bytes = new_pages_u64 * WASM_PAGE_SIZE;
     mem.bytes.resize(new_bytes as i64, 0);
-    gosling_mem_fill(mem.bytes[..], prev_bytes as i64, 0, (new_bytes - prev_bytes) as i64);
 
     mem.pages = new_pages_u64 as! u32;
     mem.byte_length = new_bytes;
@@ -99,7 +99,9 @@ inline fn check_bounds(mem: const Memory&, offset: u64, size: u64) -> bool {
 // Load primitives (effective address in u64 prevents 32-bit base + offset wraparound)
 fn load_u8(mem: const Memory&, addr: u64) -> u8, TrapCode {
     guard check_bounds(mem, addr, 1) else { return 0, TrapCode.MemoryOutOfBounds; }
-    return mem.bytes[addr as i64], TrapCode.None;
+    let off = addr as! i64;
+    guard off >= 0 && off < mem.bytes.len else { return 0, TrapCode.MemoryOutOfBounds; }
+    return mem.bytes[off], TrapCode.None;
 }
 
 fn load_i8_s(mem: const Memory&, addr: u64) -> i32, TrapCode {
@@ -111,7 +113,9 @@ fn load_i8_s(mem: const Memory&, addr: u64) -> i32, TrapCode {
 
 fn load_u16_le(mem: const Memory&, addr: u64) -> u16, TrapCode {
     guard check_bounds(mem, addr, 2) else { return 0, TrapCode.MemoryOutOfBounds; }
-    return core::read_le_u16(mem.bytes[..], addr as i64), TrapCode.None;
+    let off = addr as! i64;
+    guard off >= 0 && off <= mem.bytes.len - 2 else { return 0, TrapCode.MemoryOutOfBounds; }
+    return core::read_le_u16(mem.bytes[..], off), TrapCode.None;
 }
 
 fn load_i16_s(mem: const Memory&, addr: u64) -> i32, TrapCode {
@@ -123,7 +127,9 @@ fn load_i16_s(mem: const Memory&, addr: u64) -> i32, TrapCode {
 
 fn load_u32_le(mem: const Memory&, addr: u64) -> u32, TrapCode {
     guard check_bounds(mem, addr, 4) else { return 0, TrapCode.MemoryOutOfBounds; }
-    return core::read_le_u32(mem.bytes[..], addr as i64), TrapCode.None;
+    let off = addr as! i64;
+    guard off >= 0 && off <= mem.bytes.len - 4 else { return 0, TrapCode.MemoryOutOfBounds; }
+    return core::read_le_u32(mem.bytes[..], off), TrapCode.None;
 }
 
 fn load_i32(mem: const Memory&, addr: u64) -> i32, TrapCode {
@@ -133,7 +139,9 @@ fn load_i32(mem: const Memory&, addr: u64) -> i32, TrapCode {
 
 fn load_u64_le(mem: const Memory&, addr: u64) -> u64, TrapCode {
     guard check_bounds(mem, addr, 8) else { return 0, TrapCode.MemoryOutOfBounds; }
-    return core::read_le_u64(mem.bytes[..], addr as i64), TrapCode.None;
+    let off = addr as! i64;
+    guard off >= 0 && off <= mem.bytes.len - 8 else { return 0, TrapCode.MemoryOutOfBounds; }
+    return core::read_le_u64(mem.bytes[..], off), TrapCode.None;
 }
 
 fn load_i64(mem: const Memory&, addr: u64) -> i64, TrapCode {
@@ -154,25 +162,33 @@ fn load_f64(mem: const Memory&, addr: u64) -> f64, TrapCode {
 // Store primitives
 fn store_u8(mem: Memory&, addr: u64, val: u8) -> TrapCode {
     guard check_bounds(mem, addr, 1) else { return TrapCode.MemoryOutOfBounds; }
-    mem.bytes[addr as i64] = val;
+    let off = addr as! i64;
+    guard off >= 0 && off < mem.bytes.len else { return TrapCode.MemoryOutOfBounds; }
+    mem.bytes[off] = val;
     return TrapCode.None;
 }
 
 fn store_u16_le(mem: Memory&, addr: u64, val: u16) -> TrapCode {
     guard check_bounds(mem, addr, 2) else { return TrapCode.MemoryOutOfBounds; }
-    core::write_le_u16_at(mem.bytes[..], addr as i64, val);
+    let off = addr as! i64;
+    guard off >= 0 && off <= mem.bytes.len - 2 else { return TrapCode.MemoryOutOfBounds; }
+    core::write_le_u16_at(mem.bytes[..], off, val);
     return TrapCode.None;
 }
 
 fn store_u32_le(mem: Memory&, addr: u64, val: u32) -> TrapCode {
     guard check_bounds(mem, addr, 4) else { return TrapCode.MemoryOutOfBounds; }
-    core::write_le_u32_at(mem.bytes[..], addr as i64, val);
+    let off = addr as! i64;
+    guard off >= 0 && off <= mem.bytes.len - 4 else { return TrapCode.MemoryOutOfBounds; }
+    core::write_le_u32_at(mem.bytes[..], off, val);
     return TrapCode.None;
 }
 
 fn store_u64_le(mem: Memory&, addr: u64, val: u64) -> TrapCode {
     guard check_bounds(mem, addr, 8) else { return TrapCode.MemoryOutOfBounds; }
-    core::write_le_u64_at(mem.bytes[..], addr as i64, val);
+    let off = addr as! i64;
+    guard off >= 0 && off <= mem.bytes.len - 8 else { return TrapCode.MemoryOutOfBounds; }
+    core::write_le_u64_at(mem.bytes[..], off, val);
     return TrapCode.None;
 }
 
@@ -217,15 +233,25 @@ const MEM_KIND_V128_STORE: u8 = 9;
 
 fn load_v128(mem: const Memory&, addr: u64) -> u64, u64, TrapCode {
     guard check_bounds(mem, addr, 16) else { return 0, 0, TrapCode.MemoryOutOfBounds; }
-    let lo = core::read_le_u64(mem.bytes[..], addr as! i64);
-    let hi = core::read_le_u64(mem.bytes[..], (addr + 8) as! i64);
+    let off = addr as! i64;
+    let off8 = off + 8;
+    guard off >= 0 && off <= mem.bytes.len - 16 && off8 >= 0 && off8 <= mem.bytes.len - 8 else {
+        return 0, 0, TrapCode.MemoryOutOfBounds;
+    }
+    let lo = core::read_le_u64(mem.bytes[..], off);
+    let hi = core::read_le_u64(mem.bytes[..], off8);
     return lo, hi, TrapCode.None;
 }
 
 fn store_v128(mem: Memory&, addr: u64, lo: u64, hi: u64) -> TrapCode {
     guard check_bounds(mem, addr, 16) else { return TrapCode.MemoryOutOfBounds; }
-    core::write_le_u64_at(mem.bytes[..], addr as! i64, lo);
-    core::write_le_u64_at(mem.bytes[..], (addr + 8) as! i64, hi);
+    let off = addr as! i64;
+    let off8 = off + 8;
+    guard off >= 0 && off <= mem.bytes.len - 16 && off8 >= 0 && off8 <= mem.bytes.len - 8 else {
+        return TrapCode.MemoryOutOfBounds;
+    }
+    core::write_le_u64_at(mem.bytes[..], off, lo);
+    core::write_le_u64_at(mem.bytes[..], off8, hi);
     return TrapCode.None;
 }
 

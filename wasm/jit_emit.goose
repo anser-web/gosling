@@ -402,7 +402,7 @@ fn jit_callee_zero_mask(ir: const IrInstr[:], callee: FunctionBody, lbits: const
         let pc = start + off;
         if off > 0 {
             let w = pc >> 6;
-            if w >= lbits.len || (lbits[w] & ((1 as u64) << ((pc & 63) as! u64))) != 0 {
+            if w < 0 || w >= lbits.len || (lbits[w] & ((1 as u64) << ((pc & 63) as! u64))) != 0 {
                 in_entry = false;
                 block_def = entry_def;
             }
@@ -532,10 +532,11 @@ fn jit_emit_call_internal(
     ins:    IrInstr,
 ) {
     let ci: i64 = ins.imm;
-    guard ci < funcs.len else {
+    guard ci >= 0 && ci < funcs.len else {
         jit_emit_exit_now(b, cur_pc, JIT_TRAP_NONE, RUN_COLD);
         return;
     }
+    let callee .= funcs[ci];
     let c .= b.code;
     jit_emit_fuel_check(b, ins.r1, cur_pc);
 
@@ -563,7 +564,6 @@ fn jit_emit_call_internal(
     let meta: u32 = ((ins.r0 as u32) << 24) | (cur_pc + 1);
     x64_push_imm32(c, meta as! i32);
 
-    let callee = funcs[ci];
     if callee.non_param_locals > 0 && callee.has_ref_locals {
         x64_push_imm32(c, 0);
         x64_alu_ri(c, true, 0, RBP, 1);
@@ -607,7 +607,7 @@ fn jit_emit_call_internal(
 }
 
 // Emits `Ret0`, `Ret1`, `RetI32Add`, or `RetN` using native hardware `ret` when `rsp != saved_rsp`.
-fn jit_emit_return(b: JitBuilder&, cur_pc: u32, ins: IrInstr) {
+fn jit_emit_return(b: JitBuilder&, cur_pc: u32, ins: IrInstr, ret_gpr: u8 = RC_NO_PROTECT) {
     let c .= b.code;
     jit_emit_fuel_check(b, ins.r2, cur_pc);
 
@@ -629,7 +629,11 @@ fn jit_emit_return(b: JitBuilder&, cur_pc: u32, ins: IrInstr) {
             x64_ret(c);
             return;
         }
-        x64_load_disp(c, true, RAX, R12, jit_reg_off(ins.r1));
+        if ret_gpr != RC_NO_PROTECT {
+            x64_mov_rr(c, true, RAX, ret_gpr);
+        } else {
+            x64_load_disp(c, true, RAX, R12, jit_reg_off(ins.r1));
+        }
         x64_cmp_rm_disp(c, true, RSP, RBX, CTX_SAVED_RSP);
         let slow = x64_jcc_rel32(c, CC_E);
         jit_add_pc_fixup(b, slow, JIT_FIXUP_SLOW_RET1);

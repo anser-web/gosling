@@ -346,11 +346,12 @@ fn inst_memory_copy(inst: Instance&, dst_m: u32, src_m: u32, dst: u32, src: u32,
     guard cnt > 0 else { return TrapCode.None; }
     let s = src as i64;
     let e = ((src as u64) + cnt) as i64;
+    guard s >= 0 && s <= e else { return TrapCode.MemoryOutOfBounds; }
     return match src_m {
-        0 => inst_memory_init(inst, dst_m, dst, inst.mem.bytes[s..e]),
-        1 => inst_memory_init(inst, dst_m, dst, inst.mem1.bytes[s..e]),
-        2 => inst_memory_init(inst, dst_m, dst, inst.mem2.bytes[s..e]),
-        3 => inst_memory_init(inst, dst_m, dst, inst.mem3.bytes[s..e]),
+        0 => if e <= inst.mem.bytes.len { inst_memory_init(inst, dst_m, dst, inst.mem.bytes[s..e]) } else { TrapCode.MemoryOutOfBounds },
+        1 => if e <= inst.mem1.bytes.len { inst_memory_init(inst, dst_m, dst, inst.mem1.bytes[s..e]) } else { TrapCode.MemoryOutOfBounds },
+        2 => if e <= inst.mem2.bytes.len { inst_memory_init(inst, dst_m, dst, inst.mem2.bytes[s..e]) } else { TrapCode.MemoryOutOfBounds },
+        3 => if e <= inst.mem3.bytes.len { inst_memory_init(inst, dst_m, dst, inst.mem3.bytes[s..e]) } else { TrapCode.MemoryOutOfBounds },
         _ => TrapCode.InvalidMemoryIndex,
     };
 }

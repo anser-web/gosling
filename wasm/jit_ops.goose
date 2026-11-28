@@ -411,7 +411,7 @@ fn jit_emit_i64_op(b: JitBuilder&, rc: RegCache&, const64: const u64[:], cur_pc:
             let rd = rc_alloc_gpr_dst(c, rc, ins.r0, p1);
             if rd != p1 { x64_mov_rr(c, true, rd, p1); }
             let ci: i64 = ins.imm;
-            if ci < const64.len {
+            if ci >= 0 && ci < const64.len {
                 x64_mov_ri64(c, RCX, const64[ci]);
             } else {
                 jit_load_const64(c, RCX, ins.imm);
@@ -422,7 +422,7 @@ fn jit_emit_i64_op(b: JitBuilder&, rc: RegCache&, const64: const u64[:], cur_pc:
             jit_emit_alu_rr(c, rc, true, 0x31, true, ins);
             let rd = rc_get_gpr(c, rc, ins.r0);
             let ci: i64 = ins.imm;
-            if ci < const64.len {
+            if ci >= 0 && ci < const64.len {
                 x64_mov_ri64(c, RCX, const64[ci]);
             } else {
                 jit_load_const64(c, RCX, ins.imm);

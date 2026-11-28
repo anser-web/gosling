@@ -186,6 +186,7 @@ fn mark_func_declared(mod: Module&, func_idx: u32) {
     if fi >= mod.func_declared.len {
         mod.func_declared.resize(fi + 1, false);
     }
+    guard fi >= 0 && fi < mod.func_declared.len else { return; }
     mod.func_declared[fi] = true;
 }
 
@@ -305,9 +306,10 @@ fn read_wasm_name(data: const u8[:], cursor: i64&) -> const u8[:], WasmError {
     let nlen, ok_l = decode_u32_leb(data, cursor);
     let p = cursor;
     let n = nlen as i64;
-    guard ok_l && p >= 0 && n <= data.len - p else { return "", WasmError.UnexpectedEof; }
-    let s = data[p..p + n];
-    cursor = p + n;
+    let end = p + n;
+    guard ok_l && p >= 0 && n >= 0 && p <= end && end <= data.len else { return "", WasmError.UnexpectedEof; }
+    let s = data[p..end];
+    cursor = end;
     guard core::validate_utf8(s) else { return "", WasmError.InvalidUtf8; }
     return s, WasmError.Ok;
 }

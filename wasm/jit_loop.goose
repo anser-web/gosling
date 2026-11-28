@@ -244,10 +244,10 @@ fn jit_try_plan_inner_loop(ir: const IrInstr[:], lbits: const u64[:], head_pc: i
     let max_pc = min(n - 1, head_pc + MAX_PROMOTE_LOOP_LEN);
     var tail_pc: i64 = -1;
     var pc = head_pc;
-    while pc <= max_pc {
+    while pc <= max_pc && pc < n {
         if pc > head_pc {
             let w = pc >> 6;
-            if w < lbits.len && (lbits[w] & ((1 as u64) << ((pc & 63) as! u64))) != 0 {
+            if w >= 0 && w < lbits.len && (lbits[w] & ((1 as u64) << ((pc & 63) as! u64))) != 0 {
                 break;
             }
         }
@@ -435,6 +435,7 @@ inline fn jit_mem_op_width(op: IrOp) -> u64 {
 
 inline fn jit_plan_has_pinned_gpr(plan: const JitLoopPlan&, vreg: u8) -> bool {
     let gn = min(plan.g_cnt, RC_GPR_COUNT);
+    guard gn >= 0 && gn <= plan.g_vreg.len else { return false; }
     for i in gn {
         if plan.g_vreg[i] == vreg { return true; }
     }
@@ -444,9 +445,12 @@ inline fn jit_plan_has_pinned_gpr(plan: const JitLoopPlan&, vreg: u8) -> bool {
 // Checks whether a small promoted counted loop can hoist all linear-memory bounds checks on its
 // induction variable into a dynamic preheader guard (`slow_loop` fallback preserves exact W3C semantics).
 fn jit_try_plan_mem_hoist(ir: const IrInstr[:], plan: JitLoopPlan&) {
-    guard plan.tail_pc > plan.head_pc && (plan.tail_pc - plan.head_pc) <= MAX_HOIST_LOOP_LEN else { return; }
-    guard plan.head_pc >= 0 && plan.tail_pc < ir.len else { return; }
-    let tail = ir[plan.tail_pc];
+    let head = plan.head_pc;
+    let tail_pc = plan.tail_pc;
+    guard tail_pc > head && (tail_pc - head) <= MAX_HOIST_LOOP_LEN else { return; }
+    guard head >= 0 && head <= tail_pc && tail_pc < ir.len else { return; }
+    let tail = ir[tail_pc];
+    let body = ir[head..tail_pc];
     var hk:     u8   = HOIST_NONE;
     var h_le:   bool = false;
     var h_idx:  u8   = 0;
@@ -494,7 +498,7 @@ fn jit_try_plan_mem_hoist(ir: const IrInstr[:], plan: JitLoopPlan&) {
             var cand_ptr:  u8  = 0;
             var cand_step: u8  = 0;
             var bump_cnt:  i64 = 0;
-            for &b_ins in ir[plan.head_pc..plan.tail_pc] {
+            for &b_ins in body {
                 if b_ins.op == IrOp.I32AddImm && b_ins.r0 == b_ins.r1 && b_ins.r0 != tail.r0
                     && b_ins.imm >= 1 && b_ins.imm <= 64
                 {
@@ -527,7 +531,7 @@ fn jit_try_plan_mem_hoist(ir: const IrInstr[:], plan: JitLoopPlan&) {
     var mem_cnt:   i64       = 0;
     var ptr_bumped = false;
     var ptr_wr_cnt: i64 = 0;
-    for &ins in ir[plan.head_pc..plan.tail_pc] {
+    for &ins in body {
         if jit_is_cond_branch_op(ins.op)
             || ins.op == IrOp.I32DivS || ins.op == IrOp.I32DivU || ins.op == IrOp.I32RemS || ins.op == IrOp.I32RemU
             || ins.op == IrOp.I64DivS || ins.op == IrOp.I64DivU || ins.op == IrOp.I64RemS || ins.op == IrOp.I64RemU
@@ -579,15 +583,19 @@ fn jit_try_plan_mem_hoist(ir: const IrInstr[:], plan: JitLoopPlan&) {
 fn jit_rearm_loop_rc(rc: RegCache&, plan: const JitLoopPlan&) {
     rc_clear_no_flush(rc);
     let gn = min(plan.g_cnt, RC_GPR_COUNT);
-    for i in gn {
-        rc_pin_gpr(rc, i, plan.g_vreg[i], plan.g_dirty[i]);
+    if gn >= 0 && gn <= plan.g_vreg.len {
+        for i in gn {
+            rc_pin_gpr(rc, i, plan.g_vreg[i], plan.g_dirty[i]);
+        }
     }
     if plan.pin_consts && gn < RC_GPR_COUNT {
         rc.consts_gpr = R11;
     }
     let xn = min(plan.x_cnt, RC_XMM_COUNT);
-    for i in xn {
-        rc_pin_xmm(rc, i, plan.x_vreg[i], plan.x_dirty[i], plan.x_is_f64[i]);
+    if xn >= 0 && xn <= plan.x_vreg.len {
+        for i in xn {
+            rc_pin_xmm(rc, i, plan.x_vreg[i], plan.x_dirty[i], plan.x_is_f64[i]);
+        }
     }
 }
 
@@ -705,21 +713,25 @@ fn jit_emit_hoist_guard(c: u8[>..]&, rc: const RegCache&, plan: const JitLoopPla
 // Emits cold entry pre-loads for pinned registers and records `plan.hot_off` for zero-reload back-edges.
 fn jit_emit_loop_preheader(c: u8[>..]&, rc: RegCache&, plan: JitLoopPlan&) {
     let gn = min(plan.g_cnt, RC_GPR_COUNT);
-    for i in gn {
-        let v = plan.g_vreg[i];
-        x64_load_disp(c, true, rc_gpr_phys(i), R12, rc_reg_off(v));
-        rc_pin_gpr(rc, i, v, plan.g_dirty[i]);
+    if gn >= 0 && gn <= plan.g_vreg.len {
+        for i in gn {
+            let v = plan.g_vreg[i];
+            x64_load_disp(c, true, rc_gpr_phys(i), R12, rc_reg_off(v));
+            rc_pin_gpr(rc, i, v, plan.g_dirty[i]);
+        }
     }
     if plan.pin_consts && gn < RC_GPR_COUNT {
         x64_load_disp(c, true, R11, RBX, CTX_CONSTS);
         rc.consts_gpr = R11;
     }
     let xn = min(plan.x_cnt, RC_XMM_COUNT);
-    for i in xn {
-        let v = plan.x_vreg[i];
-        let is_f64 = plan.x_is_f64[i];
-        x64_xmm_load_disp(c, is_f64, rc_xmm_phys(i), R12, rc_reg_off(v));
-        rc_pin_xmm(rc, i, v, plan.x_dirty[i], is_f64);
+    if xn >= 0 && xn <= plan.x_vreg.len {
+        for i in xn {
+            let v = plan.x_vreg[i];
+            let is_f64 = plan.x_is_f64[i];
+            x64_xmm_load_disp(c, is_f64, rc_xmm_phys(i), R12, rc_reg_off(v));
+            rc_pin_xmm(rc, i, v, plan.x_dirty[i], is_f64);
+        }
     }
     plan.hot_off = c.len;
 }
@@ -777,18 +789,22 @@ fn jit_emit_loop_bail_stubs(b: JitBuilder&, pc_offsets: u32[>..]&) {
     for &lb in b.loop_bails {
         patch_rel32(c, lb.disp_off, c.len);
         let gc = min(lb.g_cnt as i64, RC_GPR_COUNT);
-        for i in gc {
-            x64_store_disp(c, true, R12, rc_reg_off(lb.g_vreg[i]), rc_gpr_phys(lb.g_slot[i]));
+        if gc >= 0 && gc <= lb.g_vreg.len {
+            for i in gc {
+                x64_store_disp(c, true, R12, rc_reg_off(lb.g_vreg[i]), rc_gpr_phys(lb.g_slot[i]));
+            }
         }
         let xc = min(lb.x_cnt as i64, RC_XMM_COUNT);
-        for i in xc {
-            rc_store_xmm(c, lb.x_vreg[i], rc_xmm_phys(lb.x_slot[i]), (lb.x_is_f64_mask & rc_bit(i)) != 0);
+        if xc >= 0 && xc <= lb.x_vreg.len {
+            for i in xc {
+                rc_store_xmm(c, lb.x_vreg[i], rc_xmm_phys(lb.x_slot[i]), (lb.x_is_f64_mask & rc_bit(i)) != 0);
+            }
         }
         jit_emit_exit_now(b, lb.resume_pc, JIT_TRAP_FUEL, RUN_TRAP, true);
 
         // For `BrIf*` back-edges where `resume_pc == B` (and `B > L`), emit clean resume trampoline
         let rpc: i64 = lb.resume_pc;
-        if lb.need_res && rpc < pc_offsets.len {
+        if lb.need_res && rpc >= 0 && rpc < pc_offsets.len {
             pc_offsets[rpc] = c.len as! u32;
             jit_emit_fuel_jump(b, lb.cost, lb.resume_pc, lb.target_pc);
         }

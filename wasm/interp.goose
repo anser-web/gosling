@@ -553,7 +553,7 @@ fn run_ir_loop(
                         pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; }
                         return TrapCode.InvalidFunctionIndex, RUN_TRAP;
                     }
-                    let callee = funcs[fi];
+                    let callee .= funcs[fi];
                     let r0_i: i64 = ins.r0;
                     let new_fp = cur_fp + r0_i;
                     guard new_fp >= 0 && new_fp <= regs.len - MAX_FRAME_SLOTS else {
@@ -626,12 +626,13 @@ fn run_ir_loop(
                     }
                     let cf = frames[lcsp];
                     let prev_fp: i64 = cf.prev_fp;
-                    guard prev_fp >= 0 && prev_fp <= regs.len - MAX_FRAME_SLOTS else {
+                    let rs:      i64 = cf.ret_slot;
+                    let dst = prev_fp + rs;
+                    guard dst >= 0 && dst < regs.len else {
                         pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; }
                         return TrapCode.ValueStackExhausted, RUN_TRAP;
                     }
-                    let pfregs = regs[prev_fp..prev_fp + MAX_FRAME_SLOTS];
-                    pfregs[cf.ret_slot] = rv;
+                    regs[dst] = rv;
                     lfp = prev_fp;
                     lpc = cf.return_pc;
                     break;
@@ -656,12 +657,13 @@ fn run_ir_loop(
                     }
                     let cf = frames[lcsp];
                     let prev_fp: i64 = cf.prev_fp;
-                    guard prev_fp >= 0 && prev_fp <= regs.len - MAX_FRAME_SLOTS else {
+                    let rs:      i64 = cf.ret_slot;
+                    let dst = prev_fp + rs;
+                    guard dst >= 0 && dst < regs.len else {
                         pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; }
                         return TrapCode.ValueStackExhausted, RUN_TRAP;
                     }
-                    let pfregs = regs[prev_fp..prev_fp + MAX_FRAME_SLOTS];
-                    pfregs[cf.ret_slot] = rv;
+                    regs[dst] = rv;
                     lfp = prev_fp;
                     lpc = cf.return_pc;
                     break;
