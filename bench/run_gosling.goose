@@ -15,7 +15,10 @@ fn sort_u64(arr: u64[:]) {
             arr[j + 1] = arr[j];
             j -= 1;
         }
-        arr[j + 1] = key;
+        let pos = j + 1;
+        if pos >= 0 && pos < arr.len {
+            arr[pos] = key;
+        }
         i += 1;
     }
 }
@@ -78,12 +81,15 @@ fn bench_call(
             print("ERROR ", label, " trap=", gosling::trap_code_name(trap), "\n");
             return;
         }
-        last_res = gosling::as_i32(res[0]);
+        if res.len > 0 { last_res = gosling::as_i32(res[0]); }
         let dt = if t1 > t0 { (t1 - t0) as u64 } else { 0 };
-        times[times_len] = dt;
-        times_len += 1;
+        if times_len >= 0 && times_len < times.len {
+            times[times_len] = dt;
+            times_len += 1;
+        }
     }
 
+    guard times_len > 0 && times_len <= times.len else { return; }
     sort_u64(times[0..times_len]);
     let med_ns = times[times_len / 2];
     let min_ns = times[0];
@@ -121,7 +127,7 @@ fn bench_cold_start(
         }
         let res, trap = dispatch_call(inst, mod, jit, use_jit, "fib_rec", args[..]);
         guard trap == gosling::TrapCode.None else { return; }
-        last_res = gosling::as_i32(res[0]);
+        if res.len > 0 { last_res = gosling::as_i32(res[0]); }
     }
 
     let t0 = clock_ns();
@@ -130,7 +136,7 @@ fn bench_cold_start(
         if use_jit { let _ = gosling::jit_compile_module(jit, mod); }
         let _ = gosling::instantiate(inst, mod, lim);
         let res, _ = dispatch_call(inst, mod, jit, use_jit, "fib_rec", args[..]);
-        last_res = gosling::as_i32(res[0]);
+        if res.len > 0 { last_res = gosling::as_i32(res[0]); }
     }
     let t1 = clock_ns();
     let total_ns = if t1 > t0 { (t1 - t0) as u64 } else { 0 };

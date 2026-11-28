@@ -42,7 +42,7 @@ fn copy_memory_state(dst: Memory&, src: const Memory&) {
     dst.byte_length = src.byte_length;
     let n = src.bytes.len;
     if dst.bytes.len != n { dst.bytes.resize(n, 0); }
-    if n > 0 { dst.bytes[0..n].move_from(src.bytes[0..n]); }
+    if n > 0 && n <= dst.bytes.len && n <= src.bytes.len { dst.bytes[0..n].move_from(src.bytes[0..n]); }
 }
 
 fn copy_table_state(dst: Table&, src: const Table&) {
@@ -53,19 +53,19 @@ fn copy_table_state(dst: Table&, src: const Table&) {
     dst.hard_max = src.hard_max;
     let n = src.elements.len;
     if dst.elements.len != n { dst.elements.resize(n, TABLE_UNINITIALIZED); }
-    if n > 0 { dst.elements[0..n].move_from(src.elements[0..n]); }
+    if n > 0 && n <= dst.elements.len && n <= src.elements.len { dst.elements[0..n].move_from(src.elements[0..n]); }
 }
 
 fn copy_u64_arena(dst: u64[>..]&, src: const u64[:]) {
     let n = src.len;
     if dst.len != n { dst.resize(n, 0); }
-    if n > 0 { dst[0..n].move_from(src[0..n]); }
+    if n > 0 && n <= dst.len && n <= src.len { dst[0..n].move_from(src[0..n]); }
 }
 
 fn copy_bool_arena(dst: bool[>..]&, src: const bool[:]) {
     let n = src.len;
     if dst.len != n { dst.resize(n, false); }
-    if n > 0 { dst[0..n].move_from(src[0..n]); }
+    if n > 0 && n <= dst.len && n <= src.len { dst[0..n].move_from(src[0..n]); }
 }
 
 fn copy_vfs_state(dst: WasiVfs&, src: const WasiVfs&) {
@@ -77,7 +77,7 @@ fn copy_vfs_state(dst: WasiVfs&, src: const WasiVfs&) {
     dst.open_fds = src.open_fds;
     let n = src.data.len;
     if dst.data.len != n { dst.data.resize(n, 0); }
-    if n > 0 { dst.data[0..n].move_from(src.data[0..n]); }
+    if n > 0 && n <= dst.data.len && n <= src.data.len { dst.data[0..n].move_from(src.data[0..n]); }
 }
 
 // Captures a deterministic snapshot of `inst` into `snap`, reusing `snap`'s arenas in place.

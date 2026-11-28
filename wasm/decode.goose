@@ -566,7 +566,7 @@ fn decode_module(
 
         let sec_size, ok_sz = decode_u32_leb(raw, cursor);
         let sec_abs_off = cursor;
-        let sec_end = sec_abs_off + (sec_size as i64);
+        let sec_end = sec_abs_off + sec_size;
         guard ok_sz && sec_abs_off >= 0 && sec_abs_off <= sec_end && sec_end <= raw.len else {
             return if ok_sz { WasmError.UnexpectedEof } else { WasmError.InvalidLeb128 };
         }

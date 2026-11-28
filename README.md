@@ -30,7 +30,7 @@ in Goose `root struct` data-stack arenas bounded by explicit `SandboxLimits`.
 | Validator and IR compiler (`wasm/validate.goose`, `wasm/ir_builder.goose`, `wasm/compile_ctrl.goose`, `wasm/compile_numeric.goose`, `wasm/compile_ops.goose`, `wasm/compile_simd.goose`) | Single-pass W3C Section 3 type-checking validator (including polymorphic unreachable stacks) lowering bytecode into 8-byte register IR (`wasm/ir.goose`) with branch fusion, tail calls, multi-memory, 128-bit SIMD, wide arithmetic, and extended-frame (>192 locals) support. |
 | Multi-memory & tables (`wasm/memory.goose`, `wasm/table.goose`, `wasm/state.goose`) | Up to four page-bounded linear memories (`mem0..mem3`, bit 6 `0x40` memarg, `memory.copy/fill/init`), up to four `funcref`/`externref` tables, and a generational host `ExternRefTable`. |
 | Sans-IO register VM (`wasm/interp.goose`, `wasm/exec.goose`, `wasm/interp_cold.goose`, `wasm/simd_exec.goose`) | Hot 8-byte register-IR loop plus resumable `ExecState` / `step()` API yielding `HostCall`, `OutOfFuel`, and `MemoryGrow` events, supporting custom imports, cooperative fuel slicing, and re-entrant `Wasm -> Host -> Wasm` calls. |
-| Baseline x86-64 JIT (`wasm/jit_x64.goose`, `wasm/jit_regcache.goose`, `wasm/jit_loop.goose`, `wasm/jit_emit.goose`, `wasm/jit_ops.goose`, `wasm/jit_branch.goose`, `wasm/jit.goose`, `shim/jit.c`) | Opt-in strict W^X (`RW -> RX`) x86-64 SSE2 compiler with native RSB `call`/`ret`, 6-GPR + 6-XMM basic-block register caching, and single-entry inner-loop promotion (`jit_compile_module`, `jit_step`, `jit_call`) with full Sans-IO and bit-exact interpreter parity. |
+| Baseline x86-64 JIT (`wasm/jit_x64.goose`, `wasm/jit_regcache.goose`, `wasm/jit_loop.goose`, `wasm/jit_emit.goose`, `wasm/jit_ops.goose`, `wasm/jit_branch.goose`, `wasm/jit.goose`, `shim/jit.c`) | Opt-in strict W^X (`RW -> RX`) x86-64 SSE2 compiler with native RSB `call`/`ret`, 6-GPR + 8-XMM bitmask register caching, inner-loop promotion, preheader bounds hoisting, and out-of-line loop exit stubs (`jit_compile_module`, `jit_step`, `jit_call`) with full Sans-IO and bit-exact interpreter parity. |
 | Host embedding & snapshots (`wasm/host.goose`, `wasm/snapshot.goose`, `wasm/instance.goose`) | Pre-resolved O(1) `HostRouter` / `HostBindingTable` dispatch, `checkfree` guest memory helpers, and O(1)-amortized `InstanceSnapshot` (`snapshot_instance`, `restore_instance`, `fork_instance`) for fast serverless/edge request resets. |
 | WASI Preview 1 & Sans-IO VFS (`wasm/wasi.goose`, `wasm/vfs.goose`) | Sandboxed stdio, clocks, OS CSPRNG `random_get` (plus deterministic WyRand), args/env, `proc_exit`, plus an in-memory 11-syscall Sans-IO virtual filesystem (`WasiVfs`) with path-traversal and byte-quota enforcement. |
 | CLI & real-world demos (`examples/gosling_cli.goose`, `examples/proxy_wasm_edge.goose`) | Standalone `gosling` CLI (`inspect` / `run --jit --fuel --dir`) and a zero-alloc-per-request Proxy-Wasm HTTP edge filter running real `clang -O2` and `rustc wasm32-wasip1` `.wasm` workloads. |
@@ -84,6 +84,28 @@ goose build -O2 -o gosling_cli examples/gosling_cli.goose
 ./gosling_cli inspect examples/workloads/wasi_cli.wasm
 ./gosling_cli run examples/workloads/wasi_cli.wasm --jit --fuel 2000000 -- --mode=edge
 ```
+
+## Benchmarks
+
+Median execution latency on Windows x86-64 (`python bench/run_all.py --with-bun`,
+identical checksums verified across all runtimes, 522 KB `gosling` binary, 0
+kept compile-time BCE checks across all 47 library files):
+
+| Runtime | `fib_rec` | `sieve` | `mandelbrot` | `arx_mem` | `cold_start` | Peak RSS | Binary |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `gosling` (interp) | 10.18 ms | 1.22 ms | 4.15 ms | 2.64 ms | **36.4 us** | 6.1 MB | 522 KB |
+| `gosling-fuel` | 9.50 ms | 836.8 us | 3.86 ms | 2.49 ms | **35.0 us** | 6.1 MB | 522 KB |
+| `gosling-jit` | 1.56 ms | 131.8 us | 991.7 us | 306.6 us | **53.4 us** | 6.2 MB | 522 KB |
+| `gosling-jit-fl` | **1.26 ms** | **97.0 us** | 948.1 us | **304.2 us** | 57.2 us | 6.2 MB | 522 KB |
+| `wasm3` | 9.98 ms | 972.0 us | 4.02 ms | 2.28 ms | 391.8 us | 7.0 MB | 471 KB |
+| `wasm3-gas` | 12.60 ms | 1.42 ms | 5.02 ms | 2.45 ms | 398.7 us | 7.0 MB | 471 KB |
+| `wamr-fast` | 9.89 ms | 1.04 ms | 5.29 ms | 3.00 ms | 71.4 us | 5.0 MB | 499 KB |
+| `wazero-interp` | 91.54 ms | 15.56 ms | 70.28 ms | 35.23 ms | 610.4 us | 17.5 MB | 7.4 MB |
+| `wazero-jit` | 1.57 ms | <0.5 ms* | 1.08 ms | 518.9 us | 894.5 us | 17.3 MB | 7.4 MB |
+| `bun-jsc-jit` | 1.32 ms | 117.2 us | 922.7 us | 321.8 us | 398.5 us | 27.1 MB | n/a |
+
+\* `wazero-jit` reports `0.0 us` on `sieve` because Go's Windows timer tick is
+coarser than the run duration.
 
 ## Running tests, W3C spec suite, fuzzing, and benchmarks
 

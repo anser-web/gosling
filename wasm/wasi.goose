@@ -153,12 +153,16 @@ fn wasi_fd_fdstat_get(mem: Memory&, fd: i32, stat_ptr: i32) -> i32 {
     guard check_bounds(mem, p, 24) else { return WASI_ERRNO_FAULT; }
 
     let base = p as i64;
-    for i in 24 {
-        mem.bytes[base + i] = 0;
+    let end = base + 24;
+    guard base >= 0 && base <= end && end <= mem.bytes.len else { return WASI_ERRNO_FAULT; }
+    let dst = mem.bytes[base..end];
+    guard dst.len == 24 else { return WASI_ERRNO_FAULT; }
+    for &b in dst {
+        b = 0;
     }
 
     let rights_base = if fd == 0 { WASI_RIGHT_FD_READ } else { WASI_RIGHT_FD_WRITE };
-    mem.bytes[base] = WASI_FILETYPE_CHARACTER_DEVICE;
+    dst[0] = WASI_FILETYPE_CHARACTER_DEVICE;
     let _ = store_u16_le(mem, p + 2, 0);
     let _ = store_u64_le(mem, p + 8, rights_base);
     let _ = store_u64_le(mem, p + 16, 0);
@@ -204,10 +208,14 @@ fn wasi_fd_read(
         let to_read = min(len_bytes, avail);
         if to_read > 0 {
             let src_start = ctx.stdin_cursor as i64;
+            let src_end = src_start + to_read;
             let dst_start = dst_addr as i64;
-            for i in to_read as i64 {
-                mem.bytes[dst_start + i] = ctx.stdin_buf[src_start + i];
+            let dst_end = dst_start + to_read;
+            guard src_start >= 0 && src_start <= src_end && src_end <= ctx.stdin_buf.len
+                && dst_start >= 0 && dst_start <= dst_end && dst_end <= mem.bytes.len else {
+                return WASI_ERRNO_FAULT;
             }
+            mem.bytes[dst_start..dst_end].move_from(ctx.stdin_buf[src_start..src_end]);
             ctx.stdin_cursor += to_read;
             total_read += to_read;
         }
@@ -260,17 +268,18 @@ fn wasi_fd_write(
 
         let src_i = src_addr as i64;
         let cnt_i = cnt as i64;
-        guard src_i >= 0 && cnt_i >= 0 && src_i <= mem.bytes.len - cnt_i else { return WASI_ERRNO_FAULT; }
-        let slice = mem.bytes[src_i..src_i + cnt_i];
+        let src_e = src_i + cnt_i;
+        guard src_i >= 0 && cnt_i >= 0 && src_i <= src_e && src_e <= mem.bytes.len else { return WASI_ERRNO_FAULT; }
+        let slice = mem.bytes[src_i..src_e];
         if ctx.capture_output {
             if fd == 1 {
                 let space = ctx.captured_stdout.cap - ctx.captured_stdout.len;
                 let n_copy = min(slice.len, space);
-                if n_copy > 0 { ctx.captured_stdout.append(slice[..n_copy]); }
+                if n_copy > 0 && n_copy <= slice.len { ctx.captured_stdout.append(slice[0..n_copy]); }
             } else {
                 let space = ctx.captured_stderr.cap - ctx.captured_stderr.len;
                 let n_copy = min(slice.len, space);
-                if n_copy > 0 { ctx.captured_stderr.append(slice[..n_copy]); }
+                if n_copy > 0 && n_copy <= slice.len { ctx.captured_stderr.append(slice[0..n_copy]); }
             }
         } else {
             print(slice);
@@ -333,14 +342,16 @@ fn wasi_random_get(ctx: WasiContext&, mem: Memory&, buf_ptr: i32, buf_len: i32) 
 
     let base = addr as i64;
     let n = count as i64;
+    let end = base + n;
+    guard base >= 0 && base <= end && end <= mem.bytes.len else { return WASI_ERRNO_FAULT; }
     if ctx.deterministic_rng {
-        for i in n {
-            mem.bytes[base + i] = (core::next_u32(ctx.rng) & 0xFF) as! u8;
+        for &b in mem.bytes[base..end] {
+            b = (core::next_u32(ctx.rng) & 0xFF) as! u8;
         }
         return WASI_ERRNO_SUCCESS;
     }
 
-    let rc = native_os_random(mem.bytes[base..base + n]);
+    let rc = native_os_random(mem.bytes[base..end]);
     guard rc == 0 else { return WASI_ERRNO_IO; }
     return WASI_ERRNO_SUCCESS;
 }
@@ -357,8 +368,10 @@ fn wasi_write_str_table(
     guard check_bounds(mem, data_addr, buf.len as u64) else { return WASI_ERRNO_FAULT; }
 
     let dst_base = data_addr as i64;
-    for i in buf.len {
-        mem.bytes[dst_base + i] = buf[i];
+    let dst_end = dst_base + buf.len;
+    guard dst_base >= 0 && dst_base <= dst_end && dst_end <= mem.bytes.len else { return WASI_ERRNO_FAULT; }
+    if buf.len > 0 {
+        mem.bytes[dst_base..dst_end].move_from(buf);
     }
 
     var written: u32 = 0;

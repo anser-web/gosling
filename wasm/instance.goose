@@ -244,7 +244,8 @@ fn begin_export_call(
     guard dst_regs.len == args.len else { return FuncType { .. }, TrapCode.ValueStackExhausted; }
     for i in args.len {
         dst_regs[i] = args[i].bits;
-        if mod.uses_v128 && base_fp + i < inst.v128_hi.len { inst.v128_hi[base_fp + i] = args[i].bits_hi; }
+        let hi_idx = base_fp + i;
+        if mod.uses_v128 && hi_idx >= 0 && hi_idx < inst.v128_hi.len { inst.v128_hi[hi_idx] = args[i].bits_hi; }
     }
     let tr_b = begin_call(inst, mod, exp.index, exec, base_fp, base_csp, intercept_grow);
     return ft, tr_b;
@@ -275,8 +276,9 @@ fn finish_export_call(
     }
     for i in return_arity {
         let vt = rvals[i];
-        let hi = if vt == ValType.V128 && mod.uses_v128 && base_fp + i < inst.v128_hi.len {
-            inst.v128_hi[base_fp + i]
+        let hi_idx = base_fp + i;
+        let hi = if vt == ValType.V128 && mod.uses_v128 && hi_idx >= 0 && hi_idx < inst.v128_hi.len {
+            inst.v128_hi[hi_idx]
         } else {
             0
         };
@@ -322,9 +324,10 @@ fn call(
 fn get_export_global(inst: const Instance&, mod: const Module&, export_name: const u8[:]) -> Val, bool {
     let exp, ok = find_export(mod, export_name);
     guard ok && exp.kind == ExternalKind.Global else { return Val { .. }, false; }
-    guard exp.index < inst.globals.len && exp.index < mod.globals.len else { return Val { .. }, false; }
-    let vt = mod.globals[exp.index as i64].global_type.val_type;
-    return Val { kind: vt, bits: inst.globals[exp.index as i64], bits_hi: 0 }, true;
+    let gi: i64 = exp.index;
+    guard gi >= 0 && gi < inst.globals.len && gi < mod.globals.len else { return Val { .. }, false; }
+    let vt = mod.globals[gi].global_type.val_type;
+    return Val { kind: vt, bits: inst.globals[gi], bits_hi: 0 }, true;
 }
 
 // Returns a bounds-checked read-only slice of linear memory 0.

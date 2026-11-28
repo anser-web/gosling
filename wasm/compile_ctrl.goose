@@ -323,7 +323,7 @@ fn compile_br_table(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -
 
     let idx_v, ok_iv = pop_typed(st, ValType.I32);
     guard ok_iv else { return WasmError.TypeValidationFailed; }
-    let def_ti = ctrl_top - 1 - (def_d as i64);
+    let def_ti = ctrl_top - 1 - def_d;
     guard def_ti >= 0 && def_ti < st.ctrl.len else { return WasmError.ValidationFailed; }
     let def_tf = st.ctrl[def_ti];
     let def_arity = ctrl_branch_arity(def_tf);
@@ -331,7 +331,7 @@ fn compile_br_table(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -
     var scan_ip = depths_ip;
     for _ in depths_len {
         let d, _ = decode_u32_leb(code, scan_ip);
-        let ti = ctrl_top - 1 - (d as i64);
+        let ti = ctrl_top - 1 - d;
         guard ti >= 0 && ti < st.ctrl.len else { return WasmError.ValidationFailed; }
         let tf = st.ctrl[ti];
         guard ctrl_branch_arity(tf) == def_arity else { return WasmError.TypeValidationFailed; }

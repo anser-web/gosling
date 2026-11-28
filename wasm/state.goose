@@ -319,11 +319,12 @@ fn inst_memory_slice(inst: const Instance&, mem_idx: u32, off: u32, cnt: u32) ->
     guard inst_memory_check_bounds(inst, mem_idx, a, c) else { return "", false; }
     let s = a as i64;
     let e = (a + c) as i64;
+    guard s >= 0 && s <= e else { return "", false; }
     match mem_idx {
-        0 => { return inst.mem.bytes[s..e], true; },
-        1 => { return inst.mem1.bytes[s..e], true; },
-        2 => { return inst.mem2.bytes[s..e], true; },
-        3 => { return inst.mem3.bytes[s..e], true; },
+        0 => { if e <= inst.mem.bytes.len { return inst.mem.bytes[s..e], true; } return "", false; },
+        1 => { if e <= inst.mem1.bytes.len { return inst.mem1.bytes[s..e], true; } return "", false; },
+        2 => { if e <= inst.mem2.bytes.len { return inst.mem2.bytes[s..e], true; } return "", false; },
+        3 => { if e <= inst.mem3.bytes.len { return inst.mem3.bytes[s..e], true; } return "", false; },
         _ => { return "", false; },
     }
 }
