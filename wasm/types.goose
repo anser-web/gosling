@@ -18,7 +18,12 @@ enum ValType {
     V128,
     FuncRef,
     ExternRef,
+    ExnRef,
     EmptyBlock,
+}
+
+inline fn is_ref_type(vt: ValType) -> bool {
+    return vt == ValType.FuncRef || vt == ValType.ExternRef || vt == ValType.ExnRef;
 }
 
 fn parse_val_type(byte_val: u8) -> ValType, bool {
@@ -30,6 +35,7 @@ fn parse_val_type(byte_val: u8) -> ValType, bool {
         0x7B => { return ValType.V128, true; },
         0x70 => { return ValType.FuncRef, true; },
         0x6F => { return ValType.ExternRef, true; },
+        0x69 => { return ValType.ExnRef, true; },
         0x40 => { return ValType.EmptyBlock, true; },
         _ => { return ValType.EmptyBlock, false; },
     }
@@ -57,9 +63,12 @@ struct SandboxLimits {
 }
 
 struct Limits {
-    min:     u32  = 0,
-    max:     u32  = 0,
-    has_max: bool = false,
+    min:      u32  = 0,
+    max:      u32  = 0,
+    min64:    u64  = 0,
+    max64:    u64  = 0,
+    has_max:  bool = false,
+    is_mem64: bool = false,
 }
 
 struct MemoryType {
@@ -243,6 +252,8 @@ enum TrapCode {
     HostTrap,
     UnknownImport,
     IncompatibleImportType,
+    UncaughtException,
+    NullReference,
 }
 
 fn trap_code_name(t: TrapCode) -> const u8[:] {
@@ -274,6 +285,8 @@ fn trap_code_name(t: TrapCode) -> const u8[:] {
         HostTrap => "host trap",
         UnknownImport => "unknown import",
         IncompatibleImportType => "incompatible import type",
+        UncaughtException => "uncaught exception",
+        NullReference => "null reference",
     };
 }
 

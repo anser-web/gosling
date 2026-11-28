@@ -399,6 +399,235 @@ fn compile_br_table(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -
     return WasmError.Ok;
 }
 
+// Lowers Wasm 3.0 `br_on_null` / `br_on_non_null` using `RefIsNull` + conditional branch.
+fn compile_br_on_null(mod: Module&, st: CompState&, depth: u32, on_non_null: bool) -> WasmError {
+    let ctrl_top = st.ctrl.len;
+    let d_i: i64 = depth;
+    let t_idx = ctrl_top - 1 - d_i;
+    guard d_i >= 0 && d_i < ctrl_top && t_idx >= 0 && t_idx < st.ctrl.len else { return WasmError.ValidationFailed; }
+    let tf = st.ctrl[t_idx];
+    let arity = ctrl_branch_arity(tf);
+    let fuel = ir_fuel_byte(st.block_ops);
+
+    let ref_v, ok_r = pop_any(st);
+    guard ok_r && (ref_v.poly || is_ref_type(ref_v.vt)) else { return WasmError.TypeValidationFailed; }
+
+    if on_non_null {
+        guard arity >= 1 else { return WasmError.TypeValidationFailed; }
+        let top_vt = ctrl_branch_vt(mod, tf, arity - 1);
+        guard is_ref_type(top_vt) && (ref_v.poly || ref_v.vt == top_vt) else {
+            return WasmError.TypeValidationFailed;
+        }
+        guard push_vslot(st, VSlot { kind: ref_v.kind, vt: top_vt, poly: false, reg: ref_v.reg, bits: ref_v.bits }) else {
+            return WasmError.ValidationFailed;
+        }
+        guard validate_ctrl_types(mod, st, tf, true, false) else { return WasmError.TypeValidationFailed; }
+        if !cur_dead(st) {
+            st.block_ops = 0;
+            let top_i = st.vstack.len - 1;
+            guard top_i >= 0 && top_i < st.vstack.len else { return WasmError.ValidationFailed; }
+            let r_ref = ensure_in_reg(mod.ir, mod.const64, st, st.vstack[top_i], top_i);
+            let r_cond = home_slot(st, st.vstack.len);
+            touch_reg(st, r_cond);
+            let _ = emit_ir(mod.ir, st, IrInstr { op: IrOp.RefIsNull, r0: r_cond, r1: r_ref, .. });
+            let skip_idx = emit_ir(mod.ir, st, IrInstr { op: IrOp.BrIf, r0: fuel, r1: r_cond, imm: 0, .. });
+            if tf.kind == CTRL_KIND_FUNC {
+                guard emit_return_epilogue(mod.ir, mod.const64, st, arity, 1) else { return WasmError.ValidationFailed; }
+            } else {
+                guard materialize_range_to_base(mod.ir, mod.const64, st, tf.base_depth, arity) else {
+                    return WasmError.ValidationFailed;
+                }
+                if tf.kind == CTRL_KIND_LOOP {
+                    let _ = emit_ir(mod.ir, st, IrInstr { op: IrOp.Br, r0: 1, imm: tf.start_pc, .. });
+                } else {
+                    let br_i = emit_ir(mod.ir, st, IrInstr { op: IrOp.Br, r0: 1, imm: 0, .. });
+                    guard add_fixup(mod, st, br_i, t_idx) else { return WasmError.ValidationFailed; }
+                }
+            }
+            if skip_idx >= 0 && skip_idx < mod.ir.len { mod.ir[skip_idx].imm = mod.ir.len as! u32; }
+            let _, _ = pop_any(st);
+        } else {
+            for _ in arity { let _, _ = pop_any(st); }
+            for k in arity - 1 {
+                guard push_vslot(st, VSlot { kind: VK_TEMP, vt: ctrl_branch_vt(mod, tf, k), .. }) else {
+                    return WasmError.ValidationFailed;
+                }
+            }
+        }
+        return WasmError.Ok;
+    }
+
+    guard validate_ctrl_types(mod, st, tf, true, false) else { return WasmError.TypeValidationFailed; }
+    if !cur_dead(st) {
+        st.block_ops = 0;
+        let ref_depth = st.vstack.len;
+        let r_ref = ensure_in_reg(mod.ir, mod.const64, st, ref_v, ref_depth);
+        let r_cond = home_slot(st, ref_depth + 1);
+        touch_reg(st, r_cond);
+        let _ = emit_ir(mod.ir, st, IrInstr { op: IrOp.RefIsNull, r0: r_cond, r1: r_ref, .. });
+        let skip_idx = emit_ir(mod.ir, st, IrInstr { op: IrOp.BrIfZero, r0: fuel, r1: r_cond, imm: 0, .. });
+        if tf.kind == CTRL_KIND_FUNC {
+            guard emit_return_epilogue(mod.ir, mod.const64, st, arity, 1) else { return WasmError.ValidationFailed; }
+        } else {
+            if arity > 0 {
+                guard materialize_range_to_base(mod.ir, mod.const64, st, tf.base_depth, arity) else {
+                    return WasmError.ValidationFailed;
+                }
+            }
+            if tf.kind == CTRL_KIND_LOOP {
+                let _ = emit_ir(mod.ir, st, IrInstr { op: IrOp.Br, r0: 1, imm: tf.start_pc, .. });
+            } else {
+                let br_i = emit_ir(mod.ir, st, IrInstr { op: IrOp.Br, r0: 1, imm: 0, .. });
+                guard add_fixup(mod, st, br_i, t_idx) else { return WasmError.ValidationFailed; }
+            }
+        }
+        if skip_idx >= 0 && skip_idx < mod.ir.len { mod.ir[skip_idx].imm = mod.ir.len as! u32; }
+        guard push_vslot(st, VSlot { kind: VK_TEMP, vt: ref_v.vt, poly: ref_v.poly, reg: r_ref, .. }) else {
+            return WasmError.ValidationFailed;
+        }
+        return WasmError.Ok;
+    }
+    for _ in arity { let _, _ = pop_any(st); }
+    for k in arity {
+        guard push_vslot(st, VSlot { kind: VK_TEMP, vt: ctrl_branch_vt(mod, tf, k), .. }) else {
+            return WasmError.ValidationFailed;
+        }
+    }
+    guard push_vslot(st, VSlot { kind: VK_TEMP, vt: ref_v.vt, poly: ref_v.poly, .. }) else {
+        return WasmError.ValidationFailed;
+    }
+    return WasmError.Ok;
+}
+
+// Lowers Wasm 3.0 `try_table` (`0x1F`): validates catch clauses against enclosing labels and
+// records zero-cost static `ExnHandler` intervals spanning `[body_start_pc, body_end_pc)`.
+fn compile_try_table(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> WasmError {
+    var next_ctrl = CompCtrl { .. };
+    guard parse_block_ctrl(mod, code, ip, next_ctrl) && st.ctrl.len < mod.limits.max_control_depth else {
+        return WasmError.ValidationFailed;
+    }
+    let catch_cnt, ok_cc = decode_u32_leb(code, ip);
+    guard ok_cc && catch_cnt <= 256 else { return WasmError.ValidationFailed; }
+
+    let dead = cur_dead(st);
+    let h_start = mod.exn_handlers.len as! u32;
+    let ctrl_top = st.ctrl.len;
+    for _ in catch_cnt as i64 {
+        let p = ip;
+        guard p >= 0 && p < code.len else { return WasmError.ValidationFailed; }
+        let kind = code[p];
+        ip = p + 1;
+        guard kind <= CATCH_ALL_REF else { return WasmError.ValidationFailed; }
+        var tag_idx:     u32 = 0;
+        var param_cnt:   u16 = 0;
+        var param_start: u32 = 0;
+        if kind == CATCH_TAG || kind == CATCH_TAG_REF {
+            let tg, ok_t = decode_u32_leb(code, ip);
+            let tgi: i64 = tg;
+            guard ok_t && tgi >= 0 && tgi < mod.tags.len else { return WasmError.ValidationFailed; }
+            let ti: i64 = mod.tags[tgi].type_idx;
+            guard ti >= 0 && ti < mod.types.len else { return WasmError.ValidationFailed; }
+            tag_idx = tg;
+            param_cnt = mod.types[ti].param_len;
+            param_start = mod.types[ti].param_start;
+        }
+        let depth, ok_d = decode_u32_leb(code, ip);
+        let d_i: i64 = depth;
+        let t_idx = ctrl_top - 1 - d_i;
+        guard ok_d && d_i >= 0 && d_i < ctrl_top && t_idx >= 0 && t_idx < st.ctrl.len else {
+            return WasmError.ValidationFailed;
+        }
+        let tf = st.ctrl[t_idx];
+        let want_ref: i64 = if kind == CATCH_TAG_REF || kind == CATCH_ALL_REF { 1 } else { 0 };
+        let pc_i:     i64 = param_cnt;
+        let ps_i:     i64 = param_start;
+        let expect_arity = pc_i + want_ref;
+        guard ctrl_branch_arity(tf) == expect_arity else { return WasmError.TypeValidationFailed; }
+        for j in pc_i {
+            let p_i = ps_i + j;
+            guard p_i >= 0 && p_i < mod.type_vals.len && mod.type_vals[p_i] == ctrl_branch_vt(mod, tf, j) else {
+                return WasmError.TypeValidationFailed;
+            }
+        }
+        if want_ref == 1 {
+            guard ctrl_branch_vt(mod, tf, pc_i) == ValType.ExnRef else {
+                return WasmError.TypeValidationFailed;
+            }
+        }
+        if !dead {
+            let dst_slot = home_slot(st, tf.base_depth);
+            let bd_i: i64 = tf.base_depth;
+            for k in expect_arity { touch_reg(st, home_slot(st, bd_i + k)); }
+            let h_idx = mod.exn_handlers.len;
+            let tgt_pc = if tf.kind == CTRL_KIND_LOOP { tf.start_pc } else { 0 };
+            mod.exn_handlers.push(ExnHandler {
+                start_pc:    0,
+                end_pc:      0,
+                target_pc:   tgt_pc,
+                tag_idx:     tag_idx,
+                dst_slot:    dst_slot,
+                kind:        kind,
+                param_count: param_cnt,
+                depth:       ctrl_top as! u16,
+            });
+            if tf.kind != CTRL_KIND_LOOP {
+                guard add_catch_fixup(mod, st, h_idx, t_idx) else { return WasmError.ValidationFailed; }
+            }
+        }
+    }
+    let h_end = mod.exn_handlers.len as! u32;
+
+    let pa_i: i64 = next_ctrl.params_arity;
+    let unreach = cur_unreach(st);
+    var base_d: i64 = st.vstack.len;
+    if !unreach {
+        guard st.vstack.len >= cur_base_depth(st) + pa_i else { return WasmError.TypeValidationFailed; }
+        base_d = st.vstack.len - pa_i;
+        for j in pa_i {
+            let vj = base_d + j;
+            guard vj >= 0 && vj < st.vstack.len else { return WasmError.TypeValidationFailed; }
+            let v = st.vstack[vj];
+            if !v.poly && v.vt != ctrl_param_vt(mod, next_ctrl, j) { return WasmError.TypeValidationFailed; }
+        }
+        if !dead {
+            let _ = preserve_all_locals(mod.ir, mod.const64, st, st.vstack.len);
+            if pa_i > 0 {
+                guard materialize_range_to_base(mod.ir, mod.const64, st, base_d, pa_i) else {
+                    return WasmError.ValidationFailed;
+                }
+            }
+        }
+    } else {
+        for k in pa_i {
+            let _, ok_p = pop_typed(st, ctrl_param_vt(mod, next_ctrl, pa_i - 1 - k));
+            guard ok_p else { return WasmError.TypeValidationFailed; }
+        }
+        base_d = st.vstack.len;
+        for k in pa_i {
+            guard push_vslot(st, VSlot { kind: VK_TEMP, vt: ctrl_param_vt(mod, next_ctrl, k), .. }) else {
+                return WasmError.ValidationFailed;
+            }
+        }
+    }
+    let body_start_pc = mod.ir.len as! u32;
+    if !dead && h_end > h_start {
+        let hs: i64 = h_start;
+        let he: i64 = h_end;
+        if hs >= 0 && hs <= he && he <= mod.exn_handlers.len {
+            for &h in mod.exn_handlers[hs..he] { h.start_pc = body_start_pc; }
+        }
+    }
+    next_ctrl.kind = CTRL_KIND_BLOCK;
+    next_ctrl.start_pc = body_start_pc;
+    next_ctrl.base_depth = base_d as! i32;
+    next_ctrl.unreachable = false;
+    next_ctrl.dead = dead;
+    next_ctrl.handler_start = h_start;
+    next_ctrl.handler_end = h_end;
+    st.ctrl.push(next_ctrl);
+    return WasmError.Ok;
+}
+
 fn compile_block_open(mod: Module&, st: CompState&, code: const u8[:], ip: i64&, op: u8) -> WasmError {
     var next_ctrl = CompCtrl { .. };
     guard parse_block_ctrl(mod, code, ip, next_ctrl) && st.ctrl.len < mod.limits.max_control_depth else {
@@ -529,7 +758,7 @@ fn compile_end(mod: Module&, st: CompState&, at_eof: bool) -> WasmError, bool {
     if closed.kind == CTRL_KIND_FUNC {
         guard at_eof else { return WasmError.ValidationFailed, false; }
         let fuel = ir_fuel_byte(st.block_ops);
-        if closed.ir_fixup_head >= 0 || closed.tbl_fixup_head >= 0 {
+        if closed.ir_fixup_head >= 0 || closed.tbl_fixup_head >= 0 || closed.catch_fixup_head >= 0 {
             if !closed.unreachable && ra_i > 0 {
                 guard materialize_range_to_base(mod.ir, mod.const64, st, 0, ra_i) else {
                     return WasmError.ValidationFailed, false;
@@ -567,6 +796,13 @@ fn compile_end(mod: Module&, st: CompState&, at_eof: bool) -> WasmError, bool {
             }
         }
         let end_pc = mod.ir.len as! u32;
+        if closed.handler_end > closed.handler_start {
+            let hs: i64 = closed.handler_start;
+            let he: i64 = closed.handler_end;
+            if hs >= 0 && hs <= he && he <= mod.exn_handlers.len {
+                for &h in mod.exn_handlers[hs..he] { h.end_pc = end_pc; }
+            }
+        }
         let if_br: i64 = closed.if_br_idx;
         if closed.kind == CTRL_KIND_IF && !closed.has_else && if_br >= 0 && if_br < mod.ir.len {
             mod.ir[if_br].imm = end_pc;

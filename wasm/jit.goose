@@ -62,10 +62,12 @@ inline fn jit_is_leader(bits: const u64[:], pc: i64) -> bool {
 
 inline fn jit_is_cold_op(ins: IrInstr, cpu_feats: i32) -> bool {
     return match ins.op {
-        CallImport, CallIndirect, ReturnCall, ReturnCallIndirect, CallExt,
-        MovV128, MemoryGrow, MemoryGrowIdx, MemorySizeIdx, MemLoadIdx, MemStoreIdx,
+        CallImport, CallIndirect, ReturnCall, ReturnCallIndirect, CallRef, ReturnCallRef, RefAsNonNull,
+        Throw, ThrowRef, CallExt,
+        MovV128, MemoryGrow, MemoryGrowIdx, MemoryGrow64, MemorySizeIdx, MemLoadIdx, MemStoreIdx,
+        MemLoad64, MemStore64,
         ConvCold, TableGet, TableSet, BulkOp, WideArith,
-        V128Load, V128Store, V128Const, SimdMem, SimdOp, SimdShuffle, SimdBitselect,
+        V128Load, V128Store, V128Const, SimdMem, SimdOp, SimdShuffle, SimdBitselect, SimdTernary,
         SelectV128, GlobalGetV128, GlobalSetV128, RetV128,
         LocalGetExt, LocalSetExt => true,
         I32Popcnt, I64Popcnt => (cpu_feats & CPU_FEAT_POPCNT) == 0,
@@ -92,6 +94,9 @@ fn jit_build_leader_bits(ir: const IrInstr[:], mv: const JitModView&, bs: u64[:]
     }
     for t in mv.br_targets {
         jit_mark_leader(bs, t, n);
+    }
+    for &h in mv.exn_handlers {
+        jit_mark_leader(bs, h.target_pc, n);
     }
     for &ins, pc in ir {
         if ins.op == IrOp.Br || jit_is_cond_branch_op(ins.op) {
@@ -284,10 +289,11 @@ fn jit_compile_module(jit: JitModule&, mod: const Module&) -> bool {
     let cpu_feats = native_jit_cpu_features();
     let ir = mod.ir[..];
     let mv = JitModView {
-        const64:    mod.const64[..],
-        br_tables:  mod.br_tables[..],
-        br_targets: mod.br_targets[..],
-        funcs:      mod.funcs[..],
+        const64:      mod.const64[..],
+        br_tables:    mod.br_tables[..],
+        br_targets:   mod.br_targets[..],
+        funcs:        mod.funcs[..],
+        exn_handlers: mod.exn_handlers[..],
     };
     var leader_bits = default<u64[128]>();
     var loop_head_bits = default<u64[128]>();

@@ -32,21 +32,24 @@ struct VSlot {
 }
 
 struct CompCtrl {
-    kind:           u8      = CTRL_KIND_FUNC,
-    single_res:     ValType = ValType.EmptyBlock,
-    has_single_res: bool    = false,
-    has_else:       bool    = false,
-    unreachable:    bool    = false,
-    dead:           bool    = false,
-    start_pc:       u32     = 0,
-    if_br_idx:      i32     = -1,
-    base_depth:     i32     = 0,
-    param_start:    u32     = 0,
-    params_arity:   u32     = 0,
-    res_start:      u32     = 0,
-    results_arity:  u32     = 0,
-    ir_fixup_head:  i32     = -1,
-    tbl_fixup_head: i32     = -1,
+    kind:             u8      = CTRL_KIND_FUNC,
+    single_res:       ValType = ValType.EmptyBlock,
+    has_single_res:   bool    = false,
+    has_else:         bool    = false,
+    unreachable:      bool    = false,
+    dead:             bool    = false,
+    start_pc:         u32     = 0,
+    if_br_idx:        i32     = -1,
+    base_depth:       i32     = 0,
+    param_start:      u32     = 0,
+    params_arity:     u32     = 0,
+    res_start:        u32     = 0,
+    results_arity:    u32     = 0,
+    ir_fixup_head:    i32     = -1,
+    tbl_fixup_head:   i32     = -1,
+    catch_fixup_head: i32     = -1,
+    handler_start:    u32     = 0,
+    handler_end:      u32     = 0,
 }
 
 struct CompState {
@@ -145,6 +148,15 @@ fn parse_block_ctrl(mod: const Module&, code: const u8[:], ip: i64&, out_ctrl: C
         out_ctrl.has_single_res = false;
         return true;
     }
+    if b == 0x63 || b == 0x64 {
+        let vt, _, ok_vt = decode_val_type_ext(code, ip, mod.types.len);
+        guard ok_vt else { return false; }
+        out_ctrl.params_arity = 0;
+        out_ctrl.results_arity = 1;
+        out_ctrl.single_res = vt;
+        out_ctrl.has_single_res = true;
+        return true;
+    }
     let vt, ok_vt = parse_val_type(b);
     if ok_vt && vt != ValType.EmptyBlock {
         ip = p + 1;
@@ -226,23 +238,30 @@ fn mem_natural_align_log2(op: u8) -> u32 {
     };
 }
 
-// Decodes a Wasm 3.0 multi-memory memarg (`align_raw`, optional `mem_idx` when bit 6 set, `offset`).
-fn decode_memarg(mem_count: i64, code: const u8[:], ip: i64&, max_align: u32) -> u32, u32, bool {
+// Decodes a Wasm 3.0 multi-memory / Memory64 memarg (`align_raw`, optional `mem_idx`, `offset64`).
+fn decode_memarg(memories: const MemoryType[:], code: const u8[:], ip: i64&, max_align: u32) -> u32, u64, bool, bool {
     let align_raw, ok_a = decode_u32_leb(code, ip);
-    guard ok_a && align_raw < 128 else { return 0, 0, false; }
+    guard ok_a && align_raw < 128 else { return 0, 0, false, false; }
     let has_mem_idx = (align_raw & 0x40) != 0;
     let align = align_raw & 0x3F;
-    guard align <= max_align else { return 0, 0, false; }
+    guard align <= max_align else { return 0, 0, false, false; }
     var mem_idx: u32 = 0;
     if has_mem_idx {
         let mi, ok_m = decode_u32_leb(code, ip);
-        guard ok_m else { return 0, 0, false; }
+        guard ok_m else { return 0, 0, false, false; }
         mem_idx = mi;
     }
-    guard mem_idx < mem_count else { return 0, 0, false; }
+    let mi_i: i64 = mem_idx;
+    guard mi_i >= 0 && mi_i < memories.len else { return 0, 0, false, false; }
+    let is_m64 = memories[mi_i].limits.is_mem64;
+    if is_m64 {
+        let off64, ok_o = decode_u64_leb(code, ip);
+        guard ok_o else { return 0, 0, false, false; }
+        return mem_idx, off64, true, true;
+    }
     let offset, ok_o = decode_u32_leb(code, ip);
-    guard ok_o else { return 0, 0, false; }
-    return mem_idx, offset, true;
+    guard ok_o else { return 0, 0, false, false; }
+    return mem_idx, offset, false, true;
 }
 
 inline fn ir_fuel_byte(ops: u32) -> u8 {
@@ -591,6 +610,16 @@ fn add_fixup(mod: Module&, st: CompState&, ir_idx: i64, ctrl_idx: i64, in_table:
     return true;
 }
 
+// Appends a forward `try_table` catch-target fixup onto `ctrl_idx`'s intrusive chain inside `mod.exn_handlers[].target_pc`.
+fn add_catch_fixup(mod: Module&, st: CompState&, h_idx: i64, ctrl_idx: i64) -> bool {
+    guard ctrl_idx >= 0 && ctrl_idx < st.ctrl.len && h_idx >= 0 && h_idx < mod.exn_handlers.len else { return false; }
+    let cf .= st.ctrl[ctrl_idx];
+    let prev = cf.catch_fixup_head;
+    mod.exn_handlers[h_idx].target_pc = prev as! u32;
+    cf.catch_fixup_head = h_idx as! i32;
+    return true;
+}
+
 // Patches only the intrusive fixup chains targeting `ctrl_idx` in O(fixups_for_block), zero scratch memory.
 fn patch_fixups(mod: Module&, st: CompState&, ctrl_idx: i64, target_pc: u32) {
     guard ctrl_idx >= 0 && ctrl_idx < st.ctrl.len else { return; }
@@ -610,6 +639,14 @@ fn patch_fixups(mod: Module&, st: CompState&, ctrl_idx: i64, target_pc: u32) {
         let next = mod.br_targets[cur_tbl] as! i32;
         mod.br_targets[cur_tbl] = target_pc;
         cur_tbl = next;
+    }
+    var cur_c = cf.catch_fixup_head;
+    cf.catch_fixup_head = -1;
+    let h_len = mod.exn_handlers.len;
+    while cur_c >= 0 && cur_c < h_len {
+        let next = mod.exn_handlers[cur_c].target_pc as! i32;
+        mod.exn_handlers[cur_c].target_pc = target_pc;
+        cur_c = next;
     }
 }
 

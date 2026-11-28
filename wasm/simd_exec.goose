@@ -547,11 +547,21 @@ fn exec_simd_mem(inst: Instance&, mod: const Module&, fregs: u64[:], fhi: u64[:]
     let ci: i64 = ins.imm;
     guard ci >= 0 && ci < mod.const64.len else { return TrapCode.UnsupportedOpcode; }
     let meta = mod.const64[ci];
-    let offset:  u64 = meta & 0xFFFFFFFF;
+    let is_m64 = (meta >> 63) != 0;
     let lane:    u32 = ((meta >> 32) & 0xFF) as! u32;
     let mem_idx: u32 = ((meta >> 40) & 0xFF) as! u32;
-    let sub:     u32 = ((meta >> 48) & 0xFFFF) as! u32;
-    let eff = (fregs[ins.r1] as! u32) + offset;
+    let sub:     u32 = ((meta >> 48) & 0x7FFF) as! u32;
+    var eff: u64 = 0;
+    if is_m64 {
+        guard ci + 1 < mod.const64.len else { return TrapCode.MemoryOutOfBounds; }
+        let base64 = fregs[ins.r1];
+        let off64 = mod.const64[ci + 1];
+        guard base64 <= 0xFFFFFFFFFFFFFFFF - off64 else { return TrapCode.MemoryOutOfBounds; }
+        eff = base64 + off64;
+    } else {
+        let offset: u64 = meta & 0xFFFFFFFF;
+        eff = (fregs[ins.r1] as! u32) + offset;
+    }
 
     if sub == OP_SIMD_V128_LOAD {
         let lo, hi, tr = inst_memory_v128_load(inst, mem_idx, eff);
@@ -770,6 +780,9 @@ fn exec_cold_simd(inst: Instance&, mod: const Module&, fp: i64, ins: IrInstr) ->
         fhi[ins.r0] = (fhi[ins.r1] & chi) | (fhi[ins.r2] & (~chi));
         return TrapCode.None;
     }
+    if ins.op == IrOp.SimdTernary {
+        return exec_simd_ternary(fregs, fhi, ins);
+    }
 
     let sub = ins.imm & 0xFFFF;
     let lane = ins.imm >> 16;
@@ -783,6 +796,14 @@ fn exec_cold_simd(inst: Instance&, mod: const Module&, fp: i64, ins: IrInstr) ->
     let bhi = fhi[ins.r2];
     var lo: u64 = 0;
     var hi: u64 = 0;
+
+    if sub >= OP_SIMD_I8X16_RELAXED_SWIZZLE && sub <= OP_SIMD_I16X8_RELAXED_DOT_I8_I7_S {
+        let rlo, rhi, ok_r = exec_simd_relaxed_op(alo, ahi, blo, bhi, sub);
+        guard ok_r else { return TrapCode.UnsupportedOpcode; }
+        fregs[ins.r0] = rlo;
+        fhi[ins.r0] = rhi;
+        return TrapCode.None;
+    }
 
     match sub {
         OP_SIMD_V128_ANY_TRUE => { fregs[ins.r0] = if alo != 0 || ahi != 0 { 1 } else { 0 }; return TrapCode.None; },
@@ -947,6 +968,160 @@ fn exec_cold_simd(inst: Instance&, mod: const Module&, fp: i64, ins: IrInstr) ->
             lo = olo;
             hi = ohi;
         },
+    }
+    fregs[ins.r0] = lo;
+    fhi[ins.r0] = hi;
+    return TrapCode.None;
+}
+
+// Executes Wasm 3.0 Relaxed SIMD unary & binary opcodes (`0xFD 0x100..0x112`).
+fn exec_simd_relaxed_op(alo: u64, ahi: u64, blo: u64, bhi: u64, sub: u32) -> u64, u64, bool {
+    match sub {
+        OP_SIMD_I8X16_RELAXED_SWIZZLE => {
+            let olo, ohi = v128_swizzle(alo, ahi, blo, bhi);
+            return olo, ohi, true;
+        },
+        OP_SIMD_I32X4_RELAXED_TRUNC_F32_S, OP_SIMD_I32X4_RELAXED_TRUNC_F32_U => {
+            let base_op = if sub == OP_SIMD_I32X4_RELAXED_TRUNC_F32_S {
+                OP_SIMD_I32X4_TRUNC_SAT_F_S
+            } else {
+                OP_SIMD_I32X4_TRUNC_SAT_F_U
+            };
+            let lo = pack_u32_pair(
+                eval_i32_lane_unary(alo as! u32, base_op),
+                eval_i32_lane_unary((alo >> 32) as! u32, base_op),
+            );
+            let hi = pack_u32_pair(
+                eval_i32_lane_unary(ahi as! u32, base_op),
+                eval_i32_lane_unary((ahi >> 32) as! u32, base_op),
+            );
+            return lo, hi, true;
+        },
+        OP_SIMD_I32X4_RELAXED_TRUNC_F64_SZ, OP_SIMD_I32X4_RELAXED_TRUNC_F64_UZ => {
+            let base_op = if sub == OP_SIMD_I32X4_RELAXED_TRUNC_F64_SZ {
+                OP_SIMD_I32X4_TRUNC_SAT_F64_SZ
+            } else {
+                OP_SIMD_I32X4_TRUNC_SAT_F64_UZ
+            };
+            return eval_simd_cross_width(alo, ahi, blo, bhi, base_op);
+        },
+        OP_SIMD_F32X4_RELAXED_MIN, OP_SIMD_F32X4_RELAXED_MAX => {
+            let base_op = if sub == OP_SIMD_F32X4_RELAXED_MIN { OP_SIMD_F32X4_PMIN } else { OP_SIMD_F32X4_PMAX };
+            let lo = pack_u32_pair(
+                eval_i32_lane_binary(alo as! u32, blo as! u32, base_op),
+                eval_i32_lane_binary((alo >> 32) as! u32, (blo >> 32) as! u32, base_op),
+            );
+            let hi = pack_u32_pair(
+                eval_i32_lane_binary(ahi as! u32, bhi as! u32, base_op),
+                eval_i32_lane_binary((ahi >> 32) as! u32, (bhi >> 32) as! u32, base_op),
+            );
+            return lo, hi, true;
+        },
+        OP_SIMD_F64X2_RELAXED_MIN, OP_SIMD_F64X2_RELAXED_MAX => {
+            let base_op = if sub == OP_SIMD_F64X2_RELAXED_MIN { OP_SIMD_F64X2_PMIN } else { OP_SIMD_F64X2_PMAX };
+            return eval_i64_lane_binary(alo, blo, base_op), eval_i64_lane_binary(ahi, bhi, base_op), true;
+        },
+        OP_SIMD_I16X8_RELAXED_Q15MULR_S => {
+            var lo: u64 = 0;
+            var hi: u64 = 0;
+            for k in 8 {
+                let ua = v128_get_u16(alo, ahi, k as! u32);
+                let ub = v128_get_u16(blo, bhi, k as! u32);
+                v128_set_u16(lo, hi, k as! u32, eval_i16_lane_binary(ua, ub, OP_SIMD_I16X8_Q15MULR_SAT_S));
+            }
+            return lo, hi, true;
+        },
+        OP_SIMD_I16X8_RELAXED_DOT_I8_I7_S => {
+            var lo: u64 = 0;
+            var hi: u64 = 0;
+            for k in 8 {
+                let b0 = (k * 2) as! u32;
+                let a0 = (v128_get_byte(alo, ahi, b0) as! i8) as i32;
+                let c0 = (v128_get_byte(blo, bhi, b0) as! i8) as i32;
+                let a1 = (v128_get_byte(alo, ahi, b0 + 1) as! i8) as i32;
+                let c1 = (v128_get_byte(blo, bhi, b0 + 1) as! i8) as i32;
+                v128_set_u16(lo, hi, k as! u32, sat_i16(a0 * c0 + a1 * c1));
+            }
+            return lo, hi, true;
+        },
+        _ => { return 0, 0, false; },
+    }
+}
+
+// Executes Wasm 3.0 Relaxed SIMD ternary opcodes (madd/nmadd, laneselect, i32x4.dot_add).
+fn exec_simd_ternary(fregs: u64[:], fhi: u64[:], ins: IrInstr) -> TrapCode {
+    guard fregs.len == MAX_FRAME_SLOTS && fhi.len == MAX_FRAME_SLOTS else { return TrapCode.ValueStackExhausted; }
+    let sub = ins.imm >> 8;
+    let rc = (ins.imm & 0xFF) as! u8;
+    let alo = fregs[ins.r1];
+    let ahi = fhi[ins.r1];
+    let blo = fregs[ins.r2];
+    let bhi = fhi[ins.r2];
+    let clo = fregs[rc];
+    let chi = fhi[rc];
+    var lo: u64 = 0;
+    var hi: u64 = 0;
+
+    match sub {
+        OP_SIMD_F32X4_RELAXED_MADD, OP_SIMD_F32X4_RELAXED_NMADD => {
+            let neg = sub == OP_SIMD_F32X4_RELAXED_NMADD;
+            for k in 4 {
+                let fa = binary::f32_of_bits(v128_get_u32(alo, ahi, k as! u32));
+                let fb = binary::f32_of_bits(v128_get_u32(blo, bhi, k as! u32));
+                let fc = binary::f32_of_bits(v128_get_u32(clo, chi, k as! u32));
+                let prod = fa * fb;
+                let res = if neg { native_f32_neg(prod) + fc } else { prod + fc };
+                v128_set_u32(lo, hi, k as! u32, binary::bits_of_f32(res));
+            }
+        },
+        OP_SIMD_F64X2_RELAXED_MADD, OP_SIMD_F64X2_RELAXED_NMADD => {
+            let neg = sub == OP_SIMD_F64X2_RELAXED_NMADD;
+            let p0 = binary::f64_of_bits(alo) * binary::f64_of_bits(blo);
+            let r0 = if neg { native_f64_neg(p0) + binary::f64_of_bits(clo) } else { p0 + binary::f64_of_bits(clo) };
+            let p1 = binary::f64_of_bits(ahi) * binary::f64_of_bits(bhi);
+            let r1 = if neg { native_f64_neg(p1) + binary::f64_of_bits(chi) } else { p1 + binary::f64_of_bits(chi) };
+            lo = binary::bits_of_f64(r0);
+            hi = binary::bits_of_f64(r1);
+        },
+        OP_SIMD_I8X16_RELAXED_LANESELECT => {
+            for k in 16 {
+                let m = v128_get_byte(clo, chi, k as! u32);
+                let v = if (m & 0x80) != 0 { v128_get_byte(alo, ahi, k as! u32) } else { v128_get_byte(blo, bhi, k as! u32) };
+                v128_set_byte(lo, hi, k as! u32, v);
+            }
+        },
+        OP_SIMD_I16X8_RELAXED_LANESELECT => {
+            for k in 8 {
+                let m = v128_get_u16(clo, chi, k as! u32);
+                let v = if (m & 0x8000) != 0 { v128_get_u16(alo, ahi, k as! u32) } else { v128_get_u16(blo, bhi, k as! u32) };
+                v128_set_u16(lo, hi, k as! u32, v);
+            }
+        },
+        OP_SIMD_I32X4_RELAXED_LANESELECT => {
+            for k in 4 {
+                let m = v128_get_u32(clo, chi, k as! u32);
+                let v = if (m & 0x80000000) != 0 { v128_get_u32(alo, ahi, k as! u32) } else { v128_get_u32(blo, bhi, k as! u32) };
+                v128_set_u32(lo, hi, k as! u32, v);
+            }
+        },
+        OP_SIMD_I64X2_RELAXED_LANESELECT => {
+            lo = if (clo & 0x8000000000000000) != 0 { alo } else { blo };
+            hi = if (chi & 0x8000000000000000) != 0 { ahi } else { bhi };
+        },
+        OP_SIMD_I32X4_RELAXED_DOT_I8_I7_ADD => {
+            for k in 4 {
+                var acc: i32 = 0;
+                for j in 4 {
+                    let b = (k * 4 + j) as! u32;
+                    let a_s = (v128_get_byte(alo, ahi, b) as! i8) as i32;
+                    let b_s = (v128_get_byte(blo, bhi, b) as! i8) as i32;
+                    acc += a_s * b_s;
+                }
+                let sum = (acc as! u32) + v128_get_u32(clo, chi, k as! u32);
+                v128_set_u32(lo, hi, k as! u32, sum);
+            }
+        },
+        _ => { return TrapCode.UnsupportedOpcode; },
     }
     fregs[ins.r0] = lo;
     fhi[ins.r0] = hi;

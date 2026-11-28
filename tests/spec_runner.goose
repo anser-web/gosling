@@ -52,8 +52,8 @@ fn spec_sandbox_limits() -> gosling::SandboxLimits {
 
 fn spectest_overrides() -> gosling::HostImportOverrides {
     return gosling::HostImportOverrides {
-        mem_limits:  gosling::Limits { min: 1, max: 2, has_max: true },
-        tbl0_limits: gosling::Limits { min: 10, max: 20, has_max: true },
+        mem_limits:  gosling::Limits { min: 1, max: 2, min64: 1, max64: 2, has_max: true, .. },
+        tbl0_limits: gosling::Limits { min: 10, max: 20, min64: 10, max64: 20, has_max: true, .. },
         has_mem:     true,
         has_tbl0:    true,
         run_start:   false,

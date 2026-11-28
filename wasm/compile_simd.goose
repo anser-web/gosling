@@ -99,12 +99,16 @@ fn compile_fc_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
         OP_FC_MEMORY_INIT => {
             let data_idx, ok_di = decode_u32_leb(code, ip);
             let mem_idx, ok_mi = decode_u32_leb(code, ip);
-            guard ok_di && ok_mi && mod.data_count >= 0 && mem_idx < mod.memories.len
+            let mi: i64 = mem_idx;
+            guard ok_di && ok_mi && mod.data_count >= 0 && mi >= 0 && mi < mod.memories.len
                 && data_idx < mod.data_segments.len && data_idx <= 0x000FFFFF
             else {
                 return WasmError.ValidationFailed;
             }
-            return emit_bulk3(mod.ir, mod.const64, st, (sub_op << 24) | ((mem_idx & 0xF) << 20) | data_idx);
+            let dst_vt = if mod.memories[mi].limits.is_mem64 { ValType.I64 } else { ValType.I32 };
+            return emit_bulk3(
+                mod.ir, mod.const64, st, (sub_op << 24) | ((mem_idx & 0xF) << 20) | data_idx, dst_vt, ValType.I32,
+            );
         },
         OP_FC_DATA_DROP => {
             let data_idx, ok_di = decode_u32_leb(code, ip);
@@ -117,15 +121,50 @@ fn compile_fc_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
         OP_FC_MEMORY_COPY => {
             let dst_m, ok_dm = decode_u32_leb(code, ip);
             let src_m, ok_sm = decode_u32_leb(code, ip);
-            guard ok_dm && ok_sm && dst_m < mod.memories.len && src_m < mod.memories.len else {
+            let dmi: i64 = dst_m;
+            let smi: i64 = src_m;
+            guard ok_dm && ok_sm && dmi >= 0 && dmi < mod.memories.len && smi >= 0 && smi < mod.memories.len else {
                 return WasmError.ValidationFailed;
             }
-            return emit_bulk3(mod.ir, mod.const64, st, (sub_op << 24) | ((dst_m & 0xF) << 4) | (src_m & 0xF));
+            let dm64 = mod.memories[dmi].limits.is_mem64;
+            let sm64 = mod.memories[smi].limits.is_mem64;
+            let dst_vt = if dm64 { ValType.I64 } else { ValType.I32 };
+            let src_vt = if sm64 { ValType.I64 } else { ValType.I32 };
+            let cnt_vt = if dm64 && sm64 { ValType.I64 } else { ValType.I32 };
+            let cnt_v, ok3 = pop_typed(st, cnt_vt);
+            let src_v, ok2 = pop_typed(st, src_vt);
+            let dst_v, ok1 = pop_typed(st, dst_vt);
+            guard ok1 && ok2 && ok3 else { return WasmError.TypeValidationFailed; }
+            if !cur_dead(st) {
+                let base_d = st.vstack.len;
+                let r_dst = ensure_in_reg(mod.ir, mod.const64, st, dst_v, base_d);
+                let r_src = ensure_in_reg(mod.ir, mod.const64, st, src_v, base_d + 1);
+                let r_cnt = ensure_in_reg(mod.ir, mod.const64, st, cnt_v, base_d + 2);
+                let imm = (sub_op << 24) | ((dst_m & 0xF) << 4) | (src_m & 0xF);
+                let _ = emit_ir(mod.ir, st, IrInstr { op: IrOp.BulkOp, r0: r_dst, r1: r_src, r2: r_cnt, imm: imm });
+            }
+            return WasmError.Ok;
         },
         OP_FC_MEMORY_FILL => {
             let mem_idx, ok_mi = decode_u32_leb(code, ip);
-            guard ok_mi && mem_idx < mod.memories.len else { return WasmError.ValidationFailed; }
-            return emit_bulk3(mod.ir, mod.const64, st, (sub_op << 24) | (mem_idx & 0xF));
+            let mi: i64 = mem_idx;
+            guard ok_mi && mi >= 0 && mi < mod.memories.len else { return WasmError.ValidationFailed; }
+            let is_m64 = mod.memories[mi].limits.is_mem64;
+            let addr_vt = if is_m64 { ValType.I64 } else { ValType.I32 };
+            let cnt_v, ok3 = pop_typed(st, addr_vt);
+            let val_v, ok2 = pop_typed(st, ValType.I32);
+            let dst_v, ok1 = pop_typed(st, addr_vt);
+            guard ok1 && ok2 && ok3 else { return WasmError.TypeValidationFailed; }
+            if !cur_dead(st) {
+                let base_d = st.vstack.len;
+                let r_dst = ensure_in_reg(mod.ir, mod.const64, st, dst_v, base_d);
+                let r_val = ensure_in_reg(mod.ir, mod.const64, st, val_v, base_d + 1);
+                let r_cnt = ensure_in_reg(mod.ir, mod.const64, st, cnt_v, base_d + 2);
+                let _ = emit_ir(
+                    mod.ir, st, IrInstr { op: IrOp.BulkOp, r0: r_dst, r1: r_val, r2: r_cnt, imm: (sub_op << 24) | (mem_idx & 0xF) },
+                );
+            }
+            return WasmError.Ok;
         },
         OP_FC_TABLE_INIT => {
             let elem_idx, ok_ei = decode_u32_leb(code, ip);
@@ -258,6 +297,26 @@ fn compile_simd_bitselect(mod: Module&, st: CompState&) -> WasmError {
     return emit_push(mod.ir, st, IrInstr { op: IrOp.SimdBitselect, r0: dst, r1: r_v1, r2: r_v2, imm: r_c }, ValType.V128);
 }
 
+fn compile_simd_ternary(mod: Module&, st: CompState&, sub_op: u32) -> WasmError {
+    let c_v, ok3 = pop_typed(st, ValType.V128);
+    let v2, ok2 = pop_typed(st, ValType.V128);
+    let v1, ok1 = pop_typed(st, ValType.V128);
+    guard ok1 && ok2 && ok3 else { return WasmError.TypeValidationFailed; }
+    if cur_dead(st) {
+        guard push_vslot(st, VSlot { kind: VK_TEMP, vt: ValType.V128, .. }) else {
+            return WasmError.ValidationFailed;
+        }
+        return WasmError.Ok;
+    }
+    let base_d = st.vstack.len;
+    let r_v1 = ensure_in_reg(mod.ir, mod.const64, st, v1, base_d);
+    let r_v2 = ensure_in_reg(mod.ir, mod.const64, st, v2, base_d + 1);
+    let r_c = ensure_in_reg(mod.ir, mod.const64, st, c_v, base_d + 2);
+    let dst = home_slot(st, base_d);
+    let imm = (sub_op << 8) | r_c;
+    return emit_push(mod.ir, st, IrInstr { op: IrOp.SimdTernary, r0: dst, r1: r_v1, r2: r_v2, imm: imm }, ValType.V128);
+}
+
 fn simd_mem_align_and_lanes(sub_op: u32) -> u32, u8 {
     match sub_op {
         OP_SIMD_V128_LOAD, OP_SIMD_V128_STORE => { return 4, 0; },
@@ -274,7 +333,7 @@ fn simd_mem_align_and_lanes(sub_op: u32) -> u32, u8 {
 
 fn compile_simd_mem(mod: Module&, st: CompState&, sub_op: u32, code: const u8[:], ip: i64&) -> WasmError {
     let max_align, max_lanes = simd_mem_align_and_lanes(sub_op);
-    let mem_idx, offset, ok_ma = decode_memarg(mod.memories.len, code, ip, max_align);
+    let mem_idx, offset64, is_m64, ok_ma = decode_memarg(mod.memories[..], code, ip, max_align);
     guard ok_ma else { return WasmError.ValidationFailed; }
 
     var lane: u8 = 0;
@@ -286,13 +345,16 @@ fn compile_simd_mem(mod: Module&, st: CompState&, sub_op: u32, code: const u8[:]
         guard lane < max_lanes else { return WasmError.ValidationFailed; }
     }
 
-    let meta: u64 = offset | ((lane as u64) << 32) | ((mem_idx as u64) << 40) | ((sub_op as u64) << 48);
+    let addr_vt = if is_m64 { ValType.I64 } else { ValType.I32 };
+    let m64_bit: u64 = if is_m64 { (1 as u64) << 63 } else { 0 };
+    let meta:    u64 = (offset64 & 0xFFFFFFFF) | ((lane as u64) << 32) | ((mem_idx as u64) << 40)
+        | (((sub_op & 0x7FFF) as u64) << 48) | m64_bit;
     let is_store = sub_op == OP_SIMD_V128_STORE
         || (sub_op >= OP_SIMD_V128_STORE8_LANE && sub_op <= OP_SIMD_V128_STORE64_LANE);
     let is_lane_load = sub_op >= OP_SIMD_V128_LOAD8_LANE && sub_op <= OP_SIMD_V128_LOAD64_LANE;
 
     if is_store || is_lane_load {
-        let base_v, vec_v, ok = pop2_typed(st, ValType.I32, ValType.V128);
+        let base_v, vec_v, ok = pop2_typed(st, addr_vt, ValType.V128);
         guard ok else { return WasmError.TypeValidationFailed; }
         if cur_dead(st) {
             if is_lane_load {
@@ -305,7 +367,14 @@ fn compile_simd_mem(mod: Module&, st: CompState&, sub_op: u32, code: const u8[:]
         let base_d = st.vstack.len;
         let r_base = ensure_in_reg(mod.ir, mod.const64, st, base_v, base_d);
         let r_vec = ensure_in_reg(mod.ir, mod.const64, st, vec_v, base_d + 1);
-        let cidx = add_const64(mod.const64, meta);
+        let cidx = if is_m64 {
+            let ci = mod.const64.len as! u32;
+            mod.const64.push(meta);
+            mod.const64.push(offset64);
+            ci
+        } else {
+            add_const64(mod.const64, meta)
+        };
         if is_lane_load {
             let dst = home_slot(st, base_d);
             return emit_push(mod.ir, st, IrInstr { op: IrOp.SimdMem, r0: dst, r1: r_base, r2: r_vec, imm: cidx }, ValType.V128);
@@ -314,7 +383,7 @@ fn compile_simd_mem(mod: Module&, st: CompState&, sub_op: u32, code: const u8[:]
         return WasmError.Ok;
     }
 
-    let base_v, ok = pop_typed(st, ValType.I32);
+    let base_v, ok = pop_typed(st, addr_vt);
     guard ok else { return WasmError.TypeValidationFailed; }
     if cur_dead(st) {
         guard push_vslot(st, VSlot { kind: VK_TEMP, vt: ValType.V128, .. }) else {
@@ -325,7 +394,14 @@ fn compile_simd_mem(mod: Module&, st: CompState&, sub_op: u32, code: const u8[:]
     let depth = st.vstack.len;
     let r_base = ensure_in_reg(mod.ir, mod.const64, st, base_v, depth);
     let dst = home_slot(st, depth);
-    let cidx = add_const64(mod.const64, meta);
+    let cidx = if is_m64 {
+        let ci = mod.const64.len as! u32;
+        mod.const64.push(meta);
+        mod.const64.push(offset64);
+        ci
+    } else {
+        add_const64(mod.const64, meta)
+    };
     return emit_push(mod.ir, st, IrInstr { op: IrOp.SimdMem, r0: dst, r1: r_base, r2: 0, imm: cidx }, ValType.V128);
 }
 
@@ -359,6 +435,11 @@ fn compile_fd_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
     }
     if sub_op == OP_SIMD_I8X16_SHUFFLE { return compile_simd_shuffle(mod, st, code, ip); }
     if sub_op == OP_SIMD_V128_BITSELECT { return compile_simd_bitselect(mod, st); }
+    if (sub_op >= OP_SIMD_F32X4_RELAXED_MADD && sub_op <= OP_SIMD_I64X2_RELAXED_LANESELECT)
+        || sub_op == OP_SIMD_I32X4_RELAXED_DOT_I8_I7_ADD
+    {
+        return compile_simd_ternary(mod, st, sub_op);
+    }
     if sub_op >= OP_SIMD_I8X16_EXTRACT_S && sub_op <= OP_SIMD_F64X2_REPLACE {
         return compile_simd_lane_op(mod, st, sub_op, code, ip);
     }
@@ -395,7 +476,9 @@ fn compile_fd_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
         OP_SIMD_I32X4_TRUNC_SAT_F_S, OP_SIMD_I32X4_TRUNC_SAT_F_U,
         OP_SIMD_F32X4_CONVERT_I_S, OP_SIMD_F32X4_CONVERT_I_U,
         OP_SIMD_I32X4_TRUNC_SAT_F64_SZ, OP_SIMD_I32X4_TRUNC_SAT_F64_UZ,
-        OP_SIMD_F64X2_CONVERT_LO_I32_S, OP_SIMD_F64X2_CONVERT_LO_I32_U =>
+        OP_SIMD_F64X2_CONVERT_LO_I32_S, OP_SIMD_F64X2_CONVERT_LO_I32_U,
+        OP_SIMD_I32X4_RELAXED_TRUNC_F32_S, OP_SIMD_I32X4_RELAXED_TRUNC_F32_U,
+        OP_SIMD_I32X4_RELAXED_TRUNC_F64_SZ, OP_SIMD_I32X4_RELAXED_TRUNC_F64_UZ =>
             emit_unary_op(mod.ir, mod.const64, st, IrOp.SimdOp, ValType.V128, ValType.V128, sub_op),
         OP_SIMD_I8X16_SHL, OP_SIMD_I8X16_SHR_S, OP_SIMD_I8X16_SHR_U,
         OP_SIMD_I16X8_SHL, OP_SIMD_I16X8_SHR_S, OP_SIMD_I16X8_SHR_U,
@@ -439,7 +522,11 @@ fn compile_fd_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
         OP_SIMD_F32X4_ADD, OP_SIMD_F32X4_SUB, OP_SIMD_F32X4_MUL, OP_SIMD_F32X4_DIV,
         OP_SIMD_F32X4_MIN, OP_SIMD_F32X4_MAX, OP_SIMD_F32X4_PMIN, OP_SIMD_F32X4_PMAX,
         OP_SIMD_F64X2_ADD, OP_SIMD_F64X2_SUB, OP_SIMD_F64X2_MUL, OP_SIMD_F64X2_DIV,
-        OP_SIMD_F64X2_MIN, OP_SIMD_F64X2_MAX, OP_SIMD_F64X2_PMIN, OP_SIMD_F64X2_PMAX =>
+        OP_SIMD_F64X2_MIN, OP_SIMD_F64X2_MAX, OP_SIMD_F64X2_PMIN, OP_SIMD_F64X2_PMAX,
+        OP_SIMD_I8X16_RELAXED_SWIZZLE,
+        OP_SIMD_F32X4_RELAXED_MIN, OP_SIMD_F32X4_RELAXED_MAX,
+        OP_SIMD_F64X2_RELAXED_MIN, OP_SIMD_F64X2_RELAXED_MAX,
+        OP_SIMD_I16X8_RELAXED_Q15MULR_S, OP_SIMD_I16X8_RELAXED_DOT_I8_I7_S =>
             emit_binary_op(mod.ir, mod.const64, st, IrOp.SimdOp, ValType.V128, ValType.V128, ValType.V128, sub_op),
         _ => WasmError.ValidationFailed,
     };

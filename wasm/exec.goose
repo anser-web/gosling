@@ -248,6 +248,171 @@ fn exec_cold_call_indirect(
     return false, StepEvent { .. };
 }
 
+// Handles cold `CallRef` (`is_tail == false`) and `ReturnCallRef` (`is_tail == true`).
+fn exec_cold_call_ref(
+    inst:    Instance&,
+    mod:     const Module&,
+    exec:    ExecState&,
+    abs_fp:  i64,
+    ins:     IrInstr,
+    is_tail: bool,
+) -> bool, StepEvent {
+    if !charge_fuel(exec.fuel, ins.r2, exec.fuel_on) {
+        exec.pc -= 1;
+        inst.fuel_remaining = 0;
+        return true, StepEvent { kind: StepKind.OutOfFuel, trap: TrapCode.OutOfFuel, .. };
+    }
+    let f_end = abs_fp + MAX_FRAME_SLOTS;
+    guard abs_fp >= 0 && abs_fp <= f_end && f_end <= inst.regs.len else {
+        return true, fail_exec(exec, TrapCode.ValueStackExhausted);
+    }
+    let fregs = inst.regs[abs_fp..f_end];
+    guard fregs.len == MAX_FRAME_SLOTS else { return true, fail_exec(exec, TrapCode.ValueStackExhausted); }
+    let raw_ref = fregs[ins.r1];
+    guard raw_ref != REF_NULL_BITS else { return true, fail_exec(exec, TrapCode.NullReference); }
+    let target_func = raw_ref as! u32;
+    let type_idx: i64 = ins.imm;
+    guard type_idx >= 0 && type_idx < mod.types.len else { return true, fail_exec(exec, TrapCode.InvalidTypeIndex); }
+
+    let expected_type = mod.types[type_idx];
+    let actual_tidx: i64 = if target_func < mod.import_func_count {
+        let ii: i64 = target_func;
+        guard ii >= 0 && ii < mod.import_funcs.len else { return true, fail_exec(exec, TrapCode.InvalidFunctionIndex); }
+        mod.import_funcs[ii].type_idx
+    } else {
+        let fidx: i64 = target_func - mod.import_func_count;
+        guard fidx >= 0 && fidx < mod.funcs.len else { return true, fail_exec(exec, TrapCode.InvalidFunctionIndex); }
+        mod.funcs[fidx].type_idx
+    };
+    guard actual_tidx >= 0 && actual_tidx < mod.types.len else { return true, fail_exec(exec, TrapCode.InvalidTypeIndex); }
+    guard func_type_equals(mod.type_vals[..], expected_type, mod.types[actual_tidx]) else {
+        return true, fail_exec(exec, TrapCode.IndirectCallTypeMismatch);
+    }
+
+    if is_tail {
+        return enter_tail_callee(inst, mod, exec, abs_fp, target_func, ins.r0);
+    }
+    if target_func < mod.import_func_count {
+        inst.fuel_remaining = exec.fuel;
+        return true, StepEvent {
+            kind:       StepKind.HostCall,
+            import_idx: target_func,
+            args_base:  abs_fp + ins.r0,
+            ..
+        };
+    }
+    let fidx: i64 = target_func - mod.import_func_count;
+    guard fidx >= 0 && fidx < mod.funcs.len else { return true, fail_exec(exec, TrapCode.InvalidFunctionIndex); }
+    let tr = enter_cold_callee(inst, mod, exec, abs_fp, mod.funcs[fidx], ins.r0);
+    guard tr == TrapCode.None else { return true, fail_exec(exec, tr); }
+    return false, StepEvent { .. };
+}
+
+// Handles Wasm 3.0 `throw` (`is_rethrow == false`) and `throw_ref` (`is_rethrow == true`),
+// unwinding `fast_frames` to the innermost matching `ExnHandler` or trapping `UncaughtException`.
+fn exec_cold_throw(
+    inst:       Instance&,
+    mod:        const Module&,
+    exec:       ExecState&,
+    abs_fp:     i64,
+    ins:        IrInstr,
+    is_rethrow: bool,
+) -> TrapCode {
+    var exn_idx: u32 = 0;
+    if !is_rethrow {
+        let base_slot = abs_fp + ins.r0;
+        let cnt: i64 = ins.r1;
+        let val_end = base_slot + cnt;
+        guard base_slot >= 0 && base_slot <= val_end && val_end <= inst.regs.len else {
+            return TrapCode.ValueStackExhausted;
+        }
+        guard inst.exn_objs.len < 0xFFFFFFFE else { return TrapCode.HostTrap; }
+        let val_start = inst.exn_vals.len as! u32;
+        for j in cnt {
+            let s = base_slot + j;
+            guard s >= 0 && s < inst.regs.len else { return TrapCode.ValueStackExhausted; }
+            inst.exn_vals.push(inst.regs[s]);
+            let hi: u64 = if mod.uses_v128 && s < inst.v128_hi.len { inst.v128_hi[s] } else { 0 };
+            inst.exn_vals_hi.push(hi);
+        }
+        exn_idx = inst.exn_objs.len as! u32;
+        inst.exn_objs.push(ExnObject { tag_idx: ins.imm, val_start: val_start, val_len: cnt as! u16 });
+    } else {
+        let slot = abs_fp + ins.r1;
+        guard slot >= 0 && slot < inst.regs.len else { return TrapCode.ValueStackExhausted; }
+        let raw = inst.regs[slot];
+        guard raw != REF_NULL_BITS else { return TrapCode.NullReference; }
+        exn_idx = raw as! u32;
+    }
+
+    let ei: i64 = exn_idx;
+    guard ei >= 0 && ei < inst.exn_objs.len else { return TrapCode.NullReference; }
+    let exn = inst.exn_objs[ei];
+
+    var search_pc: i64 = exec.pc - 1;
+    var cur_fp:    i64 = exec.fp;
+    while true {
+        var best_idx:   i64 = -1;
+        var best_depth: u16 = 0;
+        for &h, hi in mod.exn_handlers {
+            let hs: i64 = h.start_pc;
+            let he: i64 = h.end_pc;
+            if search_pc >= hs && search_pc < he {
+                let matches = h.kind == CATCH_ALL || h.kind == CATCH_ALL_REF || h.tag_idx == exn.tag_idx;
+                if matches && (best_idx < 0 || h.depth > best_depth) {
+                    best_idx = hi;
+                    best_depth = h.depth;
+                }
+            }
+        }
+        if best_idx >= 0 && best_idx < mod.exn_handlers.len {
+            let h = mod.exn_handlers[best_idx];
+            let dst_abs = exec.base_fp + cur_fp + h.dst_slot;
+            let copy_cnt: i64 = if h.kind == CATCH_TAG || h.kind == CATCH_TAG_REF { exn.val_len } else { 0 };
+            let want_ref: i64 = if h.kind == CATCH_TAG_REF || h.kind == CATCH_ALL_REF { 1 } else { 0 };
+            let dst_end = dst_abs + copy_cnt + want_ref;
+            guard dst_abs >= 0 && dst_abs <= dst_end && dst_end <= inst.regs.len else {
+                return TrapCode.ValueStackExhausted;
+            }
+            if copy_cnt > 0 {
+                let vs: i64 = exn.val_start;
+                let ve = vs + copy_cnt;
+                guard vs >= 0 && vs <= ve && ve <= inst.exn_vals.len else { return TrapCode.HostTrap; }
+                for j in copy_cnt {
+                    let dj = dst_abs + j;
+                    let sj = vs + j;
+                    guard dj >= 0 && dj < inst.regs.len && sj >= 0 && sj < inst.exn_vals.len else {
+                        return TrapCode.ValueStackExhausted;
+                    }
+                    inst.regs[dj] = inst.exn_vals[sj];
+                    if mod.uses_v128 && dj < inst.v128_hi.len && sj < inst.exn_vals_hi.len {
+                        inst.v128_hi[dj] = inst.exn_vals_hi[sj];
+                    }
+                }
+            }
+            if want_ref == 1 {
+                let rslot = dst_abs + copy_cnt;
+                guard rslot >= 0 && rslot < inst.regs.len else { return TrapCode.ValueStackExhausted; }
+                inst.regs[rslot] = exn_idx;
+                if mod.uses_v128 && rslot < inst.v128_hi.len { inst.v128_hi[rslot] = 0; }
+            }
+            exec.fp = cur_fp;
+            exec.pc = h.target_pc;
+            return TrapCode.None;
+        }
+        if exec.csp <= 0 {
+            return TrapCode.UncaughtException;
+        }
+        exec.csp -= 1;
+        let abs_csp = exec.base_csp + exec.csp;
+        guard abs_csp >= 0 && abs_csp < inst.fast_frames.len else { return TrapCode.CallStackExhausted; }
+        let cf = inst.fast_frames[abs_csp];
+        cur_fp = cf.prev_fp;
+        search_pc = (cf.return_pc as i64) - 1;
+    }
+    return TrapCode.UncaughtException;
+}
+
 fn exec_cold_ext_local(inst: Instance&, mod: const Module&, abs_fp: i64, ins: IrInstr, is_set: bool) -> TrapCode {
     let slot = abs_fp + ins.imm;
     let reg_slot = abs_fp + (if is_set { ins.r1 } else { ins.r0 });
@@ -409,6 +574,28 @@ fn step_exec(
                 let stop, ev = exec_cold_call_indirect(inst, mod, exec, abs_fp, ins, true);
                 if stop { return ev; }
             },
+            CallRef => {
+                let stop, ev = exec_cold_call_ref(inst, mod, exec, abs_fp, ins, false);
+                if stop { return ev; }
+            },
+            ReturnCallRef => {
+                let stop, ev = exec_cold_call_ref(inst, mod, exec, abs_fp, ins, true);
+                if stop { return ev; }
+            },
+            RefAsNonNull => {
+                guard abs_fp >= 0 && abs_fp <= f_end && f_end <= inst.regs.len else {
+                    return fail_exec(exec, TrapCode.ValueStackExhausted);
+                }
+                let fregs = inst.regs[abs_fp..f_end];
+                guard fregs.len == MAX_FRAME_SLOTS else { return fail_exec(exec, TrapCode.ValueStackExhausted); }
+                let v = fregs[ins.r1];
+                guard v != REF_NULL_BITS else { return fail_exec(exec, TrapCode.NullReference); }
+                fregs[ins.r0] = v;
+            },
+            Throw, ThrowRef => {
+                let tr_e = exec_cold_throw(inst, mod, exec, abs_fp, ins, ins.op == IrOp.ThrowRef);
+                guard tr_e == TrapCode.None else { return fail_exec(exec, tr_e); }
+            },
             CallExt => {
                 if !charge_fuel(exec.fuel, ins.r1, exec.fuel_on) {
                     exec.pc -= 1;
@@ -443,6 +630,20 @@ fn step_exec(
                 }
                 fregs[ins.r0] = inst_memory_grow(inst, mem_idx, delta) as! u32;
             },
+            MemoryGrow64 => {
+                guard abs_fp >= 0 && abs_fp <= f_end && f_end <= inst.regs.len else {
+                    return fail_exec(exec, TrapCode.ValueStackExhausted);
+                }
+                let fregs = inst.regs[abs_fp..f_end];
+                guard fregs.len == MAX_FRAME_SLOTS else { return fail_exec(exec, TrapCode.ValueStackExhausted); }
+                let delta64 = fregs[ins.r1];
+                if delta64 > 0xFFFFFFFF {
+                    fregs[ins.r0] = 0xFFFFFFFFFFFFFFFF;
+                } else {
+                    let prev = inst_memory_grow(inst, ins.imm, delta64 as! u32);
+                    fregs[ins.r0] = if prev < 0 { 0xFFFFFFFFFFFFFFFF } else { prev as! u64 };
+                }
+            },
             MemorySizeIdx => {
                 guard abs_fp >= 0 && abs_fp <= f_end && f_end <= inst.regs.len else {
                     return fail_exec(exec, TrapCode.ValueStackExhausted);
@@ -453,6 +654,10 @@ fn step_exec(
             },
             MemLoadIdx, MemStoreIdx => {
                 let tr_m = exec_cold_mem_idx(inst, abs_fp, ins);
+                guard tr_m == TrapCode.None else { return fail_exec(exec, tr_m); }
+            },
+            MemLoad64, MemStore64 => {
+                let tr_m = exec_cold_mem64(inst, mod, abs_fp, ins);
                 guard tr_m == TrapCode.None else { return fail_exec(exec, tr_m); }
             },
             TableGet => {
@@ -495,7 +700,7 @@ fn step_exec(
                 let tr_w = exec_cold_wide_arith(inst.regs[..], abs_fp, ins);
                 guard tr_w == TrapCode.None else { return fail_exec(exec, tr_w); }
             },
-            V128Load, V128Store, V128Const, SimdMem, SimdOp, SimdShuffle, SimdBitselect,
+            V128Load, V128Store, V128Const, SimdMem, SimdOp, SimdShuffle, SimdBitselect, SimdTernary,
             SelectV128, GlobalGetV128, GlobalSetV128 => {
                 let tr_s = exec_cold_simd(inst, mod, abs_fp, ins);
                 guard tr_s == TrapCode.None else { return fail_exec(exec, tr_s); }

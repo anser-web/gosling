@@ -101,10 +101,11 @@ struct JitLoopBail {
 
 // Read-only slice view of `Module` passed as a single pointer (avoids 42-arg `root struct` ABI).
 struct JitModView {
-    const64:    const u64[:],
-    br_tables:  const BrTableDesc[:],
-    br_targets: const u32[:],
-    funcs:      const FunctionBody[:],
+    const64:      const u64[:],
+    br_tables:    const BrTableDesc[:],
+    br_targets:   const u32[:],
+    funcs:        const FunctionBody[:],
+    exn_handlers: const ExnHandler[:],
 }
 
 root struct JitBuilder {

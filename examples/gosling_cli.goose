@@ -13,6 +13,7 @@ fn kind_name(k: gosling::ExternalKind) -> const u8[:] {
         Table => "table",
         Memory => "memory",
         Global => "global",
+        Tag => "tag",
     };
 }
 
@@ -54,6 +55,7 @@ fn run_inspect(path: const u8[:]) {
     print("  tables:        ", mod.tables.len, "\n");
     print("  memories:      ", mod.memories.len, "\n");
     print("  globals:       ", mod.globals.len, "\n");
+    print("  tags:          ", mod.tags.len, "\n");
     print("  exports:       ", mod.exports.len, "\n");
     print("  data_segments: ", mod.data_segments.len, "\n");
     print("  elem_segments: ", mod.elem_segments.len, "\n");
@@ -83,6 +85,7 @@ fn print_val(v: const gosling::Val&) {
         F64 => { print(gosling::as_f64(v)); },
         FuncRef => { print("funcref(", gosling::as_u32(v), ")"); },
         ExternRef => { print("externref(", gosling::as_u32(v), ")"); },
+        ExnRef => { print("exnref(", gosling::as_u32(v), ")"); },
         V128 => { print("v128(", v.bits, ",", v.bits_hi, ")"); },
         EmptyBlock => { print("void"); },
     }

@@ -64,7 +64,7 @@ fn validate_function(mod: Module&, st: CompState&, fn_idx: i64) -> WasmError {
         return WasmError.ValidationFailed;
     }
     for &decl in mod.local_decls[ld_start..ld_end] {
-        if decl.val_type == ValType.FuncRef || decl.val_type == ValType.ExternRef || decl.val_type == ValType.V128 {
+        if is_ref_type(decl.val_type) || decl.val_type == ValType.V128 {
             has_ref = true;
         }
         if decl.val_type == ValType.V128 { mod.uses_v128 = true; }
@@ -91,7 +91,7 @@ fn validate_function(mod: Module&, st: CompState&, fn_idx: i64) -> WasmError {
 
     let type_vals_s = mod.type_vals[..];
     let local_decls_s = mod.local_decls[..];
-    let mem_cnt = mod.memories.len;
+    let memories_s = mod.memories[..];
     var ip: i64 = 0;
     while ip >= 0 && ip < code.len {
         let op = code[ip];
@@ -127,10 +127,13 @@ fn validate_function(mod: Module&, st: CompState&, fn_idx: i64) -> WasmError {
             let err = compile_numeric_op(mod.ir, mod.const64, st, op);
             guard err == WasmError.Ok else { return err; }
         } else if op >= OP_I32_LOAD && op <= OP_I64_STORE32 {
-            let err = compile_memory_op(mod.ir, mod.const64, mem_cnt, st, op, code, ip);
+            let err = compile_memory_op(mod.ir, mod.const64, memories_s, st, op, code, ip);
             guard err == WasmError.Ok else { return err; }
         } else if op == OP_BLOCK || op == OP_LOOP || op == OP_IF {
             let err = compile_block_open(mod, st, code, ip, op);
+            guard err == WasmError.Ok else { return err; }
+        } else if op == OP_TRY_TABLE {
+            let err = compile_try_table(mod, st, code, ip);
             guard err == WasmError.Ok else { return err; }
         } else if op == OP_ELSE {
             let err = compile_else(mod, st);
@@ -189,6 +192,7 @@ fn validate_module(mod: Module&, for_linking: bool = false) -> WasmError {
     if mod.const64.len > 0 { mod.const64.clear(); }
     if mod.br_tables.len > 0 { mod.br_tables.clear(); }
     if mod.br_targets.len > 0 { mod.br_targets.clear(); }
+    if mod.exn_handlers.len > 0 { mod.exn_handlers.clear(); }
     mod.uses_v128 = false;
     for &g in mod.globals {
         if g.global_type.val_type == ValType.V128 { mod.uses_v128 = true; }

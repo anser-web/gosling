@@ -55,6 +55,9 @@ fn instantiate_with_globals(
     if inst.ext_mem_bytes.len > 0 { inst.ext_mem_bytes.clear(); }
     if inst.ext_tbls.len > 0 { inst.ext_tbls.clear(); }
     if inst.ext_tbl_elems.len > 0 { inst.ext_tbl_elems.clear(); }
+    if inst.exn_objs.len > 0 { inst.exn_objs.clear(); }
+    if inst.exn_vals.len > 0 { inst.exn_vals.clear(); }
+    if inst.exn_vals_hi.len > 0 { inst.exn_vals_hi.clear(); }
 
     let mem_slots = max(mod.memories.len, 4);
     for mi in mem_slots {
@@ -114,6 +117,17 @@ fn instantiate_with_globals(
                 val_bits = g.init_val.bits;
                 val_hi = g.init_val.bits_hi;
             }
+        } else if g.expr_len > 0 {
+            let es: i64 = g.expr_off;
+            let ee = es + g.expr_len;
+            guard es >= 0 && es <= ee && ee <= mod.raw_wasm.len else { return TrapCode.InvalidCodeBody; }
+            let empty_map: u32[..1] = [];
+            let lo_e, hi_e, ok_e = eval_const_expr_runtime(
+                mod.raw_wasm[es..ee], inst.globals[..], inst.globals_hi[..], empty_map[..],
+            );
+            guard ok_e else { return TrapCode.InvalidCodeBody; }
+            val_bits = lo_e;
+            val_hi = hi_e;
         } else if g.init_global_idx >= 0 {
             let gi: i64 = g.init_global_idx;
             guard gi >= 0 && gi < inst.globals.len else { return TrapCode.InvalidGlobalIndex; }
@@ -128,19 +142,33 @@ fn instantiate_with_globals(
     }
 
     // Active/declarative segments become dropped after instantiation; passive segments stay live.
+    let empty_gmap: u32[..1] = [];
     if inst.data_dropped.len > 0 { inst.data_dropped.clear(); }
     for &seg in mod.data_segments {
         if !seg.is_passive {
-            let off = if seg.offset_global_idx >= 0 {
+            let off64: u64 = if seg.expr_len > 0 {
+                let es: i64 = seg.expr_off;
+                let ee = es + seg.expr_len;
+                guard es >= 0 && es <= ee && ee <= mod.raw_wasm.len else { return TrapCode.InvalidCodeBody; }
+                let lo_e, _, ok_e = eval_const_expr_runtime(
+                    mod.raw_wasm[es..ee], inst.globals[..], inst.globals_hi[..], empty_gmap[..],
+                );
+                guard ok_e else { return TrapCode.InvalidCodeBody; }
+                lo_e
+            } else if seg.offset_global_idx >= 0 {
                 let gi: i64 = seg.offset_global_idx;
                 guard gi >= 0 && gi < inst.globals.len else {
                     return TrapCode.InvalidGlobalIndex;
                 }
-                inst.globals[gi] as! u32
+                inst.globals[gi]
             } else {
-                seg.offset
+                seg.offset64
             };
-            let trap_d = inst_memory_init(inst, seg.mem_idx, off, data_segment_slice(mod, seg));
+            let seg_mi: i64 = seg.mem_idx;
+            let is_m64 = seg_mi >= 0 && seg_mi < mod.memories.len && mod.memories[seg_mi].limits.is_mem64;
+            let eff_off: u64 = if is_m64 { off64 } else { off64 as! u32 };
+            guard eff_off <= 0xFFFFFFFF else { return TrapCode.MemoryOutOfBounds; }
+            let trap_d = inst_memory_init(inst, seg.mem_idx, eff_off as! u32, data_segment_slice(mod, seg));
             guard trap_d == TrapCode.None else { return trap_d; }
             inst.data_dropped.push(true);
         } else {
@@ -151,7 +179,16 @@ fn instantiate_with_globals(
     if inst.elem_dropped.len > 0 { inst.elem_dropped.clear(); }
     for &seg in mod.elem_segments {
         if !seg.is_passive && !seg.is_declarative {
-            let off = if seg.offset_global_idx >= 0 {
+            let off = if seg.expr_len > 0 {
+                let es: i64 = seg.expr_off;
+                let ee = es + seg.expr_len;
+                guard es >= 0 && es <= ee && ee <= mod.raw_wasm.len else { return TrapCode.InvalidCodeBody; }
+                let lo_e, _, ok_e = eval_const_expr_runtime(
+                    mod.raw_wasm[es..ee], inst.globals[..], inst.globals_hi[..], empty_gmap[..],
+                );
+                guard ok_e else { return TrapCode.InvalidCodeBody; }
+                lo_e as! u32
+            } else if seg.offset_global_idx >= 0 {
                 let gi: i64 = seg.offset_global_idx;
                 guard gi >= 0 && gi < inst.globals.len else {
                     return TrapCode.InvalidGlobalIndex;

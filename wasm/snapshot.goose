@@ -28,6 +28,9 @@ root struct InstanceSnapshot {
     ext_mem_bytes:  u8[>..]           = [],
     ext_tbls:       ExtTableDesc[>..] = [],
     ext_tbl_elems:  u32[>..]          = [],
+    exn_objs:       ExnObject[>..]    = [],
+    exn_vals:       u64[>..]          = [],
+    exn_vals_hi:    u64[>..]          = [],
     globals:        u64[>..]          = [],
     globals_hi:     u64[>..]          = [],
     data_dropped:   bool[>..]         = [],
@@ -97,6 +100,12 @@ fn copy_ext_tbls(dst: ExtTableDesc[>..]&, src: const ExtTableDesc[:]) {
     if n > 0 && n <= dst.len && n <= src.len { dst[0..n].move_from(src[0..n]); }
 }
 
+fn copy_exn_objs(dst: ExnObject[>..]&, src: const ExnObject[:]) {
+    let n = src.len;
+    if dst.len != n { dst.resize(n, ExnObject { .. }); }
+    if n > 0 && n <= dst.len && n <= src.len { dst[0..n].move_from(src[0..n]); }
+}
+
 fn copy_vfs_state(dst: WasiVfs&, src: const WasiVfs&) {
     dst.max_bytes = src.max_bytes;
     dst.next_inode = src.next_inode;
@@ -129,6 +138,9 @@ fn snapshot_instance(snap: InstanceSnapshot&, inst: const Instance&) -> bool {
     copy_u8_arena(snap.ext_mem_bytes, inst.ext_mem_bytes[..]);
     copy_ext_tbls(snap.ext_tbls, inst.ext_tbls[..]);
     copy_u32_arena(snap.ext_tbl_elems, inst.ext_tbl_elems[..]);
+    copy_exn_objs(snap.exn_objs, inst.exn_objs[..]);
+    copy_u64_arena(snap.exn_vals, inst.exn_vals[..]);
+    copy_u64_arena(snap.exn_vals_hi, inst.exn_vals_hi[..]);
     copy_u64_arena(snap.globals, inst.globals[..]);
     copy_u64_arena(snap.globals_hi, inst.globals_hi[..]);
     copy_bool_arena(snap.data_dropped, inst.data_dropped[..]);
@@ -158,6 +170,9 @@ fn restore_instance(inst: Instance&, snap: const InstanceSnapshot&) -> bool {
     copy_u8_arena(inst.ext_mem_bytes, snap.ext_mem_bytes[..]);
     copy_ext_tbls(inst.ext_tbls, snap.ext_tbls[..]);
     copy_u32_arena(inst.ext_tbl_elems, snap.ext_tbl_elems[..]);
+    copy_exn_objs(inst.exn_objs, snap.exn_objs[..]);
+    copy_u64_arena(inst.exn_vals, snap.exn_vals[..]);
+    copy_u64_arena(inst.exn_vals_hi, snap.exn_vals_hi[..]);
     copy_u64_arena(inst.globals, snap.globals[..]);
     copy_u64_arena(inst.globals_hi, snap.globals_hi[..]);
     copy_bool_arena(inst.data_dropped, snap.data_dropped[..]);
@@ -246,6 +261,9 @@ fn fork_instance(
 
     copy_u64_arena(dst.globals, src.globals[..]);
     copy_u64_arena(dst.globals_hi, src.globals_hi[..]);
+    copy_exn_objs(dst.exn_objs, src.exn_objs[..]);
+    copy_u64_arena(dst.exn_vals, src.exn_vals[..]);
+    copy_u64_arena(dst.exn_vals_hi, src.exn_vals_hi[..]);
     copy_bool_arena(dst.data_dropped, src.data_dropped[..]);
     copy_bool_arena(dst.elem_dropped, src.elem_dropped[..]);
     dst.wasi = src.wasi;

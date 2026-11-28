@@ -322,7 +322,7 @@ fn test_callstack_trampoline(t: lit::T&) {
 fn test_prefix_fc_bulk_and_sat(t: lit::T&) {
     t.run("memory.fill and memory.copy instruction dispatch") { sub =>
         var mod = gosling::Module { .. };
-        mod.memories.push(gosling::MemoryType { limits: gosling::Limits { min: 1, max: 1, has_max: true } });
+        mod.memories.push(gosling::MemoryType { limits: gosling::Limits { min: 1, max: 1, min64: 1, max64: 1, has_max: true, .. } });
         let empty:   gosling::ValType[..1] = [];
         let ret_i32: gosling::ValType[1]   = [gosling::ValType.I32];
         let t0 = add_test_type(mod, empty[..], ret_i32[..]);
@@ -375,7 +375,7 @@ fn test_prefix_fc_bulk_and_sat(t: lit::T&) {
 
     t.run("memory.init and data.drop instruction dispatch") { sub =>
         var mod = gosling::Module { .. };
-        mod.memories.push(gosling::MemoryType { limits: gosling::Limits { min: 1, max: 1, has_max: true } });
+        mod.memories.push(gosling::MemoryType { limits: gosling::Limits { min: 1, max: 1, min64: 1, max64: 1, has_max: true, .. } });
         let data_payload: u8[5] = [0xAA, 0xBB, 0xCC, 0xDD, 0xEE];
         add_test_data(mod, data_payload[..], true);
 
@@ -440,7 +440,7 @@ fn test_simd_v128(t: lit::T&) {
 
     t.run("SIMD Memory Store & Load Roundtrip") { sub =>
         var mod = gosling::Module { .. };
-        mod.memories.push(gosling::MemoryType { limits: gosling::Limits { min: 1, max: 1, has_max: true } });
+        mod.memories.push(gosling::MemoryType { limits: gosling::Limits { min: 1, max: 1, min64: 1, max64: 1, has_max: true, .. } });
         let empty:   gosling::ValType[..1] = [];
         let ret_i32: gosling::ValType[1]   = [gosling::ValType.I32];
         let t0 = add_test_type(mod, empty[..], ret_i32[..]);

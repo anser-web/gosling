@@ -172,13 +172,34 @@ fn linker_register_host_memory(
 ) -> u32, bool {
     let idx = mod.memories.len as! u32;
     guard idx < 16 else { return 0, false; }
+    var lim = limits;
+    if !lim.is_mem64 {
+        if lim.min64 == 0 && lim.min > 0 { lim.min64 = lim.min; }
+        if lim.max64 == 0 && lim.max > 0 { lim.max64 = lim.max; }
+    }
     guard inst_init_memory(
-        inst, idx, limits.min, limits.max, limits.has_max, linker.limits.max_memory_pages,
+        inst, idx, lim.min, lim.max, lim.has_max, linker.limits.max_memory_pages,
     ) else {
         return 0, false;
     }
-    mod.memories.push(MemoryType { limits: limits });
+    mod.memories.push(MemoryType { limits: lim });
     guard linker_push_reg_export(linker, mod_name, field_name, ExternalKind.Memory, idx) else { return 0, false; }
+    return idx, true;
+}
+
+// Registers a host exception tag export into the store (Wasm 3.0 Exception Handling).
+fn linker_register_host_tag(
+    linker:     Linker&,
+    mod:        Module&,
+    mod_name:   const u8[:],
+    field_name: const u8[:],
+    params:     const ValType[:],
+) -> u32, bool {
+    let empty_vt: ValType[..1] = [];
+    let ti = linker_add_type(mod, params, empty_vt[..]);
+    let idx = mod.tags.len as! u32;
+    mod.tags.push(TagItem { type_idx: ti, is_import: false });
+    guard linker_push_reg_export(linker, mod_name, field_name, ExternalKind.Tag, idx) else { return 0, false; }
     return idx, true;
 }
 
@@ -215,6 +236,9 @@ fn linker_init(
     if inst.ext_mem_bytes.len > 0 { inst.ext_mem_bytes.clear(); }
     if inst.ext_tbls.len > 0 { inst.ext_tbls.clear(); }
     if inst.ext_tbl_elems.len > 0 { inst.ext_tbl_elems.clear(); }
+    if inst.exn_objs.len > 0 { inst.exn_objs.clear(); }
+    if inst.exn_vals.len > 0 { inst.exn_vals.clear(); }
+    if inst.exn_vals_hi.len > 0 { inst.exn_vals_hi.clear(); }
     if inst.globals.len > 0 { inst.globals.clear(); }
     if inst.globals_hi.len > 0 { inst.globals_hi.clear(); }
     if inst.data_dropped.len > 0 { inst.data_dropped.clear(); }
@@ -249,10 +273,12 @@ fn linker_init(
             linker, mod, inst, "spectest", "global_f64", Val { kind: ValType.F64, bits: 0x4084D4CCCCCCCCCD, bits_hi: 0 }, false,
         );
         let _, _ = linker_register_host_table(
-            linker, mod, inst, "spectest", "table", ValType.FuncRef, Limits { min: 10, max: 20, has_max: true },
+            linker, mod, inst, "spectest", "table", ValType.FuncRef,
+            Limits { min: 10, max: 20, min64: 10, max64: 20, has_max: true, .. },
         );
         let _, _ = linker_register_host_memory(
-            linker, mod, inst, "spectest", "memory", Limits { min: 1, max: 2, has_max: true },
+            linker, mod, inst, "spectest", "memory",
+            Limits { min: 1, max: 2, min64: 1, max64: 2, has_max: true, .. },
         );
     }
 }
@@ -351,6 +377,7 @@ fn linker_resolve_imports(
     tbl_map:    u32[>..]&,
     mem_map:    u32[>..]&,
     global_map: u32[>..]&,
+    tag_map:    u32[>..]&,
 ) -> TrapCode {
     let host_cnt = mod.import_func_count;
     for &imp in src.imports {
@@ -398,10 +425,11 @@ fn linker_resolve_imports(
                 let mi: i64 = found.store_index;
                 guard mi >= 0 && mi < mod.memories.len else { return TrapCode.IncompatibleImportType; }
                 let exp_mt = mod.memories[mi];
-                let cur_pg = inst_memory_size(inst, found.store_index);
-                guard cur_pg >= imp.limits.min else { return TrapCode.IncompatibleImportType; }
+                guard exp_mt.limits.is_mem64 == imp.limits.is_mem64 else { return TrapCode.IncompatibleImportType; }
+                let cur_pg: u64 = inst_memory_size(inst, found.store_index);
+                guard cur_pg >= imp.limits.min64 else { return TrapCode.IncompatibleImportType; }
                 if imp.limits.has_max {
-                    guard exp_mt.limits.has_max && exp_mt.limits.max <= imp.limits.max else {
+                    guard exp_mt.limits.has_max && exp_mt.limits.max64 <= imp.limits.max64 else {
                         return TrapCode.IncompatibleImportType;
                     }
                 }
@@ -415,6 +443,21 @@ fn linker_resolve_imports(
                     return TrapCode.IncompatibleImportType;
                 }
                 global_map.push(found.store_index);
+            },
+            Tag => {
+                let tgi: i64 = found.store_index;
+                guard tgi >= 0 && tgi < mod.tags.len else { return TrapCode.IncompatibleImportType; }
+                let exp_ti: i64 = mod.tags[tgi].type_idx;
+                let src_ti: i64 = imp.type_idx;
+                guard src_ti >= 0 && src_ti < src.types.len && exp_ti >= 0 && exp_ti < mod.types.len else {
+                    return TrapCode.IncompatibleImportType;
+                }
+                guard cross_func_type_equals(
+                    src.type_vals[..], src.types[src_ti], mod.type_vals[..], mod.types[exp_ti],
+                ) else {
+                    return TrapCode.IncompatibleImportType;
+                }
+                tag_map.push(found.store_index);
             },
         }
     }
@@ -509,6 +552,7 @@ fn remap_ir_instr(
     mem_map:       const u32[:],
     global_map:    const u32[:],
     type_map:      const u32[:],
+    tag_map:       const u32[:],
     ir_base:       u32,
     const64_base:  u32,
     br_table_base: u32,
@@ -579,6 +623,8 @@ fn remap_ir_instr(
             let ty = map_u32(type_map, ins.imm & 0x00FFFFFF);
             ins.imm = (dt << 24) | (ty & 0x00FFFFFF);
         },
+        CallRef, ReturnCallRef => { ins.imm = map_u32(type_map, ins.imm); },
+        Throw => { ins.imm = map_u32(tag_map, ins.imm); },
         RefFunc => { ins.imm = map_u32(func_map, ins.imm); },
         GlobalGet, GlobalSet, GlobalGetV128, GlobalSetV128 => { ins.imm = map_u32(global_map, ins.imm); },
         TableGet, TableSet => { ins.imm = map_u32(tbl_map, ins.imm); },
@@ -590,7 +636,7 @@ fn remap_ir_instr(
             let dm = map_u32(mem_map, 0);
             if dm != 0 { ins.op = IrOp.MemoryGrowIdx; ins.imm = dm; }
         },
-        MemorySizeIdx, MemoryGrowIdx => { ins.imm = map_u32(mem_map, ins.imm); },
+        MemorySizeIdx, MemoryGrowIdx, MemoryGrow64 => { ins.imm = map_u32(mem_map, ins.imm); },
         MemLoadIdx => {
             let dm = map_u32(mem_map, ins.r2 >> 4);
             ins.r2 = (((dm & 0xF) << 4) | (ins.r2 & 0x0F)) as! u8;
@@ -598,6 +644,16 @@ fn remap_ir_instr(
         MemStoreIdx => {
             let dm = map_u32(mem_map, ins.r0 >> 4);
             ins.r0 = (((dm & 0xF) << 4) | (ins.r0 & 0x0F)) as! u8;
+        },
+        MemLoad64 => {
+            let dm = map_u32(mem_map, ins.r2 >> 4);
+            ins.r2 = (((dm & 0xF) << 4) | (ins.r2 & 0x0F)) as! u8;
+            ins.imm += const64_base;
+        },
+        MemStore64 => {
+            let dm = map_u32(mem_map, ins.r0 >> 4);
+            ins.r0 = (((dm & 0xF) << 4) | (ins.r0 & 0x0F)) as! u8;
+            ins.imm += const64_base;
         },
         BulkOp => { ins.imm = remap_bulk_imm(ins.imm, mem_map, tbl_map, data_seg_base, elem_seg_base); },
         Const64, I64MulConst, F64AddConst, F64SubConst, F64MulConst, F64CmpConst, V128Const, SimdShuffle => {
@@ -612,7 +668,12 @@ fn remap_ir_instr(
                 let dm = map_u32(mem_map, sm);
                 if dm != sm {
                     let nmeta = (meta & (~((0xFF as u64) << 40))) | (((dm & 0xFF) as u64) << 40);
-                    ins.imm = linker_push_const64(linker, mod, nmeta);
+                    let new_ci = linker_push_const64(linker, mod, nmeta);
+                    if (meta >> 63) != 0 && (ci as i64) + 1 < mod.const64.len {
+                        let off64 = mod.const64[(ci as i64) + 1];
+                        let _ = linker_push_const64(linker, mod, off64);
+                    }
+                    ins.imm = new_ci;
                 }
             }
         },
@@ -690,9 +751,10 @@ fn linker_instantiate(
     var mem_map:    u32[>..] = [];
     var global_map: u32[>..] = [];
     var type_map:   u32[>..] = [];
+    var tag_map:    u32[>..] = [];
 
     // 1. Resolve and type-check all imports BEFORE mutating store state.
-    let tr_imp = linker_resolve_imports(linker, mod, inst, src, func_map, tbl_map, mem_map, global_map);
+    let tr_imp = linker_resolve_imports(linker, mod, inst, src, func_map, tbl_map, mem_map, global_map, tag_map);
     guard tr_imp == TrapCode.None else { return -1, tr_imp; }
 
     let new_mems = src.memories.len - src.import_mem_cnt;
@@ -700,7 +762,7 @@ fn linker_instantiate(
     guard mod.memories.len + new_mems <= 16 else { return -1, TrapCode.MemoryOutOfBounds; }
     guard mod.tables.len + new_tbls <= 256 else { return -1, TrapCode.TableOutOfBounds; }
     for mi in (src.import_mem_cnt as i64)..src.memories.len {
-        guard src.memories[mi].limits.min <= linker.limits.max_memory_pages else {
+        guard src.memories[mi].limits.min64 <= linker.limits.max_memory_pages else {
             return -1, TrapCode.MemoryOutOfBounds;
         }
     }
@@ -765,6 +827,14 @@ fn linker_instantiate(
         func_map.push(host_cnt + store_fn_base + (fi as! u32));
     }
 
+    let itag_s: i64 = src.import_tag_cnt;
+    guard itag_s >= 0 && itag_s <= src.tags.len else { return -1, TrapCode.InvalidCodeBody; }
+    for &tg in src.tags[itag_s..] {
+        let dst_tgi = mod.tags.len as! u32;
+        mod.tags.push(TagItem { type_idx: map_u32(type_map[..], tg.type_idx), is_import: false });
+        tag_map.push(dst_tgi);
+    }
+
     // 3. Evaluate and append defined globals.
     if src.uses_v128 && !mod.uses_v128 {
         mod.uses_v128 = true;
@@ -779,7 +849,17 @@ fn linker_instantiate(
         if g.is_import { continue; }
         var val_bits: u64 = g.init_val.bits;
         var val_hi:   u64 = g.init_val.bits_hi;
-        if g.init_global_idx >= 0 {
+        if g.expr_len > 0 {
+            let es: i64 = g.expr_off;
+            let ee = es + g.expr_len;
+            guard es >= 0 && es <= ee && ee <= src.raw_wasm.len else { return -1, TrapCode.InvalidCodeBody; }
+            let lo_e, hi_e, ok_e = eval_const_expr_runtime(
+                src.raw_wasm[es..ee], inst.globals[..], inst.globals_hi[..], global_map[..],
+            );
+            guard ok_e else { return -1, TrapCode.InvalidCodeBody; }
+            val_bits = lo_e;
+            val_hi = hi_e;
+        } else if g.init_global_idx >= 0 {
             let mg = map_u32(global_map[..], g.init_global_idx as! u32) as i64;
             guard mg >= 0 && mg < inst.globals.len else { return -1, TrapCode.InvalidGlobalIndex; }
             val_bits = inst.globals[mg];
@@ -794,6 +874,7 @@ fn linker_instantiate(
             init_val:        Val { kind: g.global_type.val_type, bits: val_bits, bits_hi: val_hi },
             init_global_idx: -1,
             is_import:       false,
+            ..
         });
         inst.globals.push(val_bits);
         inst.globals_hi.push(val_hi);
@@ -820,10 +901,22 @@ fn linker_instantiate(
     }
     for t in src.br_targets { mod.br_targets.push(t + ir_base); }
 
+    for &h in src.exn_handlers {
+        var nh = h;
+        nh.start_pc += ir_base;
+        nh.end_pc += ir_base;
+        nh.target_pc += ir_base;
+        if nh.kind == CATCH_TAG || nh.kind == CATCH_TAG_REF {
+            nh.tag_idx = map_u32(tag_map[..], h.tag_idx);
+        }
+        mod.exn_handlers.push(nh);
+    }
+
     let data_seg_base = mod.data_segments.len as! u32;
     for &ds in src.data_segments {
         var n_ds = ds;
         n_ds.data_off += raw_base;
+        if n_ds.expr_len > 0 { n_ds.expr_off += raw_base; }
         if !n_ds.is_passive {
             n_ds.mem_idx = map_u32(mem_map[..], ds.mem_idx);
             if n_ds.offset_global_idx >= 0 {
@@ -838,6 +931,7 @@ fn linker_instantiate(
     for &es in src.elem_segments {
         var n_es = es;
         n_es.elem_start = mod.elem_funcs.len as! u32;
+        if n_es.expr_len > 0 { n_es.expr_off += raw_base; }
         if !n_es.is_passive && !n_es.is_declarative {
             n_es.table_idx = map_u32(tbl_map[..], es.table_idx);
             if n_es.offset_global_idx >= 0 {
@@ -880,7 +974,7 @@ fn linker_instantiate(
         for &ins in src.ir[s0..s1] {
             let remapped = remap_ir_instr(
                 linker, mod, src.import_func_count, f.ext_locals, ins,
-                func_map[..], tbl_map[..], mem_map[..], global_map[..], type_map[..],
+                func_map[..], tbl_map[..], mem_map[..], global_map[..], type_map[..], tag_map[..],
                 ir_base, const64_base, br_table_base, data_seg_base, elem_seg_base,
             );
             mod.ir.push(remapped);
@@ -893,7 +987,16 @@ fn linker_instantiate(
     guard eb_i >= 0 && eb_i <= mod.elem_segments.len else { return -1, TrapCode.TableOutOfBounds; }
     for &seg in mod.elem_segments[eb_i..] {
         if seg.is_passive || seg.is_declarative { continue; }
-        let off = if seg.offset_global_idx >= 0 {
+        let off = if seg.expr_len > 0 {
+            let es: i64 = seg.expr_off;
+            let ee = es + seg.expr_len;
+            guard es >= 0 && es <= ee && ee <= mod.raw_wasm.len else { return -1, TrapCode.InvalidCodeBody; }
+            let lo_e, _, ok_e = eval_const_expr_runtime(
+                mod.raw_wasm[es..ee], inst.globals[..], inst.globals_hi[..], global_map[..],
+            );
+            guard ok_e else { return -1, TrapCode.InvalidCodeBody; }
+            lo_e as! u32
+        } else if seg.offset_global_idx >= 0 {
             let gi: i64 = seg.offset_global_idx;
             guard gi >= 0 && gi < inst.globals.len else { return -1, TrapCode.InvalidGlobalIndex; }
             inst.globals[gi] as! u32
@@ -911,14 +1014,27 @@ fn linker_instantiate(
     guard db_i >= 0 && db_i <= mod.data_segments.len else { return -1, TrapCode.MemoryOutOfBounds; }
     for &seg in mod.data_segments[db_i..] {
         if seg.is_passive { continue; }
-        let off = if seg.offset_global_idx >= 0 {
+        let off64: u64 = if seg.expr_len > 0 {
+            let es: i64 = seg.expr_off;
+            let ee = es + seg.expr_len;
+            guard es >= 0 && es <= ee && ee <= mod.raw_wasm.len else { return -1, TrapCode.InvalidCodeBody; }
+            let lo_e, _, ok_e = eval_const_expr_runtime(
+                mod.raw_wasm[es..ee], inst.globals[..], inst.globals_hi[..], global_map[..],
+            );
+            guard ok_e else { return -1, TrapCode.InvalidCodeBody; }
+            lo_e
+        } else if seg.offset_global_idx >= 0 {
             let gi: i64 = seg.offset_global_idx;
             guard gi >= 0 && gi < inst.globals.len else { return -1, TrapCode.InvalidGlobalIndex; }
-            inst.globals[gi] as! u32
+            inst.globals[gi]
         } else {
-            seg.offset
+            seg.offset64
         };
-        let tr_d = inst_memory_init(inst, seg.mem_idx, off, data_segment_slice(mod, seg));
+        let seg_mi: i64 = seg.mem_idx;
+        let is_m64 = seg_mi >= 0 && seg_mi < mod.memories.len && mod.memories[seg_mi].limits.is_mem64;
+        let eff_off: u64 = if is_m64 { off64 } else { off64 as! u32 };
+        guard eff_off <= 0xFFFFFFFF else { return -1, TrapCode.MemoryOutOfBounds; }
+        let tr_d = inst_memory_init(inst, seg.mem_idx, eff_off as! u32, data_segment_slice(mod, seg));
         guard tr_d == TrapCode.None else { return -1, tr_d; }
     }
 
@@ -944,6 +1060,7 @@ fn linker_instantiate(
             Table => map_u32(tbl_map[..], ex.index),
             Memory => map_u32(mem_map[..], ex.index),
             Global => map_u32(global_map[..], ex.index),
+            Tag => map_u32(tag_map[..], ex.index),
         };
         var le = LinkedExport {
             field_hash:  ex.name_hash,

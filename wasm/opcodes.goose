@@ -14,6 +14,8 @@ const OP_BLOCK:                u8 = 0x02;
 const OP_LOOP:                 u8 = 0x03;
 const OP_IF:                   u8 = 0x04;
 const OP_ELSE:                 u8 = 0x05;
+const OP_THROW:                u8 = 0x08;
+const OP_THROW_REF:            u8 = 0x0A;
 const OP_END:                  u8 = 0x0B;
 const OP_BR:                   u8 = 0x0C;
 const OP_BR_IF:                u8 = 0x0D;
@@ -23,6 +25,9 @@ const OP_CALL:                 u8 = 0x10;
 const OP_CALL_INDIRECT:        u8 = 0x11;
 const OP_RETURN_CALL:          u8 = 0x12;
 const OP_RETURN_CALL_INDIRECT: u8 = 0x13;
+const OP_CALL_REF:             u8 = 0x14;
+const OP_RETURN_CALL_REF:      u8 = 0x15;
+const OP_TRY_TABLE:            u8 = 0x1F;
 
 // Parametric instructions
 const OP_DROP:         u8 = 0x1A;
@@ -223,10 +228,13 @@ const OP_I64_EXTEND8_S:  u8 = 0xC2;
 const OP_I64_EXTEND16_S: u8 = 0xC3;
 const OP_I64_EXTEND32_S: u8 = 0xC4;
 
-// Reference instructions (Wasm 2.0)
-const OP_REF_NULL:    u8 = 0xD0;
-const OP_REF_IS_NULL: u8 = 0xD1;
-const OP_REF_FUNC:    u8 = 0xD2;
+// Reference instructions (Wasm 2.0 + Wasm 3.0 Typed Function References)
+const OP_REF_NULL:        u8 = 0xD0;
+const OP_REF_IS_NULL:     u8 = 0xD1;
+const OP_REF_FUNC:        u8 = 0xD2;
+const OP_REF_AS_NON_NULL: u8 = 0xD4;
+const OP_BR_ON_NULL:      u8 = 0xD5;
+const OP_BR_ON_NON_NULL:  u8 = 0xD6;
 
 // Prefix 0xFC (Non-trapping float-to-int & Bulk memory)
 const OP_PREFIX_FC:              u8  = 0xFC;
@@ -492,3 +500,25 @@ const OP_SIMD_I32X4_TRUNC_SAT_F64_SZ: u32 = 0xFC;
 const OP_SIMD_I32X4_TRUNC_SAT_F64_UZ: u32 = 0xFD;
 const OP_SIMD_F64X2_CONVERT_LO_I32_S: u32 = 0xFE;
 const OP_SIMD_F64X2_CONVERT_LO_I32_U: u32 = 0xFF;
+
+// Wasm 3.0 Relaxed SIMD (0xFD 0x100..0x113, all 20 opcodes)
+const OP_SIMD_I8X16_RELAXED_SWIZZLE:       u32 = 0x100;
+const OP_SIMD_I32X4_RELAXED_TRUNC_F32_S:   u32 = 0x101;
+const OP_SIMD_I32X4_RELAXED_TRUNC_F32_U:   u32 = 0x102;
+const OP_SIMD_I32X4_RELAXED_TRUNC_F64_SZ:  u32 = 0x103;
+const OP_SIMD_I32X4_RELAXED_TRUNC_F64_UZ:  u32 = 0x104;
+const OP_SIMD_F32X4_RELAXED_MADD:          u32 = 0x105;
+const OP_SIMD_F32X4_RELAXED_NMADD:         u32 = 0x106;
+const OP_SIMD_F64X2_RELAXED_MADD:          u32 = 0x107;
+const OP_SIMD_F64X2_RELAXED_NMADD:         u32 = 0x108;
+const OP_SIMD_I8X16_RELAXED_LANESELECT:    u32 = 0x109;
+const OP_SIMD_I16X8_RELAXED_LANESELECT:    u32 = 0x10A;
+const OP_SIMD_I32X4_RELAXED_LANESELECT:    u32 = 0x10B;
+const OP_SIMD_I64X2_RELAXED_LANESELECT:    u32 = 0x10C;
+const OP_SIMD_F32X4_RELAXED_MIN:           u32 = 0x10D;
+const OP_SIMD_F32X4_RELAXED_MAX:           u32 = 0x10E;
+const OP_SIMD_F64X2_RELAXED_MIN:           u32 = 0x10F;
+const OP_SIMD_F64X2_RELAXED_MAX:           u32 = 0x110;
+const OP_SIMD_I16X8_RELAXED_Q15MULR_S:     u32 = 0x111;
+const OP_SIMD_I16X8_RELAXED_DOT_I8_I7_S:   u32 = 0x112;
+const OP_SIMD_I32X4_RELAXED_DOT_I8_I7_ADD: u32 = 0x113;

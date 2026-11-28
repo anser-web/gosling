@@ -129,6 +129,13 @@ struct ExtTableDesc {
     elem_off:  i64     = 0,
 }
 
+// Runtime exception instance payload for Wasm 3.0 Exception Handling (`throw` / `throw_ref` / `exnref`).
+struct ExnObject {
+    tag_idx:   u32 = 0,
+    val_start: u32 = 0,
+    val_len:   u16 = 0,
+}
+
 // Mutable sandbox execution state, decoupled from the immutable validated `Module` blueprint.
 root struct Instance {
     limits:          SandboxLimits      = SandboxLimits { .. },
@@ -144,6 +151,9 @@ root struct Instance {
     ext_mem_bytes:   u8[>..]            = [],
     ext_tbls:        ExtTableDesc[>..]  = [],
     ext_tbl_elems:   u32[>..]           = [],
+    exn_objs:        ExnObject[>..]     = [],
+    exn_vals:        u64[>..]           = [],
+    exn_vals_hi:     u64[>..]           = [],
     globals:         u64[>..]           = [],
     globals_hi:      u64[>..]           = [],
     regs:            u64[>..]           = [],

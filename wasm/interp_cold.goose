@@ -115,7 +115,7 @@ fn init_ref_locals_for_fn(inst: Instance&, mod: const Module&, fn_body: const Fu
     let l_end = l_start + fn_body.local_decl_len;
     guard l_start >= 0 && l_start <= l_end && l_end <= mod.local_decls.len else { return; }
     for &grp in mod.local_decls[l_start..l_end] {
-        let def_bits: u64 = if grp.val_type == ValType.FuncRef || grp.val_type == ValType.ExternRef {
+        let def_bits: u64 = if is_ref_type(grp.val_type) {
             REF_NULL_BITS
         } else {
             0
@@ -148,7 +148,7 @@ fn init_ext_frame_for_fn(inst: Instance&, mod: const Module&, fn_body: const Fun
     let l_end = l_start + fn_body.local_decl_len;
     guard l_start >= 0 && l_start <= l_end && l_end <= mod.local_decls.len else { return; }
     for &grp in mod.local_decls[l_start..l_end] {
-        let def_bits: u64 = if grp.val_type == ValType.FuncRef || grp.val_type == ValType.ExternRef {
+        let def_bits: u64 = if is_ref_type(grp.val_type) {
             REF_NULL_BITS
         } else {
             0
@@ -281,11 +281,16 @@ fn exec_cold_bulk(inst: Instance&, mod: const Module&, exec: ExecState&, fp: i64
 
     match sub {
         OP_FC_MEMORY_INIT => {
+            let mem_idx = (ins.imm >> 20) & 0xF;
+            let data_idx = ins.imm & 0x000FFFFF;
+            let mi: i64 = mem_idx;
+            let is_m64 = mi >= 0 && mi < mod.memories.len && mod.memories[mi].limits.is_mem64;
+            if is_m64 {
+                guard fregs[ins.r0] <= 0xFFFFFFFF else { return TrapCode.MemoryOutOfBounds; }
+            }
             let dst = fregs[ins.r0] as! u32;
             let src_offset = fregs[ins.r1] as! u32;
             let count = fregs[ins.r2] as! u32;
-            let mem_idx = (ins.imm >> 20) & 0xF;
-            let data_idx = ins.imm & 0x000FFFFF;
             guard data_idx < mod.data_segments.len && data_idx < inst.data_dropped.len else {
                 return TrapCode.MemoryOutOfBounds;
             }
@@ -317,11 +322,18 @@ fn exec_cold_bulk(inst: Instance&, mod: const Module&, exec: ExecState&, fp: i64
             return TrapCode.None;
         },
         OP_FC_MEMORY_COPY => {
+            let dst_m = (ins.imm >> 4) & 0xF;
+            let src_m = ins.imm & 0xF;
+            let dmi: i64 = dst_m;
+            let smi: i64 = src_m;
+            let dm64 = dmi >= 0 && dmi < mod.memories.len && mod.memories[dmi].limits.is_mem64;
+            let sm64 = smi >= 0 && smi < mod.memories.len && mod.memories[smi].limits.is_mem64;
+            if dm64 { guard fregs[ins.r0] <= 0xFFFFFFFF else { return TrapCode.MemoryOutOfBounds; } }
+            if sm64 { guard fregs[ins.r1] <= 0xFFFFFFFF else { return TrapCode.MemoryOutOfBounds; } }
+            if dm64 && sm64 { guard fregs[ins.r2] <= 0xFFFFFFFF else { return TrapCode.MemoryOutOfBounds; } }
             let dst = fregs[ins.r0] as! u32;
             let src = fregs[ins.r1] as! u32;
             let count = fregs[ins.r2] as! u32;
-            let dst_m = (ins.imm >> 4) & 0xF;
-            let src_m = ins.imm & 0xF;
             guard inst_memory_check_bounds(inst, dst_m, dst, count)
                 && inst_memory_check_bounds(inst, src_m, src, count)
             else {
@@ -331,10 +343,17 @@ fn exec_cold_bulk(inst: Instance&, mod: const Module&, exec: ExecState&, fp: i64
             return inst_memory_copy(inst, dst_m, src_m, dst, src, count);
         },
         OP_FC_MEMORY_FILL => {
+            let mem_idx = ins.imm & 0xF;
+            let mi: i64 = mem_idx;
+            let is_m64 = mi >= 0 && mi < mod.memories.len && mod.memories[mi].limits.is_mem64;
+            if is_m64 {
+                guard fregs[ins.r0] <= 0xFFFFFFFF && fregs[ins.r2] <= 0xFFFFFFFF else {
+                    return TrapCode.MemoryOutOfBounds;
+                }
+            }
             let dst = fregs[ins.r0] as! u32;
             let val = (fregs[ins.r1] & 0xFF) as! u8;
             let count = fregs[ins.r2] as! u32;
-            let mem_idx = ins.imm & 0xF;
             guard inst_memory_check_bounds(inst, mem_idx, dst, count) else {
                 return TrapCode.MemoryOutOfBounds;
             }
@@ -596,5 +615,30 @@ fn exec_cold_mem_idx(inst: Instance&, fp: i64, ins: IrInstr) -> TrapCode {
         guard fhi.len == MAX_FRAME_SLOTS else { return TrapCode.ValueStackExhausted; }
         return inst_memory_v128_store(inst, mem_idx, eff, fregs[ins.r2], fhi[ins.r2]);
     }
+    return inst_memory_store(inst, mem_idx, kind, eff, fregs[ins.r2]);
+}
+
+// Executes Memory64 (`is_mem64 == true`) load/store with 64-bit base and overflow-checked 64-bit offset.
+fn exec_cold_mem64(inst: Instance&, mod: const Module&, fp: i64, ins: IrInstr) -> TrapCode {
+    let f_end = fp + MAX_FRAME_SLOTS;
+    guard fp >= 0 && fp <= f_end && f_end <= inst.regs.len else { return TrapCode.ValueStackExhausted; }
+    let fregs = inst.regs[fp..f_end];
+    guard fregs.len == MAX_FRAME_SLOTS else { return TrapCode.ValueStackExhausted; }
+    let ci: i64 = ins.imm;
+    guard ci >= 0 && ci < mod.const64.len else { return TrapCode.MemoryOutOfBounds; }
+    let base64 = fregs[ins.r1];
+    let off64 = mod.const64[ci];
+    guard base64 <= 0xFFFFFFFFFFFFFFFF - off64 else { return TrapCode.MemoryOutOfBounds; }
+    let eff = base64 + off64;
+    if ins.op == IrOp.MemLoad64 {
+        let mem_idx: u32 = ins.r2 >> 4;
+        let kind:    u8  = ins.r2 & 0x0F;
+        let v, tr_l = inst_memory_load(inst, mem_idx, kind, eff);
+        guard tr_l == TrapCode.None else { return tr_l; }
+        fregs[ins.r0] = v;
+        return TrapCode.None;
+    }
+    let mem_idx: u32 = ins.r0 >> 4;
+    let kind:    u8  = ins.r0 & 0x0F;
     return inst_memory_store(inst, mem_idx, kind, eff, fregs[ins.r2]);
 }
