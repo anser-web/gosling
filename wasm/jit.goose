@@ -2,8 +2,8 @@
 // Copyright (c) 2026 Lemon4ksan
 
 // Baseline x86-64 JIT compiler and Sans-IO execution bridge for gosling.
-// Lowers validated 8-byte register IR (`Module.ir`) into strict W^X RX native code
-// while falling back to `step_exec()` for cold/host/SIMD/bulk instructions.
+// Lowers validated 8-byte register IR (`Module.ir`) in O(N) linear time into strict W^X RX
+// native code with hardware RSB call/ret fast path, basic-block GPR/XMM caching, and inner-loop pinning.
 namespace gosling;
 
 import std;
@@ -16,7 +16,9 @@ import .interp_cold;
 import .exec;
 import .instance;
 import .jit_x64;
+import .jit_regcache;
 import .jit_emit;
+import .jit_loop;
 import .jit_ops;
 import .jit_branch;
 
@@ -44,50 +46,143 @@ fn jit_free(jit: JitModule&) {
     if jit.pc_offsets.len > 0 { jit.pc_offsets.clear(); }
 }
 
+inline fn jit_mark_leader(bits: u64[:], pc: i64, ir_len: i64) {
+    guard pc >= 0 && pc <= ir_len else { return; }
+    let w = pc >> 6;
+    guard w < bits.len else { return; }
+    bits[w] |= (1 as u64) << ((pc & 63) as! u64);
+}
+
+inline fn jit_is_leader(bits: const u64[:], pc: i64) -> bool {
+    let w = pc >> 6;
+    guard pc >= 0 && w < bits.len else { return true; }
+    return (bits[w] & ((1 as u64) << ((pc & 63) as! u64))) != 0;
+}
+
+// Single O(N) pass marking every basic-block leader (function entries and all branch targets).
+fn jit_build_leader_bits(mod: const Module&, bits: u64[>..]&) {
+    let n = mod.ir.len;
+    let words = ((n + 1) >> 6) + 1;
+    bits.resize(words, 0);
+    let bs = bits[..];
+    jit_mark_leader(bs, 0, n);
+    jit_mark_leader(bs, n, n);
+    for &f in mod.funcs {
+        jit_mark_leader(bs, f.ir_start, n);
+    }
+    for t in mod.br_targets {
+        jit_mark_leader(bs, t, n);
+    }
+    for &ins, pc in mod.ir {
+        if ins.op == IrOp.Br || jit_is_cond_branch_op(ins.op) {
+            jit_mark_leader(bs, ins.imm, n);
+        }
+        if ins.op == IrOp.Br || ins.op == IrOp.BrTable || ins.op == IrOp.TrapUnreach
+            || ins.op == IrOp.CallInternal || ins.op == IrOp.Ret0 || ins.op == IrOp.Ret1
+            || ins.op == IrOp.RetI32Add || ins.op == IrOp.RetN
+        {
+            jit_mark_leader(bs, pc + 1, n);
+        }
+    }
+}
+
 // Compiles a validated `Module`'s register IR into a strict W^X RX x86-64 code buffer.
-// Returns `false` if the host is not x86-64, `mod` is unvalidated, or allocation fails.
+// Returns `false` if the host is not x86-64, `mod` is unvalidated, IR exceeds 24-bit PC space, or allocation fails.
 fn jit_compile_module(jit: JitModule&, mod: const Module&) -> bool {
     jit_free(jit);
-    guard mod.validated && native_jit_is_supported() != 0 else { return false; }
+    guard mod.validated && native_jit_is_supported() != 0 && mod.ir.len < 0x00FFFFFF else { return false; }
+
+    let is_sysv = native_jit_abi() != 0;
+    var leader_bits: u64[>..] = [];
+    jit_build_leader_bits(mod, leader_bits);
 
     var b = JitBuilder { .. };
-    jit_emit_prologue(b, native_jit_abi() != 0);
+    jit_emit_prologue(b, is_sysv);
+
+    var rc = RegCache { .. };
+    var lp = JitLoopPlan { .. };
+    let lbits = leader_bits[..];
 
     for &ins, pc in mod.ir {
+        let cur_is_leader = jit_is_leader(lbits, pc);
+        let next_is_leader = jit_is_leader(lbits, pc + 1);
+        if cur_is_leader {
+            rc_flush_all_and_clear(b.code, rc);
+            lp = jit_try_plan_inner_loop(mod, lbits, pc);
+        }
         jit.pc_offsets.push(b.code.len as! u32);
+        if cur_is_leader && lp.active {
+            jit_emit_loop_preheader(b.code, rc, lp);
+        }
         let cur_pc = pc as! u32;
 
         if ins.op == IrOp.CallInternal {
+            rc_flush_all_and_clear(b.code, rc);
+            jit.pc_offsets[pc] = b.code.len as! u32;
             jit_emit_call_internal(b, mod, cur_pc, ins);
         } else if ins.op == IrOp.Ret0 || ins.op == IrOp.Ret1 || ins.op == IrOp.RetI32Add || ins.op == IrOp.RetN {
+            rc_flush_all_and_clear(b.code, rc);
+            jit.pc_offsets[pc] = b.code.len as! u32;
             jit_emit_return(b, cur_pc, ins);
-        } else if jit_emit_branch_op(b, mod, cur_pc, ins) {
-        } else if jit_emit_misc_op(b, cur_pc, ins) {
-        } else if jit_emit_mem_op(b, cur_pc, ins) {
-        } else if jit_emit_i32_op(b, cur_pc, ins) {
-        } else if jit_emit_i64_op(b, cur_pc, ins) {
-        } else if jit_emit_float_and_conv(b, ins) {
+        } else if jit_emit_branch_op(b, rc, jit.pc_offsets, lp, mod, cur_pc, ins, cur_is_leader, next_is_leader) {
+        } else if jit_emit_misc_op(b, rc, cur_pc, ins) {
+        } else if jit_emit_mem_op(b, rc, cur_pc, ins) {
+        } else if jit_emit_i32_op(b, rc, cur_pc, ins) {
+        } else if jit_emit_i64_op(b, rc, cur_pc, ins) {
+        } else if jit_emit_float_and_conv(b, rc, ins) {
         } else {
             // Cold/rare instruction (imports, indirect/ext calls, SIMD, bulk, popcnt, conv_cold)
+            rc_flush_all_and_clear(b.code, rc);
+            jit.pc_offsets[pc] = b.code.len as! u32;
             jit_emit_exit_now(b, cur_pc, JIT_TRAP_NONE, RUN_COLD);
+        }
+
+        if lp.active && pc >= lp.tail_pc {
+            lp.active = false;
         }
     }
 
     // End-of-IR sentinel offset
+    rc_flush_all_and_clear(b.code, rc);
     jit.pc_offsets.push(b.code.len as! u32);
     jit_emit_exit_now(b, mod.ir.len as! u32, JIT_TRAP_NONE, RUN_DONE);
 
-    // Emit out-of-line cold bailout stubs (keeps hot L1i code dense)
+    // Emit out-of-line cold bailouts and CallInternal combined csp/flush checks
     for &bf in b.bail_fixups {
         patch_rel32(b.code, bf.disp_off, b.code.len);
-        jit_emit_exit_now(b, bf.resume_pc, bf.trap, bf.status, bf.zero_fuel);
+        if bf.status == JIT_BAIL_CSP_CHECK {
+            x64_cmp_rm_disp(b.code, true, RBP, RBX, CTX_FRAMES_LEN);
+            let oob_csp = x64_jcc_rel32(b.code, CC_AE);
+            let fl_c = x64_call_rel32(b.code);
+            jit_add_pc_fixup(b, fl_c, JIT_FIXUP_FLUSH);
+            let ret_j = x64_jmp_rel32(b.code);
+            patch_rel32(b.code, ret_j, bf.resume_off);
+            patch_rel32(b.code, oob_csp, b.code.len);
+            jit_emit_exit_now(b, bf.resume_pc, JIT_TRAP_CALL_STK, RUN_TRAP);
+        } else {
+            jit_emit_exit_now(b, bf.resume_pc, bf.trap, bf.status, bf.zero_fuel);
+        }
     }
 
-    // Emit shared exit epilogue and patch all exit & branch fixups
-    let exit_off = jit_emit_epilogue(b);
+    // Emit out-of-line promoted loop fuel bailouts (and clean BrIf* back-edge resume trampolines)
+    jit_emit_loop_bail_stubs(b, jit.pc_offsets);
+
+    // Emit shared runtime stubs and exit epilogue, then patch all fixups
+    let flush_off = jit_emit_flush_native_stub(b);
+    let slow_r0_off, slow_r1_off, slow_r1_r0_off = jit_emit_slow_ret_stubs(b);
+    let exit_off = jit_emit_epilogue(b, is_sysv);
+
     for &pf in b.pc_fixups {
         if pf.target_pc == JIT_FIXUP_EXIT {
             patch_rel32(b.code, pf.disp_off, exit_off);
+        } else if pf.target_pc == JIT_FIXUP_FLUSH {
+            patch_rel32(b.code, pf.disp_off, flush_off);
+        } else if pf.target_pc == JIT_FIXUP_SLOW_RET0 {
+            patch_rel32(b.code, pf.disp_off, slow_r0_off);
+        } else if pf.target_pc == JIT_FIXUP_SLOW_RET1 {
+            patch_rel32(b.code, pf.disp_off, slow_r1_off);
+        } else if pf.target_pc == JIT_FIXUP_SLOW_RET1_R0 {
+            patch_rel32(b.code, pf.disp_off, slow_r1_r0_off);
         } else {
             let tpc: i64 = pf.target_pc;
             guard tpc < jit.pc_offsets.len else {

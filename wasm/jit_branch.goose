@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lemon4ksan
 
-// x86-64 code generation for branches, fused compare-branch superinstructions,
-// `br_table`, globals, moves, select, and reference ops.
+// Register-cached x86-64 code generation for branches, promoted inner-loop back-edges,
+// `br_table`, globals, moves, branchless `select`, div/rem, bit-scan, and FP comparisons.
 namespace gosling;
 
 import std;
@@ -10,134 +10,292 @@ import .ir;
 import .module;
 import .state;
 import .jit_x64;
+import .jit_regcache;
 import .jit_emit;
+import .jit_loop;
 
-inline fn jit_emit_i32_br(b: JitBuilder&, cur_pc: u32, ins: IrInstr, inv_cc: u8) {
+// Emits a conditional fuel-checked branch with live cache preservation across non-leader fallthrough,
+// or a zero-reload back-edge jump when closing a promoted inner loop.
+fn jit_emit_cond_branch_rc(
+    b:              JitBuilder&,
+    rc:             RegCache&,
+    pc_offsets:     u32[>..]&,
+    loop_plan:      const JitLoopPlan&,
+    cur_pc:         u32,
+    inv_cc:         u8,
+    cost:           u8,
+    target_pc:      u32,
+    cur_is_leader:  bool,
+    next_is_leader: bool,
+) {
     let c .= b.code;
-    x64_load_disp(c, false, RAX, R12, jit_reg_off(ins.r1));
-    x64_cmp_rm_disp(c, false, RAX, R12, jit_reg_off(ins.r2));
-    jit_emit_cond_fuel_branch(b, inv_cc, ins.r0, cur_pc, ins.imm);
+    if loop_plan.active && cur_pc == loop_plan.tail_pc && target_pc == loop_plan.head_pc {
+        let skip = x64_jcc_rel32(c, inv_cc);
+        rc_flush_unpinned_dirty_keep(c, rc);
+        if cost > 0 {
+            x64_alu_ri(c, true, 5, R15, cost);
+            let fb = x64_jcc_rel32(c, CC_B);
+            let need_res = !cur_is_leader;
+            jit_record_loop_bail(b, rc, fb, cur_pc, target_pc, cost, need_res);
+        }
+        let back = x64_jmp_rel32(c);
+        patch_rel32(c, back, loop_plan.hot_off);
+        patch_rel32(c, skip, c.len);
+        rc_flush_all_and_clear(c, rc);
+        return;
+    }
+
+    let skip = x64_jcc_rel32(c, inv_cc);
+    rc_flush_dirty_keep(c, rc);
+    if !cur_is_leader && cur_pc < pc_offsets.len {
+        pc_offsets[cur_pc] = c.len as! u32;
+    }
+    jit_emit_fuel_jump(b, cost, cur_pc, target_pc);
+    patch_rel32(c, skip, c.len);
+    if next_is_leader {
+        rc_flush_all_and_clear(c, rc);
+    }
 }
 
-inline fn jit_emit_i32_br_imm(b: JitBuilder&, cur_pc: u32, ins: IrInstr, inv_cc: u8, signed_imm: bool) {
+// Emits a mutating loop branch (`I32AddBrIf*`/`I32IncBrIf*`/`I32DecBrIf`) whose `OutOfFuel` resumes at `ins.imm`.
+fn jit_emit_loop_branch_rc(
+    b:              JitBuilder&,
+    rc:             RegCache&,
+    loop_plan:      const JitLoopPlan&,
+    cur_pc:         u32,
+    inv_cc:         u8,
+    cost:           u8,
+    target_pc:      u32,
+    next_is_leader: bool,
+) {
+    let c .= b.code;
+    if loop_plan.active && cur_pc == loop_plan.tail_pc && target_pc == loop_plan.head_pc {
+        let skip = x64_jcc_rel32(c, inv_cc);
+        rc_flush_unpinned_dirty_keep(c, rc);
+        if cost > 0 {
+            x64_alu_ri(c, true, 5, R15, cost);
+            let fb = x64_jcc_rel32(c, CC_B);
+            jit_record_loop_bail(b, rc, fb, target_pc, target_pc, cost, false);
+        }
+        let back = x64_jmp_rel32(c);
+        patch_rel32(c, back, loop_plan.hot_off);
+        patch_rel32(c, skip, c.len);
+        rc_flush_all_and_clear(c, rc);
+        return;
+    }
+
+    let skip = x64_jcc_rel32(c, inv_cc);
+    rc_flush_dirty_keep(c, rc);
+    jit_emit_fuel_jump(b, cost, target_pc, target_pc);
+    patch_rel32(c, skip, c.len);
+    if next_is_leader {
+        rc_flush_all_and_clear(c, rc);
+    }
+}
+
+inline fn jit_emit_i32_br(
+    b:              JitBuilder&,
+    rc:             RegCache&,
+    pc_offsets:     u32[>..]&,
+    lp:             const JitLoopPlan&,
+    cur_pc:         u32,
+    ins:            IrInstr,
+    inv_cc:         u8,
+    cur_is_leader:  bool,
+    next_is_leader: bool,
+) {
+    let c .= b.code;
+    let p1 = rc_get_gpr(c, rc, ins.r1);
+    let p2 = rc_get_gpr(c, rc, ins.r2, p1);
+    x64_alu_rr(c, false, 0x39, p1, p2);
+    jit_emit_cond_branch_rc(b, rc, pc_offsets, lp, cur_pc, inv_cc, ins.r0, ins.imm, cur_is_leader, next_is_leader);
+}
+
+inline fn jit_emit_i32_br_imm(
+    b:              JitBuilder&,
+    rc:             RegCache&,
+    pc_offsets:     u32[>..]&,
+    lp:             const JitLoopPlan&,
+    cur_pc:         u32,
+    ins:            IrInstr,
+    inv_cc:         u8,
+    signed_imm:     bool,
+    cur_is_leader:  bool,
+    next_is_leader: bool,
+) {
     let c .= b.code;
     let imm_v: i32 = if signed_imm { ins.r2 as! i8 } else { ins.r2 };
-    x64_load_disp(c, false, RAX, R12, jit_reg_off(ins.r1));
-    x64_alu_ri(c, false, 7, RAX, imm_v);
-    jit_emit_cond_fuel_branch(b, inv_cc, ins.r0, cur_pc, ins.imm);
+    let p1 = rc_get_gpr(c, rc, ins.r1);
+    x64_alu_ri(c, false, 7, p1, imm_v);
+    jit_emit_cond_branch_rc(b, rc, pc_offsets, lp, cur_pc, inv_cc, ins.r0, ins.imm, cur_is_leader, next_is_leader);
 }
 
-inline fn jit_emit_f64_br(b: JitBuilder&, cur_pc: u32, ins: IrInstr, swap: bool, inv_cc: u8, is_const: bool) {
+inline fn jit_emit_f64_br(
+    b:              JitBuilder&,
+    rc:             RegCache&,
+    pc_offsets:     u32[>..]&,
+    lp:             const JitLoopPlan&,
+    cur_pc:         u32,
+    ins:            IrInstr,
+    swap:           bool,
+    inv_cc:         u8,
+    is_const:       bool,
+    cur_is_leader:  bool,
+    next_is_leader: bool,
+) {
     let c .= b.code;
-    x64_xmm_load_disp(c, true, 0, R12, jit_reg_off(ins.r1));
+    let x1 = rc_get_xmm(c, rc, ins.r1, true);
     if is_const {
-        jit_load_const_f64(c, 1, ins.r2);
+        if !swap {
+            x64_load_disp(c, true, RDX, RBX, CTX_CONSTS);
+            x64_ucomi_mem(c, true, x1, RDX, (ins.r2 as i32) * 8);
+        } else {
+            jit_load_const_f64(c, 1, ins.r2);
+            x64_ucomi(c, true, 1, x1);
+        }
     } else {
-        x64_xmm_load_disp(c, true, 1, R12, jit_reg_off(ins.r2));
+        let x2 = rc_get_xmm(c, rc, ins.r2, true, x1);
+        x64_ucomi(c, true, if swap { x2 } else { x1 }, if swap { x1 } else { x2 });
     }
-    x64_ucomi(c, true, if swap { 1 } else { 0 }, if swap { 0 } else { 1 });
-    jit_emit_cond_fuel_branch(b, inv_cc, ins.r0, cur_pc, ins.imm);
+    jit_emit_cond_branch_rc(b, rc, pc_offsets, lp, cur_pc, inv_cc, ins.r0, ins.imm, cur_is_leader, next_is_leader);
 }
 
-inline fn jit_emit_add_br(b: JitBuilder&, ins: IrInstr, inv_cc: u8) {
+inline fn jit_emit_add_br(
+    b:              JitBuilder&,
+    rc:             RegCache&,
+    lp:             const JitLoopPlan&,
+    cur_pc:         u32,
+    ins:            IrInstr,
+    inv_cc:         u8,
+    next_is_leader: bool,
+) {
     let c .= b.code;
-    x64_load_disp(c, false, RAX, R12, jit_reg_off(ins.r0));
-    x64_load_disp(c, false, RCX, R12, jit_reg_off(ins.r1));
-    x64_alu_rr(c, false, 0x01, RAX, RCX);
-    x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-    x64_cmp_rm_disp(c, false, RAX, R12, jit_reg_off(ins.r2));
-    jit_emit_cond_fuel_branch(b, inv_cc, 4, ins.imm, ins.imm);
+    let p0 = rc_get_gpr(c, rc, ins.r0);
+    let p1 = rc_get_gpr(c, rc, ins.r1, p0);
+    let p2 = rc_get_gpr(c, rc, ins.r2, p0, p1);
+    x64_alu_rr(c, false, 0x01, p0, p1);
+    rc_mark_gpr_dirty(rc, ins.r0);
+    x64_alu_rr(c, false, 0x39, p0, p2);
+    jit_emit_loop_branch_rc(b, rc, lp, cur_pc, inv_cc, 4, ins.imm, next_is_leader);
 }
 
-inline fn jit_emit_inc_br(b: JitBuilder&, ins: IrInstr, inv_cc: u8) {
+inline fn jit_emit_inc_br(
+    b:              JitBuilder&,
+    rc:             RegCache&,
+    lp:             const JitLoopPlan&,
+    cur_pc:         u32,
+    ins:            IrInstr,
+    inv_cc:         u8,
+    next_is_leader: bool,
+) {
     let c .= b.code;
-    x64_load_disp(c, false, RAX, R12, jit_reg_off(ins.r0));
-    x64_alu_ri(c, false, 0, RAX, 1);
-    x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-    x64_cmp_rm_disp(c, false, RAX, R12, jit_reg_off(ins.r1));
-    jit_emit_cond_fuel_branch(b, inv_cc, ins.r2, ins.imm, ins.imm);
+    let p0 = rc_get_gpr(c, rc, ins.r0);
+    let p1 = rc_get_gpr(c, rc, ins.r1, p0);
+    x64_alu_ri(c, false, 0, p0, 1);
+    rc_mark_gpr_dirty(rc, ins.r0);
+    x64_alu_rr(c, false, 0x39, p0, p1);
+    jit_emit_loop_branch_rc(b, rc, lp, cur_pc, inv_cc, ins.r2, ins.imm, next_is_leader);
 }
 
-fn jit_emit_branch_op(b: JitBuilder&, mod: const Module&, cur_pc: u32, ins: IrInstr) -> bool {
+fn jit_emit_branch_op(
+    b:              JitBuilder&,
+    rc:             RegCache&,
+    pc_offsets:     u32[>..]&,
+    lp:             const JitLoopPlan&,
+    mod:            const Module&,
+    cur_pc:         u32,
+    ins:            IrInstr,
+    cur_is_leader:  bool,
+    next_is_leader: bool,
+) -> bool {
     let c .= b.code;
     match ins.op {
-        Br => { jit_emit_fuel_jump(b, ins.r0, cur_pc, ins.imm); },
-        BrIf, BrIfZero => {
-            x64_load_disp(c, false, RAX, R12, jit_reg_off(ins.r1));
-            x64_test_rr(c, false, RAX, RAX);
-            jit_emit_cond_fuel_branch(b, if ins.op == IrOp.BrIf { CC_E } else { CC_NE }, ins.r0, cur_pc, ins.imm);
+        Br => {
+            rc_flush_all_and_clear(c, rc);
+            if cur_pc < pc_offsets.len { pc_offsets[cur_pc] = c.len as! u32; }
+            jit_emit_fuel_jump(b, ins.r0, cur_pc, ins.imm);
         },
-        BrIfI32Eq => { jit_emit_i32_br(b, cur_pc, ins, CC_NE); },
-        BrIfI32Ne => { jit_emit_i32_br(b, cur_pc, ins, CC_E); },
-        BrIfI32LtS => { jit_emit_i32_br(b, cur_pc, ins, CC_GE); },
-        BrIfI32LtU => { jit_emit_i32_br(b, cur_pc, ins, CC_AE); },
-        BrIfI32GtS => { jit_emit_i32_br(b, cur_pc, ins, CC_LE); },
-        BrIfI32GtU => { jit_emit_i32_br(b, cur_pc, ins, CC_BE); },
-        BrIfI32LeS => { jit_emit_i32_br(b, cur_pc, ins, CC_G); },
-        BrIfI32LeU => { jit_emit_i32_br(b, cur_pc, ins, CC_A); },
-        BrIfI32GeS => { jit_emit_i32_br(b, cur_pc, ins, CC_L); },
-        BrIfI32GeU => { jit_emit_i32_br(b, cur_pc, ins, CC_B); },
-        BrIfI32EqImm => { jit_emit_i32_br_imm(b, cur_pc, ins, CC_NE, true); },
-        BrIfI32NeImm => { jit_emit_i32_br_imm(b, cur_pc, ins, CC_E, true); },
-        BrIfI32LtSImm => { jit_emit_i32_br_imm(b, cur_pc, ins, CC_GE, true); },
-        BrIfI32LtUImm => { jit_emit_i32_br_imm(b, cur_pc, ins, CC_AE, false); },
-        BrIfI32GtSImm => { jit_emit_i32_br_imm(b, cur_pc, ins, CC_LE, true); },
-        BrIfI32GtUImm => { jit_emit_i32_br_imm(b, cur_pc, ins, CC_BE, false); },
-        BrIfI32LeSImm => { jit_emit_i32_br_imm(b, cur_pc, ins, CC_G, true); },
-        BrIfI32LeUImm => { jit_emit_i32_br_imm(b, cur_pc, ins, CC_A, false); },
-        BrIfI32GeSImm => { jit_emit_i32_br_imm(b, cur_pc, ins, CC_L, true); },
-        BrIfI32GeUImm => { jit_emit_i32_br_imm(b, cur_pc, ins, CC_B, false); },
-        BrIfF64Lt => { jit_emit_f64_br(b, cur_pc, ins, true, CC_BE, false); },
-        BrIfF64Gt => { jit_emit_f64_br(b, cur_pc, ins, false, CC_BE, false); },
-        BrIfF64Le => { jit_emit_f64_br(b, cur_pc, ins, true, CC_B, false); },
-        BrIfF64Ge => { jit_emit_f64_br(b, cur_pc, ins, false, CC_B, false); },
-        BrIfNotF64Lt => { jit_emit_f64_br(b, cur_pc, ins, true, CC_A, false); },
-        BrIfNotF64Gt => { jit_emit_f64_br(b, cur_pc, ins, false, CC_A, false); },
-        BrIfNotF64Le => { jit_emit_f64_br(b, cur_pc, ins, true, CC_AE, false); },
-        BrIfNotF64Ge => { jit_emit_f64_br(b, cur_pc, ins, false, CC_AE, false); },
-        BrIfF64LtConst => { jit_emit_f64_br(b, cur_pc, ins, true, CC_BE, true); },
-        BrIfF64GtConst => { jit_emit_f64_br(b, cur_pc, ins, false, CC_BE, true); },
-        BrIfF64LeConst => { jit_emit_f64_br(b, cur_pc, ins, true, CC_B, true); },
-        BrIfF64GeConst => { jit_emit_f64_br(b, cur_pc, ins, false, CC_B, true); },
-        BrIfNotF64LtConst => { jit_emit_f64_br(b, cur_pc, ins, true, CC_A, true); },
-        BrIfNotF64GtConst => { jit_emit_f64_br(b, cur_pc, ins, false, CC_A, true); },
-        BrIfNotF64LeConst => { jit_emit_f64_br(b, cur_pc, ins, true, CC_AE, true); },
-        BrIfNotF64GeConst => { jit_emit_f64_br(b, cur_pc, ins, false, CC_AE, true); },
-        I32AddBrIfLeS => { jit_emit_add_br(b, ins, CC_G); },
-        I32AddBrIfLtS => { jit_emit_add_br(b, ins, CC_GE); },
-        I32AddBrIfLeU => { jit_emit_add_br(b, ins, CC_A); },
-        I32AddBrIfLtU => { jit_emit_add_br(b, ins, CC_AE); },
-        I32AddBrIfNe => { jit_emit_add_br(b, ins, CC_E); },
-        I32IncBrIfLtS => { jit_emit_inc_br(b, ins, CC_GE); },
-        I32IncBrIfLeS => { jit_emit_inc_br(b, ins, CC_G); },
-        I32IncBrIfLtU => { jit_emit_inc_br(b, ins, CC_AE); },
-        I32IncBrIfLeU => { jit_emit_inc_br(b, ins, CC_A); },
-        I32IncBrIfNe => { jit_emit_inc_br(b, ins, CC_E); },
+        BrIf, BrIfZero => {
+            let p1 = rc_get_gpr(c, rc, ins.r1);
+            x64_test_rr(c, false, p1, p1);
+            let inv = if ins.op == IrOp.BrIf { CC_E } else { CC_NE };
+            jit_emit_cond_branch_rc(b, rc, pc_offsets, lp, cur_pc, inv, ins.r0, ins.imm, cur_is_leader, next_is_leader);
+        },
+        BrIfI32Eq => { jit_emit_i32_br(b, rc, pc_offsets, lp, cur_pc, ins, CC_NE, cur_is_leader, next_is_leader); },
+        BrIfI32Ne => { jit_emit_i32_br(b, rc, pc_offsets, lp, cur_pc, ins, CC_E, cur_is_leader, next_is_leader); },
+        BrIfI32LtS => { jit_emit_i32_br(b, rc, pc_offsets, lp, cur_pc, ins, CC_GE, cur_is_leader, next_is_leader); },
+        BrIfI32LtU => { jit_emit_i32_br(b, rc, pc_offsets, lp, cur_pc, ins, CC_AE, cur_is_leader, next_is_leader); },
+        BrIfI32GtS => { jit_emit_i32_br(b, rc, pc_offsets, lp, cur_pc, ins, CC_LE, cur_is_leader, next_is_leader); },
+        BrIfI32GtU => { jit_emit_i32_br(b, rc, pc_offsets, lp, cur_pc, ins, CC_BE, cur_is_leader, next_is_leader); },
+        BrIfI32LeS => { jit_emit_i32_br(b, rc, pc_offsets, lp, cur_pc, ins, CC_G, cur_is_leader, next_is_leader); },
+        BrIfI32LeU => { jit_emit_i32_br(b, rc, pc_offsets, lp, cur_pc, ins, CC_A, cur_is_leader, next_is_leader); },
+        BrIfI32GeS => { jit_emit_i32_br(b, rc, pc_offsets, lp, cur_pc, ins, CC_L, cur_is_leader, next_is_leader); },
+        BrIfI32GeU => { jit_emit_i32_br(b, rc, pc_offsets, lp, cur_pc, ins, CC_B, cur_is_leader, next_is_leader); },
+        BrIfI32EqImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, cur_pc, ins, CC_NE, true, cur_is_leader, next_is_leader); },
+        BrIfI32NeImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, cur_pc, ins, CC_E, true, cur_is_leader, next_is_leader); },
+        BrIfI32LtSImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, cur_pc, ins, CC_GE, true, cur_is_leader, next_is_leader); },
+        BrIfI32LtUImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, cur_pc, ins, CC_AE, false, cur_is_leader, next_is_leader); },
+        BrIfI32GtSImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, cur_pc, ins, CC_LE, true, cur_is_leader, next_is_leader); },
+        BrIfI32GtUImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, cur_pc, ins, CC_BE, false, cur_is_leader, next_is_leader); },
+        BrIfI32LeSImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, cur_pc, ins, CC_G, true, cur_is_leader, next_is_leader); },
+        BrIfI32LeUImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, cur_pc, ins, CC_A, false, cur_is_leader, next_is_leader); },
+        BrIfI32GeSImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, cur_pc, ins, CC_L, true, cur_is_leader, next_is_leader); },
+        BrIfI32GeUImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, cur_pc, ins, CC_B, false, cur_is_leader, next_is_leader); },
+        BrIfF64Lt => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, true, CC_BE, false, cur_is_leader, next_is_leader); },
+        BrIfF64Gt => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, false, CC_BE, false, cur_is_leader, next_is_leader); },
+        BrIfF64Le => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, true, CC_B, false, cur_is_leader, next_is_leader); },
+        BrIfF64Ge => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, false, CC_B, false, cur_is_leader, next_is_leader); },
+        BrIfNotF64Lt => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, true, CC_A, false, cur_is_leader, next_is_leader); },
+        BrIfNotF64Gt => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, false, CC_A, false, cur_is_leader, next_is_leader); },
+        BrIfNotF64Le => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, true, CC_AE, false, cur_is_leader, next_is_leader); },
+        BrIfNotF64Ge => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, false, CC_AE, false, cur_is_leader, next_is_leader); },
+        BrIfF64LtConst => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, true, CC_BE, true, cur_is_leader, next_is_leader); },
+        BrIfF64GtConst => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, false, CC_BE, true, cur_is_leader, next_is_leader); },
+        BrIfF64LeConst => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, true, CC_B, true, cur_is_leader, next_is_leader); },
+        BrIfF64GeConst => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, false, CC_B, true, cur_is_leader, next_is_leader); },
+        BrIfNotF64LtConst => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, true, CC_A, true, cur_is_leader, next_is_leader); },
+        BrIfNotF64GtConst => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, false, CC_A, true, cur_is_leader, next_is_leader); },
+        BrIfNotF64LeConst => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, true, CC_AE, true, cur_is_leader, next_is_leader); },
+        BrIfNotF64GeConst => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, false, CC_AE, true, cur_is_leader, next_is_leader); },
+        I32AddBrIfLeS => { jit_emit_add_br(b, rc, lp, cur_pc, ins, CC_G, next_is_leader); },
+        I32AddBrIfLtS => { jit_emit_add_br(b, rc, lp, cur_pc, ins, CC_GE, next_is_leader); },
+        I32AddBrIfLeU => { jit_emit_add_br(b, rc, lp, cur_pc, ins, CC_A, next_is_leader); },
+        I32AddBrIfLtU => { jit_emit_add_br(b, rc, lp, cur_pc, ins, CC_AE, next_is_leader); },
+        I32AddBrIfNe => { jit_emit_add_br(b, rc, lp, cur_pc, ins, CC_E, next_is_leader); },
+        I32IncBrIfLtS => { jit_emit_inc_br(b, rc, lp, cur_pc, ins, CC_GE, next_is_leader); },
+        I32IncBrIfLeS => { jit_emit_inc_br(b, rc, lp, cur_pc, ins, CC_G, next_is_leader); },
+        I32IncBrIfLtU => { jit_emit_inc_br(b, rc, lp, cur_pc, ins, CC_AE, next_is_leader); },
+        I32IncBrIfLeU => { jit_emit_inc_br(b, rc, lp, cur_pc, ins, CC_A, next_is_leader); },
+        I32IncBrIfNe => { jit_emit_inc_br(b, rc, lp, cur_pc, ins, CC_E, next_is_leader); },
         I32AddImmBrIfNe => {
-            x64_load_disp(c, false, RAX, R12, jit_reg_off(ins.r0));
-            x64_alu_ri(c, false, 0, RAX, ins.r2);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-            x64_cmp_rm_disp(c, false, RAX, R12, jit_reg_off(ins.r1));
-            jit_emit_cond_fuel_branch(b, CC_E, 4, ins.imm, ins.imm);
+            let p0 = rc_get_gpr(c, rc, ins.r0);
+            let p1 = rc_get_gpr(c, rc, ins.r1, p0);
+            x64_alu_ri(c, false, 0, p0, ins.r2);
+            rc_mark_gpr_dirty(rc, ins.r0);
+            x64_alu_rr(c, false, 0x39, p0, p1);
+            jit_emit_loop_branch_rc(b, rc, lp, cur_pc, CC_E, 4, ins.imm, next_is_leader);
         },
         I32DecBrIf => {
-            x64_load_disp(c, false, RAX, R12, jit_reg_off(ins.r0));
-            x64_alu_ri(c, false, 5, RAX, 1);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-            x64_test_rr(c, false, RAX, RAX);
-            jit_emit_cond_fuel_branch(b, CC_E, ins.r1, ins.imm, ins.imm);
+            let p0 = rc_get_gpr(c, rc, ins.r0);
+            x64_alu_ri(c, false, 5, p0, 1);
+            rc_mark_gpr_dirty(rc, ins.r0);
+            x64_test_rr(c, false, p0, p0);
+            jit_emit_loop_branch_rc(b, rc, lp, cur_pc, CC_E, ins.r1, ins.imm, next_is_leader);
         },
         F64AddBrIfGtConst => {
-            x64_xmm_load_disp(c, true, 0, R12, jit_reg_off(ins.r0));
-            x64_xmm_load_disp(c, true, 1, R12, jit_reg_off(ins.r1));
-            x64_xmm_alu(c, true, 0x58, 0, 1);
-            jit_load_const_f64(c, 2, ins.r2);
-            x64_ucomi(c, true, 0, 2);
-            jit_emit_cond_fuel_branch(b, CC_BE, 2, cur_pc, ins.imm);
+            let x0 = rc_get_xmm(c, rc, ins.r0, true);
+            let x1 = rc_get_xmm(c, rc, ins.r1, true, x0);
+            x64_xmm_mov_rr(c, 0, x0);
+            x64_xmm_alu(c, true, 0x58, 0, x1);
+            x64_load_disp(c, true, RDX, RBX, CTX_CONSTS);
+            x64_ucomi_mem(c, true, 0, RDX, (ins.r2 as i32) * 8);
+            jit_emit_cond_branch_rc(b, rc, pc_offsets, lp, cur_pc, CC_BE, 2, ins.imm, cur_is_leader, next_is_leader);
         },
         BrTable => {
             let bi: i64 = ins.imm;
             guard bi < mod.br_tables.len else { return false; }
+            rc_flush_all_and_clear(c, rc);
+            if cur_pc < pc_offsets.len { pc_offsets[cur_pc] = c.len as! u32; }
             jit_emit_fuel_check(b, ins.r0, cur_pc);
             let desc = mod.br_tables[bi];
             x64_load_disp(c, false, RAX, R12, jit_reg_off(ins.r1));
@@ -146,9 +304,7 @@ fn jit_emit_branch_op(b: JitBuilder&, mod: const Module&, cur_pc: u32, ins: IrIn
             x64_mov_ri32(c, RAX, desc.default_pc);
             let go_t = x64_jmp_rel32(c);
             patch_rel32(c, in_r, c.len);
-            if desc.start != 0 {
-                x64_alu_ri(c, false, 0, RAX, desc.start as! i32);
-            }
+            if desc.start != 0 { x64_alu_ri(c, false, 0, RAX, desc.start as! i32); }
             patch_rel32(c, go_t, c.len);
             x64_load_disp(c, true, RDX, RBX, CTX_BR_TARGETS);
             x64_load_sib(c, false, RAX, RDX, RAX, 2);
@@ -159,32 +315,47 @@ fn jit_emit_branch_op(b: JitBuilder&, mod: const Module&, cur_pc: u32, ins: IrIn
     return true;
 }
 
-fn jit_emit_misc_op(b: JitBuilder&, cur_pc: u32, ins: IrInstr) -> bool {
+fn jit_emit_misc_op(b: JitBuilder&, rc: RegCache&, cur_pc: u32, ins: IrInstr) -> bool {
     let c .= b.code;
     match ins.op {
         Nop => {},
-        TrapUnreach => { jit_emit_exit_now(b, cur_pc + 1, JIT_TRAP_UNREACH, RUN_TRAP); },
+        TrapUnreach => {
+            rc_flush_all_and_clear(c, rc);
+            jit_emit_exit_now(b, cur_pc + 1, JIT_TRAP_UNREACH, RUN_TRAP);
+        },
         Mov => {
-            x64_load_disp(c, true, RAX, R12, jit_reg_off(ins.r1));
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
+            if ins.r0 == ins.r1 { return true; }
+            let xhit = rc_find_xmm(rc, ins.r1);
+            if xhit >= 0 && xhit < RC_XMM_COUNT {
+                let x1 = rc_xmm_phys(xhit);
+                let is_f64 = rc.x_is_f64[xhit];
+                rc.clock += 1;
+                rc.x_age[xhit] = rc.clock;
+                let xd = rc_alloc_xmm_dst(c, rc, ins.r0, is_f64, x1);
+                x64_xmm_mov_rr(c, xd, x1);
+            } else {
+                let p1 = rc_get_gpr(c, rc, ins.r1);
+                let rd = rc_alloc_gpr_dst(c, rc, ins.r0, p1);
+                if rd != p1 { x64_mov_rr(c, true, rd, p1); }
+            }
         },
         ConstU32, RefFunc => {
-            x64_mov_ri32(c, RAX, ins.imm);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
+            let rd = rc_alloc_gpr_dst(c, rc, ins.r0);
+            x64_mov_ri32(c, rd, ins.imm);
         },
         Const64 => {
-            jit_load_const64(c, RAX, ins.imm);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
+            let rd = rc_alloc_gpr_dst(c, rc, ins.r0);
+            jit_load_const64(c, rd, ins.imm);
         },
         Select => {
-            let rc = ins.imm as! u8;
-            x64_load_disp(c, false, RCX, R12, jit_reg_off(rc));
-            x64_load_disp(c, true, RAX, R12, jit_reg_off(ins.r1));
-            x64_test_rr(c, false, RCX, RCX);
-            let keep1 = x64_jcc_rel32(c, CC_NE);
-            x64_load_disp(c, true, RAX, R12, jit_reg_off(ins.r2));
-            patch_rel32(c, keep1, c.len);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
+            let cond = rc_get_gpr(c, rc, ins.imm as! u8);
+            let v1 = rc_get_gpr(c, rc, ins.r1, cond);
+            let v2 = rc_get_gpr(c, rc, ins.r2, cond, v1);
+            x64_mov_rr(c, true, RAX, v1);
+            x64_test_rr(c, false, cond, cond);
+            x64_cmovcc(c, true, CC_E, RAX, v2);
+            let rd = rc_alloc_gpr_dst(c, rc, ins.r0);
+            x64_mov_rr(c, true, rd, RAX);
         },
         GlobalGet => {
             x64_mov_ri32(c, RAX, ins.imm);
@@ -192,30 +363,124 @@ fn jit_emit_misc_op(b: JitBuilder&, cur_pc: u32, ins: IrInstr) -> bool {
             let bad = x64_jcc_rel32(c, CC_AE);
             jit_add_bail(b, bad, cur_pc + 1, JIT_TRAP_GLOB, RUN_TRAP);
             x64_load_disp(c, true, RDX, RBX, CTX_GLOBALS);
-            x64_load_sib(c, true, RAX, RDX, RAX, 3);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
+            let rd = rc_alloc_gpr_dst(c, rc, ins.r0);
+            x64_load_sib(c, true, rd, RDX, RAX, 3);
         },
         GlobalSet => {
             x64_mov_ri32(c, RAX, ins.imm);
             x64_cmp_rm_disp(c, true, RAX, RBX, CTX_GLOBALS_LEN);
             let bad = x64_jcc_rel32(c, CC_AE);
             jit_add_bail(b, bad, cur_pc + 1, JIT_TRAP_GLOB, RUN_TRAP);
-            x64_load_disp(c, true, RCX, R12, jit_reg_off(ins.r1));
+            let pv = rc_get_gpr(c, rc, ins.r1);
             x64_load_disp(c, true, RDX, RBX, CTX_GLOBALS);
-            x64_store_sib(c, true, RDX, RAX, 3, RCX);
+            x64_store_sib(c, true, RDX, RAX, 3, pv);
         },
         RefNull => {
-            x64_mov_ri32(c, RAX, 0xFFFFFFFF);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
+            let rd = rc_alloc_gpr_dst(c, rc, ins.r0);
+            x64_mov_ri32(c, rd, 0xFFFFFFFF);
         },
         RefIsNull => {
-            x64_load_disp(c, false, RAX, R12, jit_reg_off(ins.r1));
-            x64_alu_ri(c, false, 7, RAX, -1); // cmp eax, 0xFFFFFFFF
-            x64_setcc(c, CC_E, RAX);
-            x64_movzx_r_r8(c, RAX, RAX);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
+            let p1 = rc_get_gpr(c, rc, ins.r1);
+            x64_alu_ri(c, false, 7, p1, -1);
+            let rd = rc_alloc_gpr_dst(c, rc, ins.r0);
+            x64_setcc(c, CC_E, rd);
+            x64_movzx_r_r8(c, rd, rd);
         },
         _ => { return false; },
     }
     return true;
+}
+
+// Emits signed/unsigned division or remainder for 32-bit (`w=false`) or 64-bit (`w=true`).
+fn jit_emit_div_rem(b: JitBuilder&, rc: RegCache&, cur_pc: u32, ins: IrInstr, w: bool, signed_op: bool, is_rem: bool) {
+    let c .= b.code;
+    let p1 = rc_get_gpr(c, rc, ins.r1);
+    let p2 = rc_get_gpr(c, rc, ins.r2, p1);
+    x64_mov_rr(c, w, RAX, p1);
+    x64_mov_rr(c, w, RCX, p2);
+    x64_test_rr(c, w, RCX, RCX);
+    let div0 = x64_jcc_rel32(c, CC_E);
+    jit_add_bail(b, div0, cur_pc + 1, JIT_TRAP_DIV0, RUN_TRAP);
+
+    if signed_op {
+        x64_alu_ri(c, w, 7, RCX, -1);
+        let not_m1 = x64_jcc_rel32(c, CC_NE);
+        if w {
+            x64_mov_ri64(c, RDX, 0x8000000000000000);
+            x64_alu_rr(c, true, 0x39, RAX, RDX);
+        } else {
+            x64_alu_ri(c, false, 7, RAX, -2147483647 - 1);
+        }
+        if is_rem {
+            let not_min = x64_jcc_rel32(c, CC_NE);
+            x64_mov_ri32(c, RDX, 0);
+            let done_j = x64_jmp_rel32(c);
+            patch_rel32(c, not_m1, c.len);
+            patch_rel32(c, not_min, c.len);
+            x64_cdq(c, w);
+            x64_div_r(c, w, true, RCX);
+            if !w { x64_mov_rr(c, false, RDX, RDX); }
+            patch_rel32(c, done_j, c.len);
+            let rd = rc_alloc_gpr_dst(c, rc, ins.r0);
+            x64_mov_rr(c, true, rd, RDX);
+            return;
+        }
+        let ovf = x64_jcc_rel32(c, CC_E);
+        jit_add_bail(b, ovf, cur_pc + 1, JIT_TRAP_OVF, RUN_TRAP);
+        patch_rel32(c, not_m1, c.len);
+        x64_cdq(c, w);
+        x64_div_r(c, w, true, RCX);
+    } else {
+        x64_mov_ri32(c, RDX, 0);
+        x64_div_r(c, w, false, RCX);
+    }
+    let res_r = if is_rem { RDX } else { RAX };
+    if !w { x64_mov_rr(c, false, res_r, res_r); }
+    let rd = rc_alloc_gpr_dst(c, rc, ins.r0);
+    x64_mov_rr(c, true, rd, res_r);
+}
+
+// Emits baseline x86-64 `clz` / `ctz` using `bsr`/`bsf` (no BMI/LZCNT dependency).
+fn jit_emit_bit_scan(c: u8[>..]&, rc: RegCache&, ins: IrInstr, w: bool, is_clz: bool) {
+    let bits: u32 = if w { 64 } else { 32 };
+    let p1 = rc_get_gpr(c, rc, ins.r1);
+    x64_mov_rr(c, w, RAX, p1);
+    x64_test_rr(c, w, RAX, RAX);
+    let nz = x64_jcc_rel32(c, CC_NE);
+    x64_mov_ri32(c, RAX, bits);
+    let done = x64_jmp_rel32(c);
+    patch_rel32(c, nz, c.len);
+    if is_clz {
+        x64_bsr(c, w, RAX, RAX);
+        x64_alu_ri(c, false, 6, RAX, (bits - 1) as! i32);
+    } else {
+        x64_bsf(c, w, RAX, RAX);
+    }
+    patch_rel32(c, done, c.len);
+    let rd = rc_alloc_gpr_dst(c, rc, ins.r0);
+    x64_mov_rr(c, true, rd, RAX);
+}
+
+// Emits IEEE-754 `f32`/`f64` comparison (`FCMP_*`) with exact NaN handling into cached GPR `dst`.
+fn jit_emit_fp_cmp(c: u8[>..]&, rc: RegCache&, is_f64: bool, fc: u32, dst: u8, xa: u8, xb: u8) {
+    match fc {
+        FCMP_EQ => {
+            x64_ucomi(c, is_f64, xa, xb);
+            x64_setcc(c, CC_NP, RAX);
+            x64_setcc(c, CC_E, RCX);
+            x64_alu_rr(c, false, 0x21, RAX, RCX);
+        },
+        FCMP_NE => {
+            x64_ucomi(c, is_f64, xa, xb);
+            x64_setcc(c, CC_P, RAX);
+            x64_setcc(c, CC_NE, RCX);
+            x64_alu_rr(c, false, 0x09, RAX, RCX);
+        },
+        FCMP_LT => { x64_ucomi(c, is_f64, xb, xa); x64_setcc(c, CC_A, RAX); },
+        FCMP_GT => { x64_ucomi(c, is_f64, xa, xb); x64_setcc(c, CC_A, RAX); },
+        FCMP_LE => { x64_ucomi(c, is_f64, xb, xa); x64_setcc(c, CC_AE, RAX); },
+        _ => { x64_ucomi(c, is_f64, xa, xb); x64_setcc(c, CC_AE, RAX); },
+    }
+    let rd = rc_alloc_gpr_dst(c, rc, dst);
+    x64_movzx_r_r8(c, rd, RAX);
 }

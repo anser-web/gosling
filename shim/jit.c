@@ -54,6 +54,8 @@ typedef struct {
     int64_t   fuel_on;        // +128
     int64_t   out_trap;       // +136
     int64_t   out_status;     // +144
+    uint64_t  saved_rsp;      // +152 (host rsp at prologue; unwinds native call frames)
+    uint64_t  rsp_limit;      // +160 (saved_rsp - 8192; bounds native call recursion depth)
 } GoslingJitCtx;
 
 typedef void (*gosling_jit_entry_fn)(GoslingJitCtx *ctx);
@@ -179,6 +181,8 @@ uint8_t gosling_jit_run(
     ctx.fuel_on = fuel_on ? 1 : 0;
     ctx.out_trap = 0;
     ctx.out_status = 0;
+    ctx.saved_rsp = 0;
+    ctx.rsp_limit = 0;
 
     gosling_jit_entry_fn entry;
     uintptr_t addr = (uintptr_t)code_base;

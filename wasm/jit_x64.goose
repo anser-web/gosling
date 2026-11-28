@@ -46,14 +46,8 @@ inline fn emit_u32_le(c: u8[>..]&, v: u32) {
     c.push(((v >> 24) & 0xFF) as! u8);
 }
 
-inline fn emit_i32_le(c: u8[>..]&, v: i32) {
-    emit_u32_le(c, v as! u32);
-}
-
-inline fn emit_u64_le(c: u8[>..]&, v: u64) {
-    emit_u32_le(c, v as! u32);
-    emit_u32_le(c, (v >> 32) as! u32);
-}
+inline fn emit_i32_le(c: u8[>..]&, v: i32) { emit_u32_le(c, v as! u32); }
+inline fn emit_u64_le(c: u8[>..]&, v: u64) { emit_u32_le(c, v as! u32); emit_u32_le(c, (v >> 32) as! u32); }
 
 checkfree inline fn patch_rel32(c: u8[>..]&, disp_off: i64, target_off: i64) {
     let end = disp_off + 4;
@@ -65,6 +59,16 @@ checkfree inline fn patch_rel32(c: u8[>..]&, disp_off: i64, target_off: i64) {
     dst[1] = ((rel >> 8) & 0xFF) as! u8;
     dst[2] = ((rel >> 16) & 0xFF) as! u8;
     dst[3] = ((rel >> 24) & 0xFF) as! u8;
+}
+
+checkfree inline fn patch_rel8(c: u8[>..]&, disp_off: i64, target_off: i64) {
+    let end = disp_off + 1;
+    guard disp_off >= 0 && disp_off <= end && end <= c.len else { return; }
+    let rel = target_off - end;
+    guard rel >= -128 && rel <= 127 else { return; }
+    let dst = c[disp_off..end];
+    guard dst.len == 1 else { return; }
+    dst[0] = (rel as! i8) as! u8;
 }
 
 inline fn emit_rex(c: u8[>..]&, w: bool, reg: u8, idx: u8, rm: u8) {
@@ -115,25 +119,11 @@ fn emit_modrm_sib(c: u8[>..]&, reg: u8, base: u8, index: u8, scale_log2: u8) {
 
 // ---- Stack & basic moves ---------------------------------------------------
 
-inline fn x64_push(c: u8[>..]&, r: u8) {
-    if (r & 8) != 0 { c.push(0x41); }
-    c.push(0x50 | (r & 7));
-}
-
-inline fn x64_pop(c: u8[>..]&, r: u8) {
-    if (r & 8) != 0 { c.push(0x41); }
-    c.push(0x58 | (r & 7));
-}
-
-inline fn x64_ret(c: u8[>..]&) {
-    c.push(0xC3);
-}
-
-inline fn x64_mov_rr(c: u8[>..]&, w: bool, dst: u8, src: u8) {
-    emit_rex(c, w, src, 0, dst);
-    c.push(0x89);
-    emit_modrm_reg(c, src, dst);
-}
+inline fn x64_push(c: u8[>..]&, r: u8) { if (r & 8) != 0 { c.push(0x41); } c.push(0x50 | (r & 7)); }
+inline fn x64_pop(c: u8[>..]&, r: u8) { if (r & 8) != 0 { c.push(0x41); } c.push(0x58 | (r & 7)); }
+inline fn x64_push_imm32(c: u8[>..]&, imm: i32) { c.push(0x68); emit_i32_le(c, imm); }
+inline fn x64_ret(c: u8[>..]&) { c.push(0xC3); }
+inline fn x64_mov_rr(c: u8[>..]&, w: bool, dst: u8, src: u8) { emit_rex(c, w, src, 0, dst); c.push(0x89); emit_modrm_reg(c, src, dst); }
 
 inline fn x64_mov_ri32(c: u8[>..]&, dst: u8, imm: u32) {
     if imm == 0 {
@@ -198,16 +188,30 @@ inline fn x64_store_imm_disp(c: u8[>..]&, w: bool, base: u8, disp: i32, imm: i32
     emit_i32_le(c, imm);
 }
 
-// `lea dst, [base + disp]`
+// `lea dst, [base + disp]` (64-bit)
 inline fn x64_lea_disp(c: u8[>..]&, dst: u8, base: u8, disp: i32) {
     emit_rex(c, true, dst, 0, base);
     c.push(0x8D);
     emit_modrm_disp(c, dst, base, disp);
 }
 
-// `lea dst, [base + index * scale]` (`scale_log2` in 0..3)
+// `lea dst32, [base + disp]` (32-bit result zero-extended to 64-bit)
+inline fn x64_lea_disp32(c: u8[>..]&, dst: u8, base: u8, disp: i32) {
+    emit_rex(c, false, dst, 0, base);
+    c.push(0x8D);
+    emit_modrm_disp(c, dst, base, disp);
+}
+
+// `lea dst, [base + index * scale]` (`scale_log2` in 0..3; 64-bit)
 inline fn x64_lea_sib(c: u8[>..]&, dst: u8, base: u8, index: u8, scale_log2: u8) {
     emit_rex(c, true, dst, index, base);
+    c.push(0x8D);
+    emit_modrm_sib(c, dst, base, index, scale_log2);
+}
+
+// `lea dst32, [base + index * scale]` (32-bit result zero-extended to 64-bit)
+inline fn x64_lea_sib32(c: u8[>..]&, dst: u8, base: u8, index: u8, scale_log2: u8) {
+    emit_rex(c, false, dst, index, base);
     c.push(0x8D);
     emit_modrm_sib(c, dst, base, index, scale_log2);
 }
@@ -227,35 +231,11 @@ inline fn x64_store_sib(c: u8[>..]&, w: bool, base: u8, index: u8, scale_log2: u
 }
 
 // Byte/word/dword indexed loads & stores for linear memory `[r13 + idx]`
-inline fn x64_load8u_sib(c: u8[>..]&, dst: u8, base: u8, idx: u8) {
-    emit_rex(c, false, dst, idx, base);
-    c.push(0x0F); c.push(0xB6);
-    emit_modrm_sib(c, dst, base, idx, 0);
-}
-
-inline fn x64_load8s_sib(c: u8[>..]&, w: bool, dst: u8, base: u8, idx: u8) {
-    emit_rex(c, w, dst, idx, base);
-    c.push(0x0F); c.push(0xBE);
-    emit_modrm_sib(c, dst, base, idx, 0);
-}
-
-inline fn x64_load16u_sib(c: u8[>..]&, dst: u8, base: u8, idx: u8) {
-    emit_rex(c, false, dst, idx, base);
-    c.push(0x0F); c.push(0xB7);
-    emit_modrm_sib(c, dst, base, idx, 0);
-}
-
-inline fn x64_load16s_sib(c: u8[>..]&, w: bool, dst: u8, base: u8, idx: u8) {
-    emit_rex(c, w, dst, idx, base);
-    c.push(0x0F); c.push(0xBF);
-    emit_modrm_sib(c, dst, base, idx, 0);
-}
-
-inline fn x64_load32s_sib(c: u8[>..]&, dst: u8, base: u8, idx: u8) {
-    emit_rex(c, true, dst, idx, base);
-    c.push(0x63);
-    emit_modrm_sib(c, dst, base, idx, 0);
-}
+inline fn x64_load8u_sib(c: u8[>..]&, dst: u8, base: u8, idx: u8) { emit_rex(c, false, dst, idx, base); c.push(0x0F); c.push(0xB6); emit_modrm_sib(c, dst, base, idx, 0); }
+inline fn x64_load8s_sib(c: u8[>..]&, w: bool, dst: u8, base: u8, idx: u8) { emit_rex(c, w, dst, idx, base); c.push(0x0F); c.push(0xBE); emit_modrm_sib(c, dst, base, idx, 0); }
+inline fn x64_load16u_sib(c: u8[>..]&, dst: u8, base: u8, idx: u8) { emit_rex(c, false, dst, idx, base); c.push(0x0F); c.push(0xB7); emit_modrm_sib(c, dst, base, idx, 0); }
+inline fn x64_load16s_sib(c: u8[>..]&, w: bool, dst: u8, base: u8, idx: u8) { emit_rex(c, w, dst, idx, base); c.push(0x0F); c.push(0xBF); emit_modrm_sib(c, dst, base, idx, 0); }
+inline fn x64_load32s_sib(c: u8[>..]&, dst: u8, base: u8, idx: u8) { emit_rex(c, true, dst, idx, base); c.push(0x63); emit_modrm_sib(c, dst, base, idx, 0); }
 
 inline fn x64_store8_sib(c: u8[>..]&, base: u8, idx: u8, src: u8) {
     var rex: u8 = 0x40;
@@ -265,6 +245,13 @@ inline fn x64_store8_sib(c: u8[>..]&, base: u8, idx: u8, src: u8) {
     if rex != 0x40 || src >= 4 { c.push(rex); }
     c.push(0x88);
     emit_modrm_sib(c, src, base, idx, 0);
+}
+
+inline fn x64_store8_imm_sib(c: u8[>..]&, base: u8, idx: u8, imm: u8) {
+    emit_rex(c, false, 0, idx, base);
+    c.push(0xC6);
+    emit_modrm_sib(c, 0, base, idx, 0);
+    c.push(imm);
 }
 
 inline fn x64_store16_sib(c: u8[>..]&, base: u8, idx: u8, src: u8) {
@@ -297,10 +284,22 @@ inline fn x64_alu_ri(c: u8[>..]&, w: bool, ext: u8, dst: u8, imm: i32) {
     }
 }
 
-inline fn x64_cmp_rm_disp(c: u8[>..]&, w: bool, reg: u8, base: u8, disp: i32) {
+// `alu reg, [base + disp]` (`op_rm` = 0x03 add, 0x0B or, 0x23 and, 0x2B sub, 0x33 xor, 0x3B cmp)
+inline fn x64_alu_rm_disp(c: u8[>..]&, w: bool, op_rm: u8, reg: u8, base: u8, disp: i32) {
     emit_rex(c, w, reg, 0, base);
-    c.push(0x3B);
+    c.push(op_rm);
     emit_modrm_disp(c, reg, base, disp);
+}
+
+inline fn x64_cmp_rm_disp(c: u8[>..]&, w: bool, reg: u8, base: u8, disp: i32) {
+    x64_alu_rm_disp(c, w, 0x3B, reg, base, disp);
+}
+
+inline fn x64_cmovcc(c: u8[>..]&, w: bool, cc: u8, dst: u8, src: u8) {
+    emit_rex(c, w, dst, 0, src);
+    c.push(0x0F);
+    c.push(0x40 | cc);
+    emit_modrm_reg(c, dst, src);
 }
 
 inline fn x64_test_rr(c: u8[>..]&, w: bool, a: u8, b: u8) {
@@ -397,6 +396,22 @@ inline fn x64_movsxd(c: u8[>..]&, dst: u8, src: u8) {
 
 // ---- Branches --------------------------------------------------------------
 
+// Emits `call rel32` and returns the offset of the 4-byte displacement to patch.
+inline fn x64_call_rel32(c: u8[>..]&) -> i64 {
+    c.push(0xE8);
+    let disp_off = c.len;
+    emit_u32_le(c, 0);
+    return disp_off;
+}
+
+// Emits `jcc rel8` and returns the offset of the 1-byte displacement to patch.
+inline fn x64_jcc_rel8(c: u8[>..]&, cc: u8) -> i64 {
+    c.push(0x70 | cc);
+    let disp_off = c.len;
+    c.push(0);
+    return disp_off;
+}
+
 // Emits `jmp rel32` and returns the offset of the 4-byte displacement to patch.
 inline fn x64_jmp_rel32(c: u8[>..]&) -> i64 {
     c.push(0xE9);
@@ -420,7 +435,32 @@ inline fn x64_jmp_reg(c: u8[>..]&, r: u8) {
     emit_modrm_reg(c, 4, r);
 }
 
-// ---- SSE2 floating-point (`xmm0..xmm5` are volatile on both Win64 and SysV) -
+// ---- SSE2 floating-point (`xmm0..xmm7`; xmm6..xmm7 saved on Win64) ---------
+
+// `movapd dst, src` (register-to-register XMM copy, zero-cycle move elimination)
+inline fn x64_xmm_mov_rr(c: u8[>..]&, dst: u8, src: u8) {
+    if dst == src { return; }
+    c.push(0x66);
+    emit_rex(c, false, dst, 0, src);
+    c.push(0x0F); c.push(0x28);
+    emit_modrm_reg(c, dst, src);
+}
+
+// `movdqu xmm, [base + disp]` (128-bit unaligned load)
+inline fn x64_movdqu_load_disp(c: u8[>..]&, xmm: u8, base: u8, disp: i32) {
+    c.push(0xF3);
+    emit_rex(c, false, xmm, 0, base);
+    c.push(0x0F); c.push(0x6F);
+    emit_modrm_disp(c, xmm, base, disp);
+}
+
+// `movdqu [base + disp], xmm` (128-bit unaligned store)
+inline fn x64_movdqu_store_disp(c: u8[>..]&, base: u8, disp: i32, xmm: u8) {
+    c.push(0xF3);
+    emit_rex(c, false, xmm, 0, base);
+    c.push(0x0F); c.push(0x7F);
+    emit_modrm_disp(c, xmm, base, disp);
+}
 
 // `movsd xmm, [base + disp]` (`is_f64=true`) or `movss` (`is_f64=false`)
 inline fn x64_xmm_load_disp(c: u8[>..]&, is_f64: bool, xmm: u8, base: u8, disp: i32) {
@@ -446,12 +486,28 @@ inline fn x64_xmm_alu(c: u8[>..]&, is_f64: bool, op: u8, dst: u8, src: u8) {
     emit_modrm_reg(c, dst, src);
 }
 
+// `addsd/subsd/mulsd/divsd dst, [base + disp]` (or `ss`)
+inline fn x64_xmm_alu_mem(c: u8[>..]&, is_f64: bool, op: u8, dst: u8, base: u8, disp: i32) {
+    c.push(if is_f64 { 0xF2 } else { 0xF3 });
+    emit_rex(c, false, dst, 0, base);
+    c.push(0x0F); c.push(op);
+    emit_modrm_disp(c, dst, base, disp);
+}
+
 // `ucomisd xmm_a, xmm_b` (`is_f64=true`) or `ucomiss` (`is_f64=false`)
 inline fn x64_ucomi(c: u8[>..]&, is_f64: bool, a: u8, b: u8) {
     if is_f64 { c.push(0x66); }
     emit_rex(c, false, a, 0, b);
     c.push(0x0F); c.push(0x2E);
     emit_modrm_reg(c, a, b);
+}
+
+// `ucomisd xmm_a, [base + disp]` (`is_f64=true`) or `ucomiss`
+inline fn x64_ucomi_mem(c: u8[>..]&, is_f64: bool, a: u8, base: u8, disp: i32) {
+    if is_f64 { c.push(0x66); }
+    emit_rex(c, false, a, 0, base);
+    c.push(0x0F); c.push(0x2E);
+    emit_modrm_disp(c, a, base, disp);
 }
 
 // `cvtsi2sd` / `cvtsi2ss` (`w=true` uses 64-bit integer source)

@@ -358,10 +358,323 @@ fn test_jit_sans_io_and_reentrancy(t: lit::T&) {
     };
 }
 
+// Builds a dedicated stress module covering deep recursion (> 600 frames to exercise the
+// 512-frame native stack flush), mid-recursion HostCall + RUN_COLD, rem_s(INT_MIN, -1) == 0,
+// F64CmpConst, branchless Select, multi-value RetN, and promoted inner loops with early breaks.
+fn build_jit_stress_wasm(out: u8[>..]&) {
+    let hdr: u8[8] = [0x00, 0x61, 0x73, 0x6D, 0x01, 0x00, 0x00, 0x00];
+    out.append(hdr[..]);
+
+    // Types:
+    //   0: (i32) -> i32
+    //   1: (i32, i32) -> i32
+    //   2: (i64, i64) -> i64
+    //   3: (f64) -> i32
+    //   4: (i32, i32) -> (i32, i32)
+    //   5: (i32, i32, i32) -> i32
+    var types: u8[>..] = [];
+    types.push(6);
+    types.push(0x60); types.push(1); types.push(0x7F); types.push(1); types.push(0x7F);
+    types.push(0x60); types.push(2); types.push(0x7F); types.push(0x7F); types.push(1); types.push(0x7F);
+    types.push(0x60); types.push(2); types.push(0x7E); types.push(0x7E); types.push(1); types.push(0x7E);
+    types.push(0x60); types.push(1); types.push(0x7C); types.push(1); types.push(0x7F);
+    types.push(0x60); types.push(2); types.push(0x7F); types.push(0x7F); types.push(2); types.push(0x7F); types.push(0x7F);
+    types.push(0x60); types.push(3); types.push(0x7F); types.push(0x7F); types.push(0x7F); types.push(1); types.push(0x7F);
+    append_sec(out, 1, types[..]);
+
+    // Import 0: env.bump(i32) -> i32
+    var imp: u8[>..] = [];
+    imp.push(1);
+    imp.push(3); imp.append("env");
+    imp.push(4); imp.append("bump");
+    imp.push(0x00); imp.push(0);
+    append_sec(out, 2, imp[..]);
+
+    // Functions 1..9:
+    //   1: deep_sum(n) -> i32          (type 0)
+    //   2: rec_host_cold(n) -> i32     (type 0)
+    //   3: rem_i32_s(a, b) -> i32      (type 1)
+    //   4: rem_i64_s(a, b) -> i64      (type 2)
+    //   5: f64_cmp_c(x) -> i32         (type 3)  (tests F64CmpConst)
+    //   6: sel_test(a, b, c) -> i32    (type 5)  (tests branchless Select)
+    //   7: swap_pair(a, b) -> (i32,i32)(type 4)  (tests RetN)
+    //   8: call_swap(a, b) -> i32      (type 1)  (calls swap_pair natively & sums)
+    //   9: f64_escape(n) -> i32        (type 0)  (promoted f64 loop with early break on iter >= 2)
+    let funcs: u8[10] = [9, 0, 0, 1, 2, 3, 5, 4, 1, 0];
+    append_sec(out, 3, funcs[..]);
+
+    var exp: u8[>..] = [];
+    exp.push(8);
+    exp.push(8); exp.append("deep_sum"); exp.push(0x00); exp.push(1);
+    exp.push(13); exp.append("rec_host_cold"); exp.push(0x00); exp.push(2);
+    exp.push(9); exp.append("rem_i32_s"); exp.push(0x00); exp.push(3);
+    exp.push(9); exp.append("rem_i64_s"); exp.push(0x00); exp.push(4);
+    exp.push(9); exp.append("f64_cmp_c"); exp.push(0x00); exp.push(5);
+    exp.push(8); exp.append("sel_test"); exp.push(0x00); exp.push(6);
+    exp.push(9); exp.append("call_swap"); exp.push(0x00); exp.push(8);
+    exp.push(10); exp.append("f64_escape"); exp.push(0x00); exp.push(9);
+    append_sec(out, 7, exp[..]);
+
+    var code: u8[>..] = [];
+    code.push(9);
+
+    // f1: deep_sum(n) = if n <= 0 { 0 } else { n + deep_sum(n - 1) }
+    var b1: u8[>..] = [];
+    b1.push(0);
+    b1.push(0x20); b1.push(0); b1.push(0x41); b1.push(0); b1.push(0x4C); // n <= 0
+    b1.push(0x04); b1.push(0x7F);
+    b1.push(0x41); b1.push(0);
+    b1.push(0x05);
+    b1.push(0x20); b1.push(0);
+    b1.push(0x20); b1.push(0); b1.push(0x41); b1.push(1); b1.push(0x6B);
+    b1.push(0x10); b1.push(1);
+    b1.push(0x6A);
+    b1.push(0x0B); b1.push(0x0B);
+    gosling::encode_u32_leb(b1.len as! u32, code);
+    code.append(b1[..]);
+
+    // f2: rec_host_cold(n): if n <= 0 { 0 } else { popcnt(n) + bump(n) + rec_host_cold(n - 1) }
+    var b2: u8[>..] = [];
+    b2.push(0);
+    b2.push(0x20); b2.push(0); b2.push(0x41); b2.push(0); b2.push(0x4C);
+    b2.push(0x04); b2.push(0x7F);
+    b2.push(0x41); b2.push(0);
+    b2.push(0x05);
+    b2.push(0x20); b2.push(0); b2.push(0x69); // i32.popcnt (RUN_COLD inside recursion)
+    b2.push(0x20); b2.push(0); b2.push(0x10); b2.push(0); // call env.bump (HostCall inside recursion)
+    b2.push(0x6A);
+    b2.push(0x20); b2.push(0); b2.push(0x41); b2.push(1); b2.push(0x6B);
+    b2.push(0x10); b2.push(2);
+    b2.push(0x6A);
+    b2.push(0x0B); b2.push(0x0B);
+    gosling::encode_u32_leb(b2.len as! u32, code);
+    code.append(b2[..]);
+
+    // f3: rem_i32_s(a, b)
+    var b3: u8[>..] = [];
+    b3.push(0); b3.push(0x20); b3.push(0); b3.push(0x20); b3.push(1); b3.push(0x6F); b3.push(0x0B);
+    gosling::encode_u32_leb(b3.len as! u32, code);
+    code.append(b3[..]);
+
+    // f4: rem_i64_s(a, b)
+    var b4: u8[>..] = [];
+    b4.push(0); b4.push(0x20); b4.push(0); b4.push(0x20); b4.push(1); b4.push(0x81); b4.push(0x0B);
+    gosling::encode_u32_leb(b4.len as! u32, code);
+    code.append(b4[..]);
+
+    // f5: f64_cmp_c(x): (x < 3.5) + (x > 3.5)*2 + (x == 3.5)*4 + (x != 3.5)*8
+    var b5: u8[>..] = [];
+    b5.push(0);
+    let c35: u8[8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x40]; // 3.5f64 LE
+    b5.push(0x20); b5.push(0); b5.push(0x44); b5.append(c35[..]); b5.push(0x63); // lt
+    b5.push(0x20); b5.push(0); b5.push(0x44); b5.append(c35[..]); b5.push(0x64); // gt
+    b5.push(0x41); b5.push(2); b5.push(0x6C); b5.push(0x6A);
+    b5.push(0x20); b5.push(0); b5.push(0x44); b5.append(c35[..]); b5.push(0x61); // eq
+    b5.push(0x41); b5.push(4); b5.push(0x6C); b5.push(0x6A);
+    b5.push(0x20); b5.push(0); b5.push(0x44); b5.append(c35[..]); b5.push(0x62); // ne
+    b5.push(0x41); b5.push(8); b5.push(0x6C); b5.push(0x6A);
+    b5.push(0x0B);
+    gosling::encode_u32_leb(b5.len as! u32, code);
+    code.append(b5[..]);
+
+    // f6: sel_test(a, b, c) = select(a + 1, b * 2, c)
+    var b6: u8[>..] = [];
+    b6.push(0);
+    b6.push(0x20); b6.push(0); b6.push(0x41); b6.push(1); b6.push(0x6A);
+    b6.push(0x20); b6.push(1); b6.push(0x41); b6.push(2); b6.push(0x6C);
+    b6.push(0x20); b6.push(2);
+    b6.push(0x1B); // select
+    b6.push(0x0B);
+    gosling::encode_u32_leb(b6.len as! u32, code);
+    code.append(b6[..]);
+
+    // f7: swap_pair(a, b) -> (b + 1, a + 2) (RetN)
+    var b7: u8[>..] = [];
+    b7.push(0);
+    b7.push(0x20); b7.push(1); b7.push(0x41); b7.push(1); b7.push(0x6A);
+    b7.push(0x20); b7.push(0); b7.push(0x41); b7.push(2); b7.push(0x6A);
+    b7.push(0x0B);
+    gosling::encode_u32_leb(b7.len as! u32, code);
+    code.append(b7[..]);
+
+    // f8: call_swap(a, b) -> let x, y = swap_pair(a, b); x * 10 + y
+    var b8: u8[>..] = [];
+    b8.push(1); b8.push(1); b8.push(0x7F); // local 2 = y
+    b8.push(0x20); b8.push(0); b8.push(0x20); b8.push(1);
+    b8.push(0x10); b8.push(7); // call swap_pair
+    b8.push(0x21); b8.push(2); // local.set 2 (y)
+    b8.push(0x41); b8.push(10); b8.push(0x6C); // x * 10
+    b8.push(0x20); b8.push(2); b8.push(0x6A); // + y
+    b8.push(0x0B);
+    gosling::encode_u32_leb(b8.len as! u32, code);
+    code.append(b8[..]);
+
+    // f9: f64_escape(max_iter): starts z=0.5, each iter z = z*z + 0.5; breaks if z*z > 4.0; returns iter * 100 + (int)(z*10)
+    var b9: u8[>..] = [];
+    b9.push(2); b9.push(1); b9.push(0x7F); b9.push(1); b9.push(0x7C); // local 1=iter(i32), local 2=z(f64)
+    let c05: u8[8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xE0, 0x3F]; // 0.5
+    let c40: u8[8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x10, 0x40]; // 4.0
+    let c10: u8[8] = [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x24, 0x40]; // 10.0
+    b9.push(0x44); b9.append(c05[..]); b9.push(0x21); b9.push(2); // z = 0.5
+    b9.push(0x02); b9.push(0x40); // block
+    b9.push(0x03); b9.push(0x40); // loop
+    b9.push(0x20); b9.push(2); b9.push(0x20); b9.push(2); b9.push(0xA2); // z*z
+    b9.push(0x44); b9.append(c40[..]); b9.push(0x64); // > 4.0
+    b9.push(0x0D); b9.push(1); // br_if block (early break!)
+    b9.push(0x20); b9.push(2); b9.push(0x20); b9.push(2); b9.push(0xA2); // z*z
+    b9.push(0x44); b9.append(c05[..]); b9.push(0xA0); // + 0.5
+    b9.push(0x21); b9.push(2); // z = ...
+    b9.push(0x20); b9.push(1); b9.push(0x41); b9.push(1); b9.push(0x6A);
+    b9.push(0x22); b9.push(1); // iter++
+    b9.push(0x20); b9.push(0); b9.push(0x48); // iter < max_iter
+    b9.push(0x0D); b9.push(0); // br_if loop
+    b9.push(0x0B); b9.push(0x0B); // end loop, end block
+    b9.push(0x20); b9.push(1); b9.push(0x41); b9.push(0xE4); b9.push(0x00); b9.push(0x6C); // iter * 100
+    b9.push(0x20); b9.push(2); b9.push(0x44); b9.append(c10[..]); b9.push(0xA2); // z * 10.0
+    b9.push(0xAA); // i32.trunc_f64_s
+    b9.push(0x6A);
+    b9.push(0x0B);
+    gosling::encode_u32_leb(b9.len as! u32, code);
+    code.append(b9[..]);
+
+    append_sec(out, 10, code[..]);
+}
+
+fn test_jit_native_call_depth_and_regcache_edge_cases(t: lit::T&) {
+    t.run("Native RSB >512 depth flush, mid-recursion bailouts, promoted-loop fuel/early-break, and F64CmpConst") { sub =>
+        var wasm: u8[>..] = [];
+        build_jit_stress_wasm(wasm);
+
+        var mod = gosling::Module { .. };
+        sub.assert_eq(gosling::parse_module(mod, wasm[..]), gosling::WasmError.Ok, "stress module parses");
+
+        var jit = gosling::JitModule { .. };
+        defer gosling::jit_free(jit);
+        sub.assert_eq(gosling::jit_compile_module(jit, mod), true, "stress module compiles");
+
+        let lim = gosling::SandboxLimits { max_call_depth: 1024, max_value_stack: 65536, .. };
+        var inst_i = gosling::Instance { .. };
+        var inst_j = gosling::Instance { .. };
+        sub.assert_eq(gosling::instantiate(inst_i, mod, lim), gosling::TrapCode.None, "interp inst");
+        sub.assert_eq(gosling::instantiate(inst_j, mod, lim), gosling::TrapCode.None, "jit inst");
+
+        // 1. Deep recursion (> 512 native cap): deep_sum(650) == 650 * 651 / 2 == 211575
+        let a_deep: gosling::Val[1] = [gosling::val_i32(650)];
+        let ri_d, ti_d = gosling::call(inst_i, mod, "deep_sum", a_deep[..]);
+        let rj_d, tj_d = gosling::jit_call(inst_j, mod, jit, "deep_sum", a_deep[..]);
+        sub.assert_eq(ti_d, gosling::TrapCode.None, "interp deep_sum ok");
+        sub.assert_eq(tj_d, gosling::TrapCode.None, "jit deep_sum(650) flushed native stack cleanly");
+        sub.assert_eq(gosling::as_i32(rj_d[0]), 211575, "jit deep_sum(650) == 211575");
+        sub.assert_eq(gosling::as_i32(rj_d[0]), gosling::as_i32(ri_d[0]), "deep_sum parity");
+
+        // 2. OutOfFuel mid-recursion resume inside deep_sum(120) with tiny 30-fuel slices
+        gosling::set_fuel(inst_j, 30);
+        var ex_f = gosling::ExecState { .. };
+        let a_rec: gosling::Val[1] = [gosling::val_i32(120)];
+        let ft_r, tr_r = gosling::begin_export_call(inst_j, mod, "deep_sum", a_rec[..], ex_f);
+        sub.assert_eq(tr_r, gosling::TrapCode.None, "begin sliced deep_sum");
+        var rec_yields: i64 = 0;
+        while true {
+            let ev = gosling::jit_step(inst_j, mod, jit, ex_f);
+            if ev.kind == gosling::StepKind.Done { break; }
+            sub.assert_eq(ev.kind, gosling::StepKind.OutOfFuel, "expected OutOfFuel slice");
+            rec_yields += 1;
+            ex_f.fuel = 30;
+        }
+        let r_rec, tr_rf = gosling::finish_export_call(inst_j, mod, ft_r, 0);
+        sub.assert_eq(tr_rf, gosling::TrapCode.None, "finish sliced deep_sum");
+        sub.assert_eq(rec_yields >= 5, true, "yielded multiple times mid-recursion");
+        sub.assert_eq(gosling::as_i32(r_rec[0]), 7260, "sliced deep_sum(120) == 7260");
+
+        // 3. HostCall + RUN_COLD (popcnt) inside recursion (rec_host_cold(12))
+        gosling::set_fuel(inst_j, 100000);
+        var ex_h = gosling::ExecState { .. };
+        let a_hc: gosling::Val[1] = [gosling::val_i32(12)];
+        let ft_h, tr_h = gosling::begin_export_call(inst_j, mod, "rec_host_cold", a_hc[..], ex_h);
+        sub.assert_eq(tr_h, gosling::TrapCode.None, "begin rec_host_cold");
+        var hc_cnt: i64 = 0;
+        while true {
+            let ev = gosling::jit_step(inst_j, mod, jit, ex_h);
+            if ev.kind == gosling::StepKind.Done { break; }
+            sub.assert_eq(ev.kind, gosling::StepKind.HostCall, "expected HostCall inside recursion");
+            hc_cnt += 1;
+            let arg_n = inst_j.regs[ev.args_base] as! u32;
+            inst_j.regs[ev.args_base] = arg_n * 2;
+        }
+        let r_hc, _ = gosling::finish_export_call(inst_j, mod, ft_h, 0);
+        sub.assert_eq(hc_cnt, 12, "12 nested host calls");
+        // sum_{n=1..12} (popcnt(n) + 2*n) = (1+1+2+1+2+2+3+1+2+2+3+2) + 2*78 = 22 + 156 = 178
+        sub.assert_eq(gosling::as_i32(r_hc[0]), 178, "rec_host_cold(12) == 178");
+
+        // 4. rem_s(INT32_MIN, -1) == 0 and rem_s(INT64_MIN, -1) == 0 (never traps!)
+        let rem32_args: gosling::Val[2] = [gosling::val_i32(-2147483647 - 1), gosling::val_i32(-1)];
+        let r32, t32 = gosling::jit_call(inst_j, mod, jit, "rem_i32_s", rem32_args[..]);
+        sub.assert_eq(t32, gosling::TrapCode.None, "rem_i32_s(INT_MIN, -1) does not trap");
+        sub.assert_eq(gosling::as_i32(r32[0]), 0, "rem_i32_s(INT_MIN, -1) == 0");
+
+        let min64:      i64             = (-9223372036854775807) - 1;
+        let rem64_args: gosling::Val[2] = [gosling::val_i64(min64), gosling::val_i64(-1)];
+        let r64, t64 = gosling::jit_call(inst_j, mod, jit, "rem_i64_s", rem64_args[..]);
+        sub.assert_eq(t64, gosling::TrapCode.None, "rem_i64_s(INT64_MIN, -1) does not trap");
+        sub.assert_eq(gosling::as_i64(r64[0]), 0, "rem_i64_s(INT64_MIN, -1) == 0");
+
+        // 5. F64CmpConst parity (ordered <, ==, >, and NaN)
+        let fc_vals: gosling::Val[4] = [
+            gosling::val_f64(2.0),
+            gosling::val_f64(3.5),
+            gosling::val_f64(5.0),
+            gosling::Val { kind: gosling::ValType.F64, bits: 0x7FF8000000000000, bits_hi: 0 },
+        ];
+        for v in fc_vals {
+            let av: gosling::Val[1] = [v];
+            let ri_c, _ = gosling::call(inst_i, mod, "f64_cmp_c", av[..]);
+            let rj_c, _ = gosling::jit_call(inst_j, mod, jit, "f64_cmp_c", av[..]);
+            sub.assert_eq(gosling::as_i32(rj_c[0]), gosling::as_i32(ri_c[0]), "F64CmpConst parity");
+        }
+
+        // 6. Branchless Select + Multi-value RetN parity
+        let s1: gosling::Val[3] = [gosling::val_i32(10), gosling::val_i32(20), gosling::val_i32(1)];
+        let s0: gosling::Val[3] = [gosling::val_i32(10), gosling::val_i32(20), gosling::val_i32(0)];
+        let rs1, _ = gosling::jit_call(inst_j, mod, jit, "sel_test", s1[..]);
+        let rs0, _ = gosling::jit_call(inst_j, mod, jit, "sel_test", s0[..]);
+        sub.assert_eq(gosling::as_i32(rs1[0]), 11, "select true branch");
+        sub.assert_eq(gosling::as_i32(rs0[0]), 40, "select false branch");
+
+        let sw: gosling::Val[2] = [gosling::val_i32(4), gosling::val_i32(7)];
+        let ri_sw, _ = gosling::call(inst_i, mod, "call_swap", sw[..]);
+        let rj_sw, _ = gosling::jit_call(inst_j, mod, jit, "call_swap", sw[..]);
+        sub.assert_eq(gosling::as_i32(rj_sw[0]), 86, "RetN call_swap(4,7) == (7+1)*10 + (4+2) == 86");
+        sub.assert_eq(gosling::as_i32(rj_sw[0]), gosling::as_i32(ri_sw[0]), "RetN parity");
+
+        // 7. Promoted f64 loop: early break on iter >= 2 + OutOfFuel slicing parity
+        let ae: gosling::Val[1] = [gosling::val_i32(50)];
+        let ri_e, _ = gosling::call(inst_i, mod, "f64_escape", ae[..]);
+        let rj_e, _ = gosling::jit_call(inst_j, mod, jit, "f64_escape", ae[..]);
+        sub.assert_eq(gosling::as_i32(rj_e[0]), gosling::as_i32(ri_e[0]), "promoted f64 early-break parity");
+
+        // Same promoted loop with small 15-fuel slices to test loop-bailout pinned register flushing!
+        gosling::set_fuel(inst_j, 15);
+        var ex_l = gosling::ExecState { .. };
+        let ft_l, _ = gosling::begin_export_call(inst_j, mod, "f64_escape", ae[..], ex_l);
+        var loop_yields: i64 = 0;
+        while loop_yields < 500 {
+            let ev = gosling::jit_step(inst_j, mod, jit, ex_l);
+            if ev.kind == gosling::StepKind.Done { break; }
+            sub.assert_eq(ev.kind, gosling::StepKind.OutOfFuel, "expected OutOfFuel inside promoted loop");
+            loop_yields += 1;
+            ex_l.fuel = 15;
+        }
+        let rl_e, _ = gosling::finish_export_call(inst_j, mod, ft_l, 0);
+        sub.assert_eq(loop_yields >= 2, true, "yielded inside promoted f64 loop");
+        sub.assert_eq(gosling::as_i32(rl_e[0]), gosling::as_i32(ri_e[0]), "sliced promoted f64 loop parity");
+    };
+}
+
 fn main() {
     var runner = lit::new_runner("Gosling x86-64 Baseline JIT Suite", lit::Verbosity.Verbose);
     lit::run_case(runner, "1. Interp vs JIT Parity & Traps", test_jit_parity_and_traps);
     lit::run_case(runner, "2. JIT Sans-IO, Fuel Slicing & Re-Entrancy", test_jit_sans_io_and_reentrancy);
+    lit::run_case(runner, "3. Deep Recursion, Promoted Loops & Edge Cases", test_jit_native_call_depth_and_regcache_edge_cases);
     let ok = lit::finish(runner);
     assert(ok);
 }
