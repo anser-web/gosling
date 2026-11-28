@@ -31,8 +31,8 @@ fn instantiate(
 
     inst.wasi.exit_code = 0;
     inst.wasi.has_exited = false;
-    inst.wasi.captured_stdout.clear();
-    inst.wasi.captured_stderr.clear();
+    if inst.wasi.captured_stdout.len > 0 { inst.wasi.captured_stdout.clear(); }
+    if inst.wasi.captured_stderr.len > 0 { inst.wasi.captured_stderr.clear(); }
 
     // Only reset legacy test stacks if already touched (keeps unused data stacks uncommitted).
     if inst.vs.top > 0 { inst.vs.top = 0; }
@@ -155,14 +155,22 @@ fn call(
     }
 
     let type_idx = if exp.index < mod.import_func_count {
+        guard exp.index < mod.import_funcs.len else { return results, TrapCode.InvalidFunctionIndex; }
         mod.import_funcs[exp.index as i64].type_idx
     } else {
-        mod.funcs[(exp.index - mod.import_func_count) as i64].type_idx
+        let fidx = exp.index - mod.import_func_count;
+        guard fidx < mod.funcs.len else { return results, TrapCode.InvalidFunctionIndex; }
+        mod.funcs[fidx as i64].type_idx
     };
+    guard type_idx < mod.types.len else { return results, TrapCode.InvalidTypeIndex; }
     let ft = mod.types[type_idx as i64];
     guard args.len == ft.param_len else { return results, TrapCode.TypeMismatch; }
+    let ps: i64 = ft.param_start;
+    let pl: i64 = ft.param_len;
+    guard ps >= 0 && pl >= 0 && ps <= mod.type_vals.len - pl else { return results, TrapCode.TypeMismatch; }
+    let pvals = mod.type_vals[ps..ps + pl];
     for i in args.len {
-        if args[i].kind != mod.type_vals[ft.param_start + i] {
+        if args[i].kind != pvals[i] {
             return results, TrapCode.TypeMismatch;
         }
     }
@@ -170,21 +178,25 @@ fn call(
     let min_regs = max(max(args.len, ft.result_len), 16);
     let tr_cap = ensure_reg_capacity(inst, mod, min_regs, 0);
     guard tr_cap == TrapCode.None else { return results, tr_cap; }
+    guard args.len <= inst.regs.len else { return results, TrapCode.ValueStackExhausted; }
 
     for i in args.len {
         inst.regs[i] = args[i].bits;
-        if mod.uses_v128 { inst.v128_hi[i] = args[i].bits_hi; }
+        if mod.uses_v128 && i < inst.v128_hi.len { inst.v128_hi[i] = args[i].bits_hi; }
     }
 
     let trap_exec = execute_ir_entry(inst, mod, exp.index);
     guard trap_exec == TrapCode.None else { return results, trap_exec; }
 
+    let rs: i64 = ft.result_start;
     let return_arity = ft.result_len as i64;
-    guard return_arity <= results.cap else { return results, TrapCode.ValueStackExhausted; }
+    guard return_arity <= results.cap && return_arity <= inst.regs.len else { return results, TrapCode.ValueStackExhausted; }
+    guard rs >= 0 && return_arity >= 0 && rs <= mod.type_vals.len - return_arity else { return results, TrapCode.TypeMismatch; }
+    let rvals = mod.type_vals[rs..rs + return_arity];
 
     for i in return_arity {
-        let vt = mod.type_vals[ft.result_start + i];
-        let hi = if vt == ValType.V128 && mod.uses_v128 { inst.v128_hi[i] } else { 0 };
+        let vt = rvals[i];
+        let hi = if vt == ValType.V128 && mod.uses_v128 && i < inst.v128_hi.len { inst.v128_hi[i] } else { 0 };
         results.push(Val { kind: vt, bits: inst.regs[i], bits_hi: hi });
     }
     return results, TrapCode.None;

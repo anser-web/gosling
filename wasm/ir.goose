@@ -172,6 +172,7 @@ enum IrOp {
     I32RotrImm,
     I32XorRotlImm,
     I32AddRotlImm,
+    I32XorShrUImm,
 
     // i32 unary & comparisons
     I32Eqz,

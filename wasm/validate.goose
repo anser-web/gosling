@@ -51,18 +51,21 @@ struct JumpFixup {
 }
 
 struct CompState {
-    num_locals:    i64               = 0,
-    max_reg:       i64               = 0,
-    total_funcs:   u32               = 0,
-    last_dst_ir:   i64               = -1,
-    last_cmp_ir:   i64               = -1,
-    last_tee_ir:   i64               = -1,
-    last_fadd_ir:  i64               = -1,
-    block_ops:     u32               = 0,
-    slot_overflow: bool              = false,
-    vstack:        VSlot[..256]      = [],
-    ctrl:          CompCtrl[..256]   = [],
-    fixups:        JumpFixup[..2048] = [],
+    num_locals:    i64             = 0,
+    max_reg:       i64             = 0,
+    total_funcs:   u32             = 0,
+    last_dst_ir:   i64             = -1,
+    last_cmp_ir:   i64             = -1,
+    last_tee_ir:   i64             = -1,
+    last_fadd_ir:  i64             = -1,
+    block_ops:     u32             = 0,
+    slot_overflow: bool            = false,
+    vstack_len:    i64             = 0,
+    ctrl_len:      i64             = 0,
+    fixups_len:    i64             = 0,
+    vstack:        VSlot[256]      = default<VSlot[256]>(),
+    ctrl:          CompCtrl[256]   = default<CompCtrl[256]>(),
+    fixups:        JumpFixup[1024] = default<JumpFixup[1024]>(),
 }
 
 // Parses a Wasm blocktype (0x40 empty, single ValType, or non-negative type index s33).
@@ -165,16 +168,17 @@ inline fn emit_dst_ir(mod: Module&, st: CompState&, ins: IrInstr, is_cmp: bool =
 }
 
 fn push_vslot(st: CompState&, slot: VSlot) -> bool {
-    guard st.vstack.len < st.vstack.cap else { return false; }
-    st.vstack.push(slot);
+    guard st.vstack_len < 256 else { return false; }
+    st.vstack[st.vstack_len] = slot;
+    st.vstack_len += 1;
     return true;
 }
 
 fn pop_vslot(st: CompState&) -> VSlot, bool {
-    guard st.vstack.len > 0 else { return VSlot { .. }, false; }
-    let idx = st.vstack.len - 1;
+    guard st.vstack_len > 0 else { return VSlot { .. }, false; }
+    let idx = st.vstack_len - 1;
     let v = st.vstack[idx];
-    st.vstack.resize(idx, VSlot { .. });
+    st.vstack_len = idx;
     return v, true;
 }
 
@@ -244,8 +248,8 @@ fn preserve_all_locals(mod: Module&, st: CompState&, limit: i64) -> bool {
 
 // Materializes top `count` entries of `vstack` into `home_slot(target_base + 0..count-1)`.
 fn materialize_range_to_base(mod: Module&, st: CompState&, target_base: i64, count: i64) -> bool {
-    guard count >= 0 && st.vstack.len >= count else { return false; }
-    let src_start = st.vstack.len - count;
+    guard count >= 0 && st.vstack_len >= count else { return false; }
+    let src_start = st.vstack_len - count;
     if src_start == target_base {
         for j in count {
             let dst = home_slot(st, target_base + j);
@@ -275,15 +279,16 @@ fn materialize_range_to_base(mod: Module&, st: CompState&, target_base: i64, cou
 }
 
 fn add_fixup(st: CompState&, ir_idx: i64, ctrl_idx: i64, in_table: bool = false) -> bool {
-    guard st.fixups.len < st.fixups.cap else { return false; }
-    st.fixups.push(JumpFixup { ir_idx: ir_idx as! u32, ctrl_idx: ctrl_idx as! u16, in_table: in_table });
+    guard st.fixups_len < 1024 else { return false; }
+    st.fixups[st.fixups_len] = JumpFixup { ir_idx: ir_idx as! u32, ctrl_idx: ctrl_idx as! u16, in_table: in_table };
+    st.fixups_len += 1;
     st.ctrl[ctrl_idx].has_fixups = true;
     return true;
 }
 
 fn patch_fixups(mod: Module&, st: CompState&, ctrl_idx: i64, target_pc: u32) {
     var write_i: i64 = 0;
-    for i in st.fixups.len {
+    for i in st.fixups_len {
         let f = st.fixups[i];
         if f.ctrl_idx == ctrl_idx {
             if f.in_table {
@@ -296,17 +301,17 @@ fn patch_fixups(mod: Module&, st: CompState&, ctrl_idx: i64, target_pc: u32) {
             write_i += 1;
         }
     }
-    st.fixups.resize(write_i, JumpFixup { .. });
+    st.fixups_len = write_i;
 }
 
 fn emit_return_epilogue(mod: Module&, st: CompState&, res_count: i64, fuel: u8) -> bool {
-    guard st.vstack.len >= res_count else { return false; }
+    guard st.vstack_len >= res_count else { return false; }
     if res_count == 0 {
         let _ = emit_ir(mod, st, IrInstr { op: IrOp.Ret0, r2: fuel, .. });
         return true;
     }
     if res_count == 1 {
-        let depth = st.vstack.len - 1;
+        let depth = st.vstack_len - 1;
         let v = st.vstack[depth];
         if v.kind == VK_TEMP && !v.is_v128 && st.last_dst_ir == mod.ir.len - 1
             && mod.ir[st.last_dst_ir].op == IrOp.I32Add && mod.ir[st.last_dst_ir].r0 == v.reg
@@ -332,7 +337,7 @@ fn emit_return_epilogue(mod: Module&, st: CompState&, res_count: i64, fuel: u8) 
         return true;
     }
     guard res_count <= 255 else { return false; }
-    let src_start = st.vstack.len - res_count;
+    let src_start = st.vstack_len - res_count;
     // Materialize to home slots first (all >= num_locals) so moving to 0..res_count-1 never clobbers locals.
     for j in res_count {
         let h = home_slot(st, src_start + j);
@@ -560,7 +565,7 @@ fn compile_fc_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&, unre
     if sub_op <= OP_FC_I64_TRUNC_SAT_F64_U {
         if !unreach {
             let v, ok = pop_vslot(st); guard ok else { return WasmError.ValidationFailed; }
-            let depth = st.vstack.len;
+            let depth = st.vstack_len;
             let src = ensure_in_reg(mod, st, v, depth);
             let dst = home_slot(st, depth);
             let _ = emit_dst_ir(mod, st, IrInstr { op: IrOp.ConvCold, r0: dst, r1: src, imm: 200 + sub_op, .. });
@@ -578,7 +583,7 @@ fn compile_fc_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&, unre
         if !unreach {
             let cnt_v, ok1 = pop_vslot(st); let src_v, ok2 = pop_vslot(st); let dst_v, ok3 = pop_vslot(st);
             guard ok1 && ok2 && ok3 else { return WasmError.ValidationFailed; }
-            let base_d = st.vstack.len;
+            let base_d = st.vstack_len;
             let r_dst = ensure_in_reg(mod, st, dst_v, base_d);
             let r_src = ensure_in_reg(mod, st, src_v, base_d + 1);
             let r_cnt = ensure_in_reg(mod, st, cnt_v, base_d + 2);
@@ -607,7 +612,7 @@ fn compile_fc_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&, unre
         if !unreach {
             let cnt_v, ok1 = pop_vslot(st); let src_v, ok2 = pop_vslot(st); let dst_v, ok3 = pop_vslot(st);
             guard ok1 && ok2 && ok3 else { return WasmError.ValidationFailed; }
-            let base_d = st.vstack.len;
+            let base_d = st.vstack_len;
             let r_dst = ensure_in_reg(mod, st, dst_v, base_d);
             let r_src = ensure_in_reg(mod, st, src_v, base_d + 1);
             let r_cnt = ensure_in_reg(mod, st, cnt_v, base_d + 2);
@@ -622,7 +627,7 @@ fn compile_fc_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&, unre
         if !unreach {
             let cnt_v, ok1 = pop_vslot(st); let val_v, ok2 = pop_vslot(st); let dst_v, ok3 = pop_vslot(st);
             guard ok1 && ok2 && ok3 else { return WasmError.ValidationFailed; }
-            let base_d = st.vstack.len;
+            let base_d = st.vstack_len;
             let r_dst = ensure_in_reg(mod, st, dst_v, base_d);
             let r_val = ensure_in_reg(mod, st, val_v, base_d + 1);
             let r_cnt = ensure_in_reg(mod, st, cnt_v, base_d + 2);
@@ -641,7 +646,7 @@ fn compile_fc_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&, unre
         if !unreach {
             let cnt_v, ok1 = pop_vslot(st); let src_v, ok2 = pop_vslot(st); let dst_v, ok3 = pop_vslot(st);
             guard ok1 && ok2 && ok3 else { return WasmError.ValidationFailed; }
-            let base_d = st.vstack.len;
+            let base_d = st.vstack_len;
             let r_dst = ensure_in_reg(mod, st, dst_v, base_d);
             let r_src = ensure_in_reg(mod, st, src_v, base_d + 1);
             let r_cnt = ensure_in_reg(mod, st, cnt_v, base_d + 2);
@@ -670,7 +675,7 @@ fn compile_fc_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&, unre
         if !unreach {
             let cnt_v, ok1 = pop_vslot(st); let src_v, ok2 = pop_vslot(st); let dst_v, ok3 = pop_vslot(st);
             guard ok1 && ok2 && ok3 else { return WasmError.ValidationFailed; }
-            let base_d = st.vstack.len;
+            let base_d = st.vstack_len;
             let r_dst = ensure_in_reg(mod, st, dst_v, base_d);
             let r_src = ensure_in_reg(mod, st, src_v, base_d + 1);
             let r_cnt = ensure_in_reg(mod, st, cnt_v, base_d + 2);
@@ -683,13 +688,13 @@ fn compile_fc_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&, unre
         guard ok_ti && tbl_idx == 0 && mod.tables.len > 0 else { return WasmError.ValidationFailed; }
         if !unreach {
             if sub_op == OP_FC_TABLE_SIZE {
-                let dst = home_slot(st, st.vstack.len);
+                let dst = home_slot(st, st.vstack_len);
                 let _ = emit_dst_ir(mod, st, IrInstr { op: IrOp.BulkOp, r0: dst, imm: sub_op << 24, .. });
                 guard push_vslot(st, VSlot { kind: VK_TEMP, reg: dst, .. }) else { return WasmError.ValidationFailed; }
             } else if sub_op == OP_FC_TABLE_GROW {
                 let delta_v, ok1 = pop_vslot(st); let init_v, ok2 = pop_vslot(st);
                 guard ok1 && ok2 else { return WasmError.ValidationFailed; }
-                let base_d = st.vstack.len;
+                let base_d = st.vstack_len;
                 let r_init = ensure_in_reg(mod, st, init_v, base_d);
                 let r_delta = ensure_in_reg(mod, st, delta_v, base_d + 1);
                 let dst = home_slot(st, base_d);
@@ -700,7 +705,7 @@ fn compile_fc_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&, unre
             } else {
                 let cnt_v, ok1 = pop_vslot(st); let val_v, ok2 = pop_vslot(st); let dst_v, ok3 = pop_vslot(st);
                 guard ok1 && ok2 && ok3 else { return WasmError.ValidationFailed; }
-                let base_d = st.vstack.len;
+                let base_d = st.vstack_len;
                 let r_dst = ensure_in_reg(mod, st, dst_v, base_d);
                 let r_val = ensure_in_reg(mod, st, val_v, base_d + 1);
                 let r_cnt = ensure_in_reg(mod, st, cnt_v, base_d + 2);
@@ -724,7 +729,7 @@ fn compile_fd_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&, unre
         guard ok_a && ok_o && align <= 4 else { return WasmError.ValidationFailed; }
         if !unreach {
             let base_v, ok = pop_vslot(st); guard ok else { return WasmError.ValidationFailed; }
-            let depth = st.vstack.len;
+            let depth = st.vstack_len;
             let r_base = ensure_in_reg(mod, st, base_v, depth);
             let dst = home_slot(st, depth);
             let _ = emit_dst_ir(mod, st, IrInstr { op: IrOp.V128Load, r0: dst, r1: r_base, imm: offset, .. });
@@ -742,7 +747,7 @@ fn compile_fd_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&, unre
         if !unreach {
             let val_v, ok1 = pop_vslot(st); let base_v, ok2 = pop_vslot(st);
             guard ok1 && ok2 else { return WasmError.ValidationFailed; }
-            let base_d = st.vstack.len;
+            let base_d = st.vstack_len;
             let r_base = ensure_in_reg(mod, st, base_v, base_d);
             let r_val = ensure_in_reg(mod, st, val_v, base_d + 1);
             let _ = emit_ir(mod, st, IrInstr { op: IrOp.V128Store, r1: r_base, r2: r_val, imm: offset, .. });
@@ -766,7 +771,7 @@ fn compile_fd_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&, unre
     {
         if !unreach {
             let a_v, ok = pop_vslot(st); guard ok else { return WasmError.ValidationFailed; }
-            let depth = st.vstack.len;
+            let depth = st.vstack_len;
             let r_a = ensure_in_reg(mod, st, a_v, depth);
             let dst = home_slot(st, depth);
             let out_v128 = sub_op != OP_SIMD_I8X16_BITMASK;
@@ -785,7 +790,7 @@ fn compile_fd_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&, unre
         if !unreach {
             let b_v, ok2 = pop_vslot(st); let a_v, ok1 = pop_vslot(st);
             guard ok1 && ok2 else { return WasmError.ValidationFailed; }
-            let base_d = st.vstack.len;
+            let base_d = st.vstack_len;
             let r_a = ensure_in_reg(mod, st, a_v, base_d);
             let r_b = ensure_in_reg(mod, st, b_v, base_d + 1);
             let dst = home_slot(st, base_d);
@@ -803,7 +808,7 @@ fn compile_i32_binop(mod: Module&, st: CompState&, op: u8) -> WasmError {
     let b, ok2 = pop_vslot(st);
     let a, ok1 = pop_vslot(st);
     guard ok1 && ok2 else { return WasmError.ValidationFailed; }
-    let base_d = st.vstack.len;
+    let base_d = st.vstack_len;
     let dst = home_slot(st, base_d);
 
     // Compile-time constant folding for non-trapping pure i32 ops
@@ -885,6 +890,28 @@ fn compile_i32_binop(mod: Module&, st: CompState&, op: u8) -> WasmError {
         return WasmError.Ok;
     }
 
+    if op == OP_I32_XOR && st.last_dst_ir == mod.ir.len - 1
+        && mod.ir[st.last_dst_ir].op == IrOp.I32ShrUImm
+    {
+        let prev = mod.ir[st.last_dst_ir];
+        let a_is_prev = lhs.kind == VK_TEMP && lhs.reg == prev.r0
+            && (rhs.kind == VK_LOCAL || rhs.kind == VK_TEMP) && rhs.reg != prev.r0;
+        let b_is_prev = rhs.kind == VK_TEMP && rhs.reg == prev.r0
+            && (lhs.kind == VK_LOCAL || lhs.kind == VK_TEMP) && lhs.reg != prev.r0;
+        if a_is_prev || b_is_prev {
+            let other_r = if a_is_prev { rhs.reg } else { lhs.reg };
+            mod.ir[st.last_dst_ir] = IrInstr {
+                op: IrOp.I32XorShrUImm, r0: dst, r1: other_r, r2: prev.r1, imm: prev.imm,
+            };
+            touch_reg(st, dst);
+            st.last_cmp_ir = -1;
+            st.last_tee_ir = -1;
+            st.last_fadd_ir = -1;
+            guard push_vslot(st, VSlot { kind: VK_TEMP, reg: dst, .. }) else { return WasmError.ValidationFailed; }
+            return WasmError.Ok;
+        }
+    }
+
     let r_a = ensure_in_reg(mod, st, lhs, base_d);
     let r_b = ensure_in_reg(mod, st, rhs, base_d + 1);
     let reg_op = match op {
@@ -914,7 +941,7 @@ fn compile_i32_cmp(mod: Module&, st: CompState&, op: u8) -> WasmError {
     let b, ok2 = pop_vslot(st);
     let a, ok1 = pop_vslot(st);
     guard ok1 && ok2 else { return WasmError.ValidationFailed; }
-    let base_d = st.vstack.len;
+    let base_d = st.vstack_len;
     let dst = home_slot(st, base_d);
 
     var lhs = a;
@@ -986,7 +1013,7 @@ fn compile_numeric_op(mod: Module&, st: CompState&, op: u8) -> WasmError {
         || op == OP_I64_EQZ || op == OP_I64_CLZ || op == OP_I64_CTZ || op == OP_I64_POPCNT
     {
         let a, ok = pop_vslot(st); guard ok else { return WasmError.ValidationFailed; }
-        let base_d = st.vstack.len;
+        let base_d = st.vstack_len;
         let r_a = ensure_in_reg(mod, st, a, base_d);
         let dst = home_slot(st, base_d);
         let ir_op = match op {
@@ -1007,7 +1034,7 @@ fn compile_numeric_op(mod: Module&, st: CompState&, op: u8) -> WasmError {
     if op >= OP_I64_EQ && op <= OP_I64_GE_U {
         let b, ok2 = pop_vslot(st); let a, ok1 = pop_vslot(st);
         guard ok1 && ok2 else { return WasmError.ValidationFailed; }
-        let base_d = st.vstack.len;
+        let base_d = st.vstack_len;
         let r_a = ensure_in_reg(mod, st, a, base_d);
         let r_b = ensure_in_reg(mod, st, b, base_d + 1);
         let dst = home_slot(st, base_d);
@@ -1026,7 +1053,7 @@ fn compile_numeric_op(mod: Module&, st: CompState&, op: u8) -> WasmError {
     if op >= OP_I64_ADD && op <= OP_I64_ROTR {
         let b, ok2 = pop_vslot(st); let a, ok1 = pop_vslot(st);
         guard ok1 && ok2 else { return WasmError.ValidationFailed; }
-        let base_d = st.vstack.len;
+        let base_d = st.vstack_len;
         let dst = home_slot(st, base_d);
         if op == OP_I64_MUL && (b.kind == VK_CONST64 || a.kind == VK_CONST64) {
             let lhs = if b.kind == VK_CONST64 { a } else { b };
@@ -1034,17 +1061,19 @@ fn compile_numeric_op(mod: Module&, st: CompState&, op: u8) -> WasmError {
             if lhs.kind == VK_TEMP && st.last_dst_ir == mod.ir.len - 1
                 && mod.ir[st.last_dst_ir].op == IrOp.I64Xor && mod.ir[st.last_dst_ir].r0 == lhs.reg
             {
-                let prev = mod.ir[st.last_dst_ir];
                 let cidx = add_const64(mod, cval);
-                mod.ir[st.last_dst_ir] = IrInstr {
-                    op: IrOp.I64XorMulConst, r0: dst, r1: prev.r1, r2: prev.r2, imm: cidx,
-                };
-                touch_reg(st, dst);
-                st.last_cmp_ir = -1;
-                st.last_tee_ir = -1;
-                st.last_fadd_ir = -1;
-                guard push_vslot(st, VSlot { kind: VK_TEMP, reg: dst, .. }) else { return WasmError.ValidationFailed; }
-                return WasmError.Ok;
+                if cidx < 256 {
+                    let prev = mod.ir[st.last_dst_ir];
+                    mod.ir[st.last_dst_ir] = IrInstr {
+                        op: IrOp.I64XorMulConst, r0: dst, r1: prev.r1, r2: prev.r2, imm: cidx,
+                    };
+                    touch_reg(st, dst);
+                    st.last_cmp_ir = -1;
+                    st.last_tee_ir = -1;
+                    st.last_fadd_ir = -1;
+                    guard push_vslot(st, VSlot { kind: VK_TEMP, reg: dst, .. }) else { return WasmError.ValidationFailed; }
+                    return WasmError.Ok;
+                }
             }
             let r_a = ensure_in_reg(mod, st, lhs, base_d);
             let cidx = add_const64(mod, cval);
@@ -1076,7 +1105,7 @@ fn compile_numeric_op(mod: Module&, st: CompState&, op: u8) -> WasmError {
     if op >= OP_F32_EQ && op <= OP_F32_GE {
         let b, ok2 = pop_vslot(st); let a, ok1 = pop_vslot(st);
         guard ok1 && ok2 else { return WasmError.ValidationFailed; }
-        let base_d = st.vstack.len;
+        let base_d = st.vstack_len;
         let r_a = ensure_in_reg(mod, st, a, base_d);
         let r_b = ensure_in_reg(mod, st, b, base_d + 1);
         let dst = home_slot(st, base_d);
@@ -1087,7 +1116,7 @@ fn compile_numeric_op(mod: Module&, st: CompState&, op: u8) -> WasmError {
     if op >= OP_F64_EQ && op <= OP_F64_GE {
         let b, ok2 = pop_vslot(st); let a, ok1 = pop_vslot(st);
         guard ok1 && ok2 else { return WasmError.ValidationFailed; }
-        let base_d = st.vstack.len;
+        let base_d = st.vstack_len;
         let dst = home_slot(st, base_d);
         var lhs = a;
         var rhs = b;
@@ -1118,7 +1147,7 @@ fn compile_numeric_op(mod: Module&, st: CompState&, op: u8) -> WasmError {
     }
     if op >= OP_F32_ABS && op <= OP_F32_SQRT {
         let a, ok = pop_vslot(st); guard ok else { return WasmError.ValidationFailed; }
-        let base_d = st.vstack.len;
+        let base_d = st.vstack_len;
         let r_a = ensure_in_reg(mod, st, a, base_d);
         let dst = home_slot(st, base_d);
         let _ = emit_dst_ir(mod, st, IrInstr { op: IrOp.F32Unary, r0: dst, r1: r_a, imm: op - OP_F32_ABS, .. });
@@ -1128,7 +1157,7 @@ fn compile_numeric_op(mod: Module&, st: CompState&, op: u8) -> WasmError {
     if op >= OP_F32_ADD && op <= OP_F32_COPYSIGN {
         let b, ok2 = pop_vslot(st); let a, ok1 = pop_vslot(st);
         guard ok1 && ok2 else { return WasmError.ValidationFailed; }
-        let base_d = st.vstack.len;
+        let base_d = st.vstack_len;
         let r_a = ensure_in_reg(mod, st, a, base_d);
         let r_b = ensure_in_reg(mod, st, b, base_d + 1);
         let dst = home_slot(st, base_d);
@@ -1146,7 +1175,7 @@ fn compile_numeric_op(mod: Module&, st: CompState&, op: u8) -> WasmError {
     }
     if op >= OP_F64_ABS && op <= OP_F64_SQRT {
         let a, ok = pop_vslot(st); guard ok else { return WasmError.ValidationFailed; }
-        let base_d = st.vstack.len;
+        let base_d = st.vstack_len;
         let r_a = ensure_in_reg(mod, st, a, base_d);
         let dst = home_slot(st, base_d);
         let _ = emit_dst_ir(mod, st, IrInstr { op: IrOp.F64Unary, r0: dst, r1: r_a, imm: op - OP_F64_ABS, .. });
@@ -1156,7 +1185,7 @@ fn compile_numeric_op(mod: Module&, st: CompState&, op: u8) -> WasmError {
     if op >= OP_F64_ADD && op <= OP_F64_COPYSIGN {
         let b, ok2 = pop_vslot(st); let a, ok1 = pop_vslot(st);
         guard ok1 && ok2 else { return WasmError.ValidationFailed; }
-        let base_d = st.vstack.len;
+        let base_d = st.vstack_len;
         let dst = home_slot(st, base_d);
         if (op == OP_F64_ADD || op == OP_F64_MUL) && (b.kind == VK_CONST64 || a.kind == VK_CONST64) {
             let lhs = if b.kind == VK_CONST64 { a } else { b };
@@ -1232,7 +1261,7 @@ fn compile_numeric_op(mod: Module&, st: CompState&, op: u8) -> WasmError {
         guard push_vslot(st, a) else { return WasmError.ValidationFailed; }
         return WasmError.Ok;
     }
-    let base_d = st.vstack.len;
+    let base_d = st.vstack_len;
     let r_a = ensure_in_reg(mod, st, a, base_d);
     let dst = home_slot(st, base_d);
     let fast_conv = match op {
@@ -1272,7 +1301,7 @@ fn compile_memory_op(mod: Module&, st: CompState&, op: u8, code: const u8[:], ip
         let val_v, ok1 = pop_vslot(st);
         let base_v, ok2 = pop_vslot(st);
         guard ok1 && ok2 else { return WasmError.ValidationFailed; }
-        let base_d = st.vstack.len;
+        let base_d = st.vstack_len;
         if op == OP_I32_STORE8 && val_v.kind == VK_CONST32 {
             if offset == 0 && base_v.kind == VK_TEMP && st.last_dst_ir == mod.ir.len - 1
                 && mod.ir[st.last_dst_ir].op == IrOp.I32AddImm && mod.ir[st.last_dst_ir].r0 == base_v.reg
@@ -1324,7 +1353,7 @@ fn compile_memory_op(mod: Module&, st: CompState&, op: u8, code: const u8[:], ip
     }
 
     let base_v, ok = pop_vslot(st); guard ok else { return WasmError.ValidationFailed; }
-    let base_d = st.vstack.len;
+    let base_d = st.vstack_len;
     let dst = home_slot(st, base_d);
     if (op == OP_I32_LOAD8_U || op == OP_I32_LOAD || op == OP_F32_LOAD) && offset == 0
         && base_v.kind == VK_TEMP && st.last_dst_ir == mod.ir.len - 1
@@ -1357,7 +1386,7 @@ fn compile_memory_op(mod: Module&, st: CompState&, op: u8, code: const u8[:], ip
 }
 
 fn compile_branch(mod: Module&, st: CompState&, depth: u32, is_cond: bool) -> WasmError {
-    let ctrl_top = st.ctrl.len;
+    let ctrl_top = st.ctrl_len;
     guard depth < ctrl_top else { return WasmError.ValidationFailed; }
     let t_idx = ctrl_top - 1 - depth;
     let tf = st.ctrl[t_idx];
@@ -1388,7 +1417,7 @@ fn compile_branch(mod: Module&, st: CompState&, depth: u32, is_cond: bool) -> Wa
 
     // Conditional br_if
     let cond_v, ok_c = pop_vslot(st); guard ok_c else { return WasmError.ValidationFailed; }
-    let needs_shift = arity > 0 && (st.vstack.len - arity != tf.base_depth);
+    let needs_shift = arity > 0 && (st.vstack_len - arity != tf.base_depth);
     st.block_ops = 0;
 
     if !needs_shift {
@@ -1416,7 +1445,7 @@ fn compile_branch(mod: Module&, st: CompState&, depth: u32, is_cond: bool) -> Wa
             }
         }
         if br_idx < 0 {
-            let r_c = ensure_in_reg(mod, st, cond_v, st.vstack.len);
+            let r_c = ensure_in_reg(mod, st, cond_v, st.vstack_len);
             br_idx = emit_ir(mod, st, IrInstr { op: IrOp.BrIf, r0: fuel, r1: r_c, imm: target_pc, .. });
         }
         if tf.kind != CTRL_KIND_LOOP {
@@ -1426,7 +1455,7 @@ fn compile_branch(mod: Module&, st: CompState&, depth: u32, is_cond: bool) -> Wa
     }
 
     // Multi-value br_if needing value relocation only when taken: skip over copy+br if !cond.
-    let r_c = ensure_in_reg(mod, st, cond_v, st.vstack.len);
+    let r_c = ensure_in_reg(mod, st, cond_v, st.vstack_len);
     let skip_idx = emit_ir(mod, st, IrInstr { op: IrOp.BrIfZero, r0: fuel, r1: r_c, imm: 0, .. });
     if tf.kind == CTRL_KIND_FUNC {
         guard emit_return_epilogue(mod, st, arity, 1) else { return WasmError.ValidationFailed; }
@@ -1455,9 +1484,9 @@ fn compile_call(mod: Module&, st: CompState&, target_func: u32) -> WasmError {
     let ft = mod.types[type_idx];
     let p_cnt: i64 = ft.param_len;
     let r_cnt: i64 = ft.result_len;
-    guard st.vstack.len >= p_cnt else { return WasmError.ValidationFailed; }
+    guard st.vstack_len >= p_cnt else { return WasmError.ValidationFailed; }
 
-    let arg_start = st.vstack.len - p_cnt;
+    let arg_start = st.vstack_len - p_cnt;
     let call_base = home_slot(st, arg_start);
     let cb_i: i64 = call_base;
     guard cb_i + max(p_cnt, r_cnt) <= MAX_FRAME_SLOTS else { return WasmError.ValidationFailed; }
@@ -1486,7 +1515,7 @@ fn compile_call(mod: Module&, st: CompState&, target_func: u32) -> WasmError {
         });
     }
 
-    st.vstack.resize(arg_start, VSlot { .. });
+    st.vstack_len = arg_start;
     for j in r_cnt {
         let r_slot = call_base + (j as! u8);
         touch_reg(st, r_slot);
@@ -1511,7 +1540,7 @@ fn compile_non_ctrl_op(
     if op == OP_UNREACHABLE {
         if !unreach {
             let _ = emit_ir(mod, st, IrInstr { op: IrOp.TrapUnreach, .. });
-            st.ctrl[st.ctrl.len - 1].unreachable = true;
+            st.ctrl[st.ctrl_len - 1].unreachable = true;
         }
         return WasmError.Ok;
     }
@@ -1523,32 +1552,34 @@ fn compile_non_ctrl_op(
             guard emit_return_epilogue(mod, st, st.ctrl[0].results_arity, fuel) else {
                 return WasmError.ValidationFailed;
             }
-            st.ctrl[st.ctrl.len - 1].unreachable = true;
+            st.ctrl[st.ctrl_len - 1].unreachable = true;
         }
         return WasmError.Ok;
     }
     if op == OP_BR || op == OP_BR_IF {
         let depth, ok_d = decode_u32_leb(code, ip);
-        guard ok_d && depth < st.ctrl.len else { return WasmError.ValidationFailed; }
+        guard ok_d && depth < st.ctrl_len else { return WasmError.ValidationFailed; }
         if !unreach { return compile_branch(mod, st, depth, op == OP_BR_IF); }
         return WasmError.Ok;
     }
     if op == OP_BR_TABLE {
         let count, ok_c = decode_u32_leb(code, ip);
         guard ok_c else { return WasmError.ValidationFailed; }
-        var depths: u32[..256] = [];
+        var depths = default<u32[256]>();
+        var depths_len: i64 = 0;
         guard count <= 255 else { return WasmError.ValidationFailed; }
         for _ in count as i64 {
             let d, ok_d = decode_u32_leb(code, ip);
-            guard ok_d && d < st.ctrl.len else { return WasmError.ValidationFailed; }
-            depths.push(d);
+            guard ok_d && d < st.ctrl_len else { return WasmError.ValidationFailed; }
+            depths[depths_len] = d;
+            depths_len += 1;
         }
         let def_d, ok_def = decode_u32_leb(code, ip);
-        guard ok_def && def_d < st.ctrl.len else { return WasmError.ValidationFailed; }
+        guard ok_def && def_d < st.ctrl_len else { return WasmError.ValidationFailed; }
         guard !unreach else { return WasmError.Ok; }
 
         let idx_v, ok_iv = pop_vslot(st); guard ok_iv else { return WasmError.ValidationFailed; }
-        let r_idx = ensure_in_reg(mod, st, idx_v, st.vstack.len);
+        let r_idx = ensure_in_reg(mod, st, idx_v, st.vstack_len);
         let fuel = ir_fuel_byte(st.block_ops);
         st.block_ops = 0;
 
@@ -1556,15 +1587,15 @@ fn compile_non_ctrl_op(
         let tgt_start = mod.br_targets.len as! u32;
         let _ = emit_ir(mod, st, IrInstr { op: IrOp.BrTable, r0: fuel, r1: r_idx, imm: bt_idx, .. });
         // Allocate target slots + default target placeholder
-        for _ in depths.len { mod.br_targets.push(0); }
+        for _ in depths_len { mod.br_targets.push(0); }
         let def_slot = mod.br_targets.len;
         mod.br_targets.push(0);
         mod.br_tables.push(BrTableDesc { start: tgt_start, count: count, default_pc: 0 });
 
-        let ctrl_top = st.ctrl.len;
+        let ctrl_top = st.ctrl_len;
         // Emit trampolines for each entry (or direct target if arity==0 and non-func)
-        for j in depths.len + 1 {
-            let d = if j < depths.len { depths[j] } else { def_d };
+        for j in depths_len + 1 {
+            let d = if j < depths_len { depths[j] } else { def_d };
             let d_i: i64 = d;
             let t_idx = ctrl_top - 1 - d_i;
             let tf = st.ctrl[t_idx];
@@ -1616,20 +1647,20 @@ fn compile_non_ctrl_op(
         let ft = mod.types[type_idx];
         let p_cnt: i64 = ft.param_len;
         let r_cnt: i64 = ft.result_len;
-        guard st.vstack.len >= p_cnt else { return WasmError.ValidationFailed; }
-        let arg_start = st.vstack.len - p_cnt;
+        guard st.vstack_len >= p_cnt else { return WasmError.ValidationFailed; }
+        let arg_start = st.vstack_len - p_cnt;
         let call_base = home_slot(st, arg_start);
         let cb_i: i64 = call_base;
         guard cb_i + max(p_cnt, r_cnt) <= MAX_FRAME_SLOTS else { return WasmError.ValidationFailed; }
         // Put elem_idx in a temp slot ABOVE args so moving args doesn't clobber it.
-        let r_elem = ensure_in_reg(mod, st, elem_v, st.vstack.len);
+        let r_elem = ensure_in_reg(mod, st, elem_v, st.vstack_len);
         for j in p_cnt {
             emit_move_to(mod, st, call_base + (j as! u8), st.vstack[arg_start + j]);
         }
         let fuel = ir_fuel_byte(st.block_ops);
         st.block_ops = 0;
         let _ = emit_ir(mod, st, IrInstr { op: IrOp.CallIndirect, r0: call_base, r1: r_elem, r2: fuel, imm: type_idx });
-        st.vstack.resize(arg_start, VSlot { .. });
+        st.vstack_len = arg_start;
         for j in r_cnt {
             let r_slot = call_base + (j as! u8);
             touch_reg(st, r_slot);
@@ -1658,7 +1689,7 @@ fn compile_non_ctrl_op(
         guard !unreach else { return WasmError.Ok; }
         let c_v, ok1 = pop_vslot(st); let v2, ok2 = pop_vslot(st); let v1, ok3 = pop_vslot(st);
         guard ok1 && ok2 && ok3 else { return WasmError.ValidationFailed; }
-        let base_d = st.vstack.len;
+        let base_d = st.vstack_len;
         let r_v1 = ensure_in_reg(mod, st, v1, base_d);
         let r_v2 = ensure_in_reg(mod, st, v2, base_d + 1);
         let r_c = ensure_in_reg(mod, st, c_v, base_d + 2);
@@ -1688,7 +1719,7 @@ fn compile_non_ctrl_op(
         guard !unreach else { return WasmError.Ok; }
         let k = l_idx as! u8;
         let val, ok = pop_vslot(st); guard ok else { return WasmError.ValidationFailed; }
-        let preserved = preserve_local(mod, st, k, st.vstack.len);
+        let preserved = preserve_local(mod, st, k, st.vstack_len);
         if !preserved && val.kind == VK_TEMP && st.last_dst_ir == mod.ir.len - 1
             && mod.ir[st.last_dst_ir].r0 == val.reg
         {
@@ -1711,7 +1742,7 @@ fn compile_non_ctrl_op(
         let g_idx, ok_g = decode_u32_leb(code, ip);
         guard ok_g && g_idx < mod.globals.len else { return WasmError.ValidationFailed; }
         guard !unreach else { return WasmError.Ok; }
-        let dst = home_slot(st, st.vstack.len);
+        let dst = home_slot(st, st.vstack_len);
         let _ = emit_dst_ir(mod, st, IrInstr { op: IrOp.GlobalGet, r0: dst, imm: g_idx, .. });
         guard push_vslot(st, VSlot { kind: VK_TEMP, reg: dst, .. }) else { return WasmError.ValidationFailed; }
         return WasmError.Ok;
@@ -1723,7 +1754,7 @@ fn compile_non_ctrl_op(
         }
         guard !unreach else { return WasmError.Ok; }
         let val, ok = pop_vslot(st); guard ok else { return WasmError.ValidationFailed; }
-        let r_v = ensure_in_reg(mod, st, val, st.vstack.len);
+        let r_v = ensure_in_reg(mod, st, val, st.vstack_len);
         let _ = emit_ir(mod, st, IrInstr { op: IrOp.GlobalSet, r1: r_v, imm: g_idx, .. });
         return WasmError.Ok;
     }
@@ -1732,7 +1763,7 @@ fn compile_non_ctrl_op(
         guard ok_t && tbl_idx == 0 && mod.tables.len > 0 else { return WasmError.ValidationFailed; }
         guard !unreach else { return WasmError.Ok; }
         let iv, ok = pop_vslot(st); guard ok else { return WasmError.ValidationFailed; }
-        let base_d = st.vstack.len;
+        let base_d = st.vstack_len;
         let r_i = ensure_in_reg(mod, st, iv, base_d);
         let dst = home_slot(st, base_d);
         let _ = emit_dst_ir(mod, st, IrInstr { op: IrOp.TableGet, r0: dst, r1: r_i, .. });
@@ -1745,7 +1776,7 @@ fn compile_non_ctrl_op(
         guard !unreach else { return WasmError.Ok; }
         let rv, ok1 = pop_vslot(st); let iv, ok2 = pop_vslot(st);
         guard ok1 && ok2 else { return WasmError.ValidationFailed; }
-        let base_d = st.vstack.len;
+        let base_d = st.vstack_len;
         let r_i = ensure_in_reg(mod, st, iv, base_d);
         let r_r = ensure_in_reg(mod, st, rv, base_d + 1);
         let _ = emit_ir(mod, st, IrInstr { op: IrOp.TableSet, r1: r_i, r2: r_r, .. });
@@ -1758,7 +1789,7 @@ fn compile_non_ctrl_op(
         guard mod.memories.len > 0 && ip < code.len && code[ip] == 0x00 else { return WasmError.ValidationFailed; }
         ip += 1;
         guard !unreach else { return WasmError.Ok; }
-        let dst = home_slot(st, st.vstack.len);
+        let dst = home_slot(st, st.vstack_len);
         let _ = emit_dst_ir(mod, st, IrInstr { op: IrOp.MemorySize, r0: dst, .. });
         guard push_vslot(st, VSlot { kind: VK_TEMP, reg: dst, .. }) else { return WasmError.ValidationFailed; }
         return WasmError.Ok;
@@ -1768,7 +1799,7 @@ fn compile_non_ctrl_op(
         ip += 1;
         guard !unreach else { return WasmError.Ok; }
         let dv, ok = pop_vslot(st); guard ok else { return WasmError.ValidationFailed; }
-        let base_d = st.vstack.len;
+        let base_d = st.vstack_len;
         let r_d = ensure_in_reg(mod, st, dv, base_d);
         let dst = home_slot(st, base_d);
         let _ = emit_dst_ir(mod, st, IrInstr { op: IrOp.MemoryGrow, r0: dst, r1: r_d, .. });
@@ -1830,7 +1861,7 @@ fn compile_non_ctrl_op(
     if op == OP_REF_IS_NULL {
         guard !unreach else { return WasmError.Ok; }
         let v, ok = pop_vslot(st); guard ok else { return WasmError.ValidationFailed; }
-        let base_d = st.vstack.len;
+        let base_d = st.vstack_len;
         let r_v = ensure_in_reg(mod, st, v, base_d);
         let dst = home_slot(st, base_d);
         let _ = emit_dst_ir(mod, st, IrInstr { op: IrOp.RefIsNull, r0: dst, r1: r_v, .. });
@@ -1904,26 +1935,27 @@ fn validate_function(mod: Module&, fn_idx: i64) -> WasmError {
         total_funcs: mod.import_func_count + (mod.funcs.len as! u32),
         ..
     };
-    st.ctrl.push(CompCtrl {
+    st.ctrl[0] = CompCtrl {
         kind:          CTRL_KIND_FUNC,
         start_pc:      ir_start,
         base_depth:    0,
         params_arity:  ft.param_len,
         results_arity: ft.result_len,
         ..
-    });
+    };
+    st.ctrl_len = 1;
 
     var ip: i64 = 0;
     while ip < code.len {
         let op = code[ip];
         ip += 1;
         st.block_ops += 1;
-        let cur_idx = st.ctrl.len - 1;
+        let cur_idx = st.ctrl_len - 1;
         let unreach = st.ctrl[cur_idx].unreachable;
 
         if op == OP_BLOCK || op == OP_LOOP || op == OP_IF {
             let p_arity, r_arity, ok_bt = parse_block_type(mod, code, ip);
-            guard ok_bt && st.ctrl.len < st.ctrl.cap && st.ctrl.len < mod.limits.max_control_depth else {
+            guard ok_bt && st.ctrl_len < 256 && st.ctrl_len < mod.limits.max_control_depth else {
                 return WasmError.ValidationFailed;
             }
             var if_br:  i64 = -1;
@@ -1935,9 +1967,9 @@ fn validate_function(mod: Module&, fn_idx: i64) -> WasmError {
                     let cv, ok_c = pop_vslot(st); guard ok_c else { return WasmError.ValidationFailed; }
                     cond_v = cv;
                 }
-                guard st.vstack.len >= pa_i else { return WasmError.ValidationFailed; }
-                base_d = st.vstack.len - pa_i;
-                let moved = preserve_all_locals(mod, st, st.vstack.len);
+                guard st.vstack_len >= pa_i else { return WasmError.ValidationFailed; }
+                base_d = st.vstack_len - pa_i;
+                let moved = preserve_all_locals(mod, st, st.vstack_len);
                 if p_arity > 0 {
                     guard materialize_range_to_base(mod, st, base_d, pa_i) else {
                         return WasmError.ValidationFailed;
@@ -1950,7 +1982,7 @@ fn validate_function(mod: Module&, fn_idx: i64) -> WasmError {
                         if_br = try_fuse_cmp_branch(mod, st, cond_v, true, 0, fuel);
                     }
                     if if_br < 0 {
-                        let r_c = ensure_in_reg(mod, st, cond_v, st.vstack.len);
+                        let r_c = ensure_in_reg(mod, st, cond_v, st.vstack_len);
                         if_br = emit_ir(mod, st, IrInstr { op: IrOp.BrIfZero, r0: fuel, r1: r_c, imm: 0, .. });
                     }
                 } else if op == OP_LOOP {
@@ -1961,7 +1993,7 @@ fn validate_function(mod: Module&, fn_idx: i64) -> WasmError {
                 }
             }
             let kind = if op == OP_LOOP { CTRL_KIND_LOOP } else if op == OP_IF { CTRL_KIND_IF } else { CTRL_KIND_BLOCK };
-            st.ctrl.push(CompCtrl {
+            st.ctrl[st.ctrl_len] = CompCtrl {
                 kind:          kind,
                 start_pc:      mod.ir.len as! u32,
                 if_br_idx:     if_br,
@@ -1970,9 +2002,10 @@ fn validate_function(mod: Module&, fn_idx: i64) -> WasmError {
                 results_arity: r_arity,
                 unreachable:   unreach,
                 ..
-            });
+            };
+            st.ctrl_len += 1;
         } else if op == OP_ELSE {
-            guard st.ctrl.len > 1 else { return WasmError.ValidationFailed; }
+            guard st.ctrl_len > 1 else { return WasmError.ValidationFailed; }
             let f = st.ctrl[cur_idx];
             guard f.kind == CTRL_KIND_IF && !f.has_else else { return WasmError.ValidationFailed; }
             st.ctrl[cur_idx].has_else = true;
@@ -1995,7 +2028,7 @@ fn validate_function(mod: Module&, fn_idx: i64) -> WasmError {
                     mod.ir[f.if_br_idx].imm = mod.ir.len as! u32;
                 }
                 st.ctrl[cur_idx].unreachable = false;
-                st.vstack.resize(f.base_depth, VSlot { .. });
+                st.vstack_len = f.base_depth;
                 let pa_i: i64 = f.params_arity;
                 for j in pa_i {
                     let h = home_slot(st, f.base_depth + j);
@@ -2007,9 +2040,9 @@ fn validate_function(mod: Module&, fn_idx: i64) -> WasmError {
                 st.last_fadd_ir = -1;
             }
         } else if op == OP_END {
-            guard st.ctrl.len > 0 else { return WasmError.ValidationFailed; }
+            guard st.ctrl_len > 0 else { return WasmError.ValidationFailed; }
             let closed = st.ctrl[cur_idx];
-            st.ctrl.resize(cur_idx, CompCtrl { .. });
+            st.ctrl_len = cur_idx;
             if closed.kind == CTRL_KIND_IF && !closed.has_else {
                 guard closed.params_arity == closed.results_arity else { return WasmError.ValidationFailed; }
             }
@@ -2026,7 +2059,7 @@ fn validate_function(mod: Module&, fn_idx: i64) -> WasmError {
                     }
                     let end_pc = mod.ir.len as! u32;
                     patch_fixups(mod, st, 0, end_pc);
-                    st.vstack.resize(0, VSlot { .. });
+                    st.vstack_len = 0;
                     for j in ra_i {
                         let _ = push_vslot(st, VSlot { kind: VK_TEMP, reg: home_slot(st, j), .. });
                     }
@@ -2055,7 +2088,7 @@ fn validate_function(mod: Module&, fn_idx: i64) -> WasmError {
                     mod.ir[closed.if_br_idx].imm = end_pc;
                 }
                 patch_fixups(mod, st, cur_idx, end_pc);
-                st.vstack.resize(closed.base_depth, VSlot { .. });
+                st.vstack_len = closed.base_depth;
                 for j in ra_i {
                     let h = home_slot(st, closed.base_depth + j);
                     touch_reg(st, h);
@@ -2072,7 +2105,7 @@ fn validate_function(mod: Module&, fn_idx: i64) -> WasmError {
         }
     }
 
-    guard st.ctrl.len == 0 && ip == code.len && !st.slot_overflow && st.max_reg <= MAX_FRAME_SLOTS else {
+    guard st.ctrl_len == 0 && ip == code.len && !st.slot_overflow && st.max_reg <= MAX_FRAME_SLOTS else {
         return WasmError.ValidationFailed;
     }
     let ir_end = mod.ir.len as! u32;
@@ -2108,6 +2141,11 @@ fn validate_module(mod: Module&) -> WasmError {
     for f_idx in mod.funcs.len {
         let err = validate_function(mod, f_idx);
         guard err == WasmError.Ok else { return err; }
+    }
+    if mod.const64.len > 0 && mod.const64.len < 256 {
+        while mod.const64.len < 256 {
+            mod.const64.push(0);
+        }
     }
     mod.validated = true;
     return WasmError.Ok;

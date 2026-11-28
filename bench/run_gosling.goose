@@ -49,8 +49,9 @@ fn bench_call(
         }
     }
 
-    var times: u64[..64] = [];
-    var last_res: i32 = 0;
+    var times = default<u64[64]>();
+    var times_len: i64 = 0;
+    var last_res:  i32 = 0;
     let n = min(runs, 64);
     for _ in n {
         if enable_fuel { gosling::set_fuel(inst, 100000000000); }
@@ -63,15 +64,16 @@ fn bench_call(
         }
         last_res = gosling::as_i32(res[0]);
         let dt = if t1 > t0 { (t1 - t0) as u64 } else { 0 };
-        times.push(dt);
+        times[times_len] = dt;
+        times_len += 1;
     }
 
-    sort_u64(times[..]);
-    let med_ns = times[times.len / 2];
+    sort_u64(times[0..times_len]);
+    let med_ns = times[times_len / 2];
     let min_ns = times[0];
     print(
         "RESULT|", rt_name, "|", label, "|", last_res, "|",
-        med_ns, "|", min_ns, "|", times.len, "\n",
+        med_ns, "|", min_ns, "|", times_len, "\n",
     );
 }
 
