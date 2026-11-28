@@ -1,0 +1,559 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lemon4ksan
+
+// Structured WebAssembly control-flow lowering (`block`, `loop`, `if`/`else`/`end`, `br`, `br_if`, `br_table`)
+// and peephole compare-branch / loop-counter superinstruction fusion.
+namespace gosling;
+
+import std;
+import .types;
+import .leb128;
+import .opcodes;
+import .ir;
+import .module;
+import .ir_builder;
+
+// Attempts to fuse `i32.add/add_imm + cmp + br_if` into loop-counter superinstructions.
+fn try_fuse_loop_inc_branch(
+    mod:      Module&,
+    st:       CompState&,
+    idx:      i64,
+    fused_op: IrOp,
+    r1:       u8,
+    r2:       u8,
+    target:   u32,
+    fuel:     u8,
+) -> i64 {
+    guard st.last_tee_ir == idx - 1 && idx >= 1 && idx < mod.ir.len else { return -1; }
+    let add_ins = mod.ir[idx - 1];
+    let k = add_ins.r0;
+    var bound_r: u8 = 0;
+    var norm_op = IrOp.Nop;
+    if r1 == k {
+        bound_r = r2;
+        norm_op = fused_op;
+    } else if r2 == k {
+        bound_r = r1;
+        norm_op = match fused_op {
+            BrIfI32Ne => IrOp.BrIfI32Ne,
+            BrIfI32GtS => IrOp.BrIfI32LtS,
+            BrIfI32GeS => IrOp.BrIfI32LeS,
+            BrIfI32GtU => IrOp.BrIfI32LtU,
+            BrIfI32GeU => IrOp.BrIfI32LeU,
+            _ => IrOp.Nop,
+        };
+    }
+    guard norm_op == IrOp.BrIfI32LtS || norm_op == IrOp.BrIfI32LeS || norm_op == IrOp.BrIfI32LtU
+        || norm_op == IrOp.BrIfI32LeU || norm_op == IrOp.BrIfI32Ne
+    else {
+        return -1;
+    }
+
+    if add_ins.op == IrOp.I32AddImm && add_ins.r0 == add_ins.r1 && add_ins.imm == 1 {
+        let super_op = match norm_op {
+            BrIfI32LtS => IrOp.I32IncBrIfLtS,
+            BrIfI32LeS => IrOp.I32IncBrIfLeS,
+            BrIfI32LtU => IrOp.I32IncBrIfLtU,
+            BrIfI32LeU => IrOp.I32IncBrIfLeU,
+            _ => IrOp.I32IncBrIfNe,
+        };
+        mod.ir[idx - 1] = IrInstr { op: super_op, r0: k, r1: bound_r, r2: fuel, imm: target };
+        mod.ir.resize(idx, IrInstr { .. });
+        clear_peephole(st);
+        return idx - 1;
+    }
+    if add_ins.op == IrOp.I32AddImm && add_ins.r0 == add_ins.r1
+        && add_ins.imm >= 2 && add_ins.imm <= 255 && norm_op == IrOp.BrIfI32Ne
+    {
+        mod.ir[idx - 1] = IrInstr {
+            op: IrOp.I32AddImmBrIfNe, r0: k, r1: bound_r, r2: add_ins.imm as! u8, imm: target,
+        };
+        mod.ir.resize(idx, IrInstr { .. });
+        clear_peephole(st);
+        return idx - 1;
+    }
+    if add_ins.op == IrOp.I32Add && (add_ins.r1 == k || add_ins.r2 == k) {
+        let step_r = if add_ins.r1 == k { add_ins.r2 } else { add_ins.r1 };
+        let super_op = match norm_op {
+            BrIfI32LtS => IrOp.I32AddBrIfLtS,
+            BrIfI32LeS => IrOp.I32AddBrIfLeS,
+            BrIfI32LtU => IrOp.I32AddBrIfLtU,
+            BrIfI32LeU => IrOp.I32AddBrIfLeU,
+            _ => IrOp.I32AddBrIfNe,
+        };
+        mod.ir[idx - 1] = IrInstr { op: super_op, r0: k, r1: step_r, r2: bound_r, imm: target };
+        mod.ir.resize(idx, IrInstr { .. });
+        clear_peephole(st);
+        return idx - 1;
+    }
+    return -1;
+}
+
+// Attempts to fuse the immediately preceding comparison instruction with `br_if` (negate=false)
+// or `if` (negate=true). Returns the rewritten IR index, or -1 if fusion does not apply.
+fn try_fuse_cmp_branch(
+    mod:    Module&,
+    st:     CompState&,
+    cond:   VSlot,
+    negate: bool,
+    target: u32,
+    fuel:   u8,
+) -> i64 {
+    let idx = st.last_cmp_ir;
+    guard !cur_unreach(st) && cond.kind == VK_TEMP && is_last_ir(idx, mod.ir.len) else { return -1; }
+    let prev = mod.ir[idx];
+    guard prev.r0 == cond.reg else { return -1; }
+
+    var fused_op = IrOp.Nop;
+    let r1 = prev.r1;
+    var r2 = prev.r2;
+
+    if prev.op == IrOp.I32Eqz {
+        fused_op = if negate { IrOp.BrIf } else { IrOp.BrIfZero };
+        mod.ir[idx] = IrInstr { op: fused_op, r0: fuel, r1: r1, imm: target, .. };
+        clear_peephole(st);
+        return idx;
+    }
+
+    if prev.op == IrOp.I32Eq || prev.op == IrOp.I32Ne || prev.op == IrOp.I32LtS || prev.op == IrOp.I32LtU
+        || prev.op == IrOp.I32GtS || prev.op == IrOp.I32GtU || prev.op == IrOp.I32LeS || prev.op == IrOp.I32LeU
+        || prev.op == IrOp.I32GeS || prev.op == IrOp.I32GeU
+    {
+        fused_op = match prev.op {
+            I32Eq => if negate { IrOp.BrIfI32Ne } else { IrOp.BrIfI32Eq },
+            I32Ne => if negate { IrOp.BrIfI32Eq } else { IrOp.BrIfI32Ne },
+            I32LtS => if negate { IrOp.BrIfI32GeS } else { IrOp.BrIfI32LtS },
+            I32LtU => if negate { IrOp.BrIfI32GeU } else { IrOp.BrIfI32LtU },
+            I32GtS => if negate { IrOp.BrIfI32LeS } else { IrOp.BrIfI32GtS },
+            I32GtU => if negate { IrOp.BrIfI32LeU } else { IrOp.BrIfI32GtU },
+            I32LeS => if negate { IrOp.BrIfI32GtS } else { IrOp.BrIfI32LeS },
+            I32LeU => if negate { IrOp.BrIfI32GtU } else { IrOp.BrIfI32LeU },
+            I32GeS => if negate { IrOp.BrIfI32LtS } else { IrOp.BrIfI32GeS },
+            _ => if negate { IrOp.BrIfI32LtU } else { IrOp.BrIfI32GeU },
+        };
+        let super_idx = try_fuse_loop_inc_branch(mod, st, idx, fused_op, r1, r2, target, fuel);
+        if super_idx >= 0 { return super_idx; }
+        mod.ir[idx] = IrInstr { op: fused_op, r0: fuel, r1: r1, r2: r2, imm: target };
+        clear_peephole(st);
+        return idx;
+    }
+
+    if prev.op == IrOp.I32EqImm || prev.op == IrOp.I32NeImm || prev.op == IrOp.I32LtSImm
+        || prev.op == IrOp.I32GtSImm || prev.op == IrOp.I32LeSImm || prev.op == IrOp.I32GeSImm
+    {
+        let sval = prev.imm as! i32;
+        guard sval >= -128 && sval <= 127 else { return -1; }
+        r2 = (sval as! i8) as! u8;
+        fused_op = match prev.op {
+            I32EqImm => if negate { IrOp.BrIfI32NeImm } else { IrOp.BrIfI32EqImm },
+            I32NeImm => if negate { IrOp.BrIfI32EqImm } else { IrOp.BrIfI32NeImm },
+            I32LtSImm => if negate { IrOp.BrIfI32GeSImm } else { IrOp.BrIfI32LtSImm },
+            I32GtSImm => if negate { IrOp.BrIfI32LeSImm } else { IrOp.BrIfI32GtSImm },
+            I32LeSImm => if negate { IrOp.BrIfI32GtSImm } else { IrOp.BrIfI32LeSImm },
+            _ => if negate { IrOp.BrIfI32LtSImm } else { IrOp.BrIfI32GeSImm },
+        };
+    } else if prev.op == IrOp.I32LtUImm || prev.op == IrOp.I32GtUImm
+        || prev.op == IrOp.I32LeUImm || prev.op == IrOp.I32GeUImm
+    {
+        guard prev.imm <= 255 else { return -1; }
+        r2 = prev.imm as! u8;
+        fused_op = match prev.op {
+            I32LtUImm => if negate { IrOp.BrIfI32GeUImm } else { IrOp.BrIfI32LtUImm },
+            I32GtUImm => if negate { IrOp.BrIfI32LeUImm } else { IrOp.BrIfI32GtUImm },
+            I32LeUImm => if negate { IrOp.BrIfI32GtUImm } else { IrOp.BrIfI32LeUImm },
+            _ => if negate { IrOp.BrIfI32LtUImm } else { IrOp.BrIfI32GeUImm },
+        };
+    } else if prev.op == IrOp.F64Cmp {
+        fused_op = match prev.imm {
+            FCMP_LT => if negate { IrOp.BrIfNotF64Lt } else { IrOp.BrIfF64Lt },
+            FCMP_GT => if negate { IrOp.BrIfNotF64Gt } else { IrOp.BrIfF64Gt },
+            FCMP_LE => if negate { IrOp.BrIfNotF64Le } else { IrOp.BrIfF64Le },
+            FCMP_GE => if negate { IrOp.BrIfNotF64Ge } else { IrOp.BrIfF64Ge },
+            _ => IrOp.Nop,
+        };
+    } else if prev.op == IrOp.F64CmpConst && prev.imm <= 255 {
+        let sub_c: u32 = prev.r2;
+        r2 = prev.imm as! u8;
+        fused_op = match sub_c {
+            FCMP_LT => if negate { IrOp.BrIfNotF64LtConst } else { IrOp.BrIfF64LtConst },
+            FCMP_GT => if negate { IrOp.BrIfNotF64GtConst } else { IrOp.BrIfF64GtConst },
+            FCMP_LE => if negate { IrOp.BrIfNotF64LeConst } else { IrOp.BrIfF64LeConst },
+            FCMP_GE => if negate { IrOp.BrIfNotF64GeConst } else { IrOp.BrIfF64GeConst },
+            _ => IrOp.Nop,
+        };
+        if fused_op == IrOp.BrIfF64GtConst && st.last_fadd_ir == idx - 1 && idx >= 1 {
+            let fadd = mod.ir[idx - 1];
+            if fadd.op == IrOp.F64Add && fadd.r0 == r1 {
+                mod.ir[idx - 1] = IrInstr {
+                    op: IrOp.F64AddBrIfGtConst, r0: fadd.r1, r1: fadd.r2, r2: r2, imm: target,
+                };
+                mod.ir.resize(idx, IrInstr { .. });
+                clear_peephole(st);
+                return idx - 1;
+            }
+        }
+    }
+
+    guard fused_op != IrOp.Nop else { return -1; }
+    mod.ir[idx] = IrInstr { op: fused_op, r0: fuel, r1: r1, r2: r2, imm: target };
+    clear_peephole(st);
+    return idx;
+}
+
+fn compile_branch(mod: Module&, st: CompState&, depth: u32, is_cond: bool) -> WasmError {
+    let ctrl_top = st.ctrl.len;
+    let d_i: i64 = depth;
+    guard d_i < ctrl_top else { return WasmError.ValidationFailed; }
+    let t_idx = ctrl_top - 1 - d_i;
+    let tf = st.ctrl[t_idx];
+    let arity = ctrl_branch_arity(tf);
+    let fuel = ir_fuel_byte(st.block_ops);
+
+    if !is_cond {
+        guard validate_ctrl_types(mod, st, tf, true, false) else { return WasmError.TypeValidationFailed; }
+        if !cur_unreach(st) {
+            st.block_ops = 0;
+            if tf.kind == CTRL_KIND_FUNC {
+                guard emit_return_epilogue(mod, st, arity, fuel) else { return WasmError.ValidationFailed; }
+                mark_unreachable(st);
+                return WasmError.Ok;
+            }
+            if arity > 0 {
+                guard materialize_range_to_base(mod, st, tf.base_depth, arity) else {
+                    return WasmError.ValidationFailed;
+                }
+            }
+            if tf.kind == CTRL_KIND_LOOP {
+                let _ = emit_ir(mod, st, IrInstr { op: IrOp.Br, r0: fuel, imm: tf.start_pc, .. });
+            } else {
+                let br_idx = emit_ir(mod, st, IrInstr { op: IrOp.Br, r0: fuel, imm: 0, .. });
+                guard add_fixup(st, br_idx, t_idx) else { return WasmError.ValidationFailed; }
+            }
+        }
+        mark_unreachable(st);
+        return WasmError.Ok;
+    }
+
+    let cond_v, ok_c = pop_typed(st, ValType.I32);
+    guard ok_c else { return WasmError.TypeValidationFailed; }
+    guard validate_ctrl_types(mod, st, tf, true, false) else { return WasmError.TypeValidationFailed; }
+    if cur_unreach(st) {
+        // W3C spec: `br_if` leaves its branch values (with target's concrete types) on the stack.
+        for _ in arity {
+            let _, _ = pop_any(st);
+        }
+        for k in arity {
+            guard push_vslot(st, VSlot { kind: VK_TEMP, vt: ctrl_branch_vt(mod, tf, k), .. }) else {
+                return WasmError.ValidationFailed;
+            }
+        }
+        return WasmError.Ok;
+    }
+
+    let needs_shift = arity > 0 && (st.vstack.len - arity != tf.base_depth);
+    st.block_ops = 0;
+
+    if !needs_shift {
+        if arity > 0 {
+            guard materialize_range_to_base(mod, st, tf.base_depth, arity) else {
+                return WasmError.ValidationFailed;
+            }
+        }
+        let target_pc = if tf.kind == CTRL_KIND_LOOP { tf.start_pc } else { 0 };
+        var br_idx = try_fuse_cmp_branch(mod, st, cond_v, false, target_pc, fuel);
+        let tidx = st.last_tee_ir;
+        if br_idx < 0 && cond_v.kind == VK_LOCAL && is_last_ir(tidx, mod.ir.len) {
+            let prev_t = mod.ir[tidx];
+            if prev_t.op == IrOp.I32AddImm && prev_t.r0 == cond_v.reg && prev_t.r1 == cond_v.reg
+                && prev_t.imm == 0xFFFFFFFF
+            {
+                br_idx = tidx;
+                mod.ir[tidx] = IrInstr {
+                    op: IrOp.I32DecBrIf, r0: prev_t.r0, r1: fuel, imm: target_pc, ..
+                };
+                clear_peephole(st);
+            }
+        }
+        if br_idx < 0 {
+            let r_c = ensure_in_reg(mod, st, cond_v, st.vstack.len);
+            br_idx = emit_ir(mod, st, IrInstr { op: IrOp.BrIf, r0: fuel, r1: r_c, imm: target_pc, .. });
+        }
+        if tf.kind != CTRL_KIND_LOOP {
+            guard add_fixup(st, br_idx, t_idx) else { return WasmError.ValidationFailed; }
+        }
+        return WasmError.Ok;
+    }
+
+    let r_c = ensure_in_reg(mod, st, cond_v, st.vstack.len);
+    let skip_idx = emit_ir(mod, st, IrInstr { op: IrOp.BrIfZero, r0: fuel, r1: r_c, imm: 0, .. });
+    if tf.kind == CTRL_KIND_FUNC {
+        guard emit_return_epilogue(mod, st, arity, 1) else { return WasmError.ValidationFailed; }
+    } else {
+        guard materialize_range_to_base(mod, st, tf.base_depth, arity) else {
+            return WasmError.ValidationFailed;
+        }
+        if tf.kind == CTRL_KIND_LOOP {
+            let _ = emit_ir(mod, st, IrInstr { op: IrOp.Br, r0: 1, imm: tf.start_pc, .. });
+        } else {
+            let br_idx = emit_ir(mod, st, IrInstr { op: IrOp.Br, r0: 1, imm: 0, .. });
+            guard add_fixup(st, br_idx, t_idx) else { return WasmError.ValidationFailed; }
+        }
+    }
+    if skip_idx >= 0 && skip_idx < mod.ir.len {
+        mod.ir[skip_idx].imm = mod.ir.len as! u32;
+    }
+    return WasmError.Ok;
+}
+
+fn compile_br_table(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> WasmError {
+    let count, ok_c = decode_u32_leb(code, ip);
+    guard ok_c && count <= 255 else { return WasmError.ValidationFailed; }
+    let ctrl_top = st.ctrl.len;
+    var depths: u32[..256] = [];
+    for _ in count as i64 {
+        let d, ok_d = decode_u32_leb(code, ip);
+        guard ok_d && d < ctrl_top else { return WasmError.ValidationFailed; }
+        depths.push(d);
+    }
+    let def_d, ok_def = decode_u32_leb(code, ip);
+    guard ok_def && def_d < ctrl_top else { return WasmError.ValidationFailed; }
+
+    let idx_v, ok_iv = pop_typed(st, ValType.I32);
+    guard ok_iv else { return WasmError.TypeValidationFailed; }
+    let def_tf = st.ctrl[ctrl_top - 1 - def_d];
+    let def_arity = ctrl_branch_arity(def_tf);
+    guard validate_ctrl_types(mod, st, def_tf, true, false) else { return WasmError.TypeValidationFailed; }
+    for d in depths {
+        let ti = ctrl_top - 1 - d;
+        guard ti >= 0 && ti < ctrl_top else { return WasmError.ValidationFailed; }
+        let tf = st.ctrl[ti];
+        guard ctrl_branch_arity(tf) == def_arity else { return WasmError.TypeValidationFailed; }
+        guard validate_ctrl_types(mod, st, tf, true, false) else { return WasmError.TypeValidationFailed; }
+        for k in def_arity {
+            guard ctrl_branch_vt(mod, tf, k) == ctrl_branch_vt(mod, def_tf, k) else {
+                return WasmError.TypeValidationFailed;
+            }
+        }
+    }
+    if cur_unreach(st) {
+        mark_unreachable(st);
+        return WasmError.Ok;
+    }
+
+    let r_idx = ensure_in_reg(mod, st, idx_v, st.vstack.len);
+    let fuel = ir_fuel_byte(st.block_ops);
+    st.block_ops = 0;
+
+    let bt_idx = mod.br_tables.len as! u32;
+    let tgt_start = mod.br_targets.len as! u32;
+    let _ = emit_ir(mod, st, IrInstr { op: IrOp.BrTable, r0: fuel, r1: r_idx, imm: bt_idx, .. });
+    let depths_len = depths.len;
+    for _ in depths_len { mod.br_targets.push(0); }
+    let def_slot = mod.br_targets.len;
+    mod.br_targets.push(0);
+    mod.br_tables.push(BrTableDesc { start: tgt_start, count: count, default_pc: def_slot as! u32 });
+
+    let ts_i: i64 = tgt_start;
+    for j in depths_len + 1 {
+        let d = if j < depths_len { depths[j] } else { def_d };
+        let t_idx = ctrl_top - 1 - d;
+        guard t_idx >= 0 && t_idx < st.ctrl.len else { return WasmError.ValidationFailed; }
+        let tf = st.ctrl[t_idx];
+        let arity = ctrl_branch_arity(tf);
+        let tbl_pos = ts_i + j;
+        guard tbl_pos < mod.br_targets.len else { return WasmError.ValidationFailed; }
+        if tf.kind != CTRL_KIND_FUNC && arity == 0 {
+            if tf.kind == CTRL_KIND_LOOP {
+                mod.br_targets[tbl_pos] = tf.start_pc;
+            } else {
+                guard add_fixup(st, tbl_pos, t_idx, true) else { return WasmError.ValidationFailed; }
+            }
+        } else {
+            mod.br_targets[tbl_pos] = mod.ir.len as! u32;
+            if tf.kind == CTRL_KIND_FUNC {
+                guard emit_return_epilogue(mod, st, arity, 1) else { return WasmError.ValidationFailed; }
+            } else {
+                guard materialize_range_to_base(mod, st, tf.base_depth, arity) else {
+                    return WasmError.ValidationFailed;
+                }
+                if tf.kind == CTRL_KIND_LOOP {
+                    let _ = emit_ir(mod, st, IrInstr { op: IrOp.Br, r0: 1, imm: tf.start_pc, .. });
+                } else {
+                    let br_i = emit_ir(mod, st, IrInstr { op: IrOp.Br, r0: 1, imm: 0, .. });
+                    guard add_fixup(st, br_i, t_idx) else { return WasmError.ValidationFailed; }
+                }
+            }
+        }
+    }
+    mark_unreachable(st);
+    return WasmError.Ok;
+}
+
+fn compile_block_open(mod: Module&, st: CompState&, code: const u8[:], ip: i64&, op: u8) -> WasmError {
+    var next_ctrl = CompCtrl { .. };
+    guard parse_block_ctrl(mod, code, ip, next_ctrl) && st.ctrl.len < mod.limits.max_control_depth else {
+        return WasmError.ValidationFailed;
+    }
+    var if_br: i64 = -1;
+    var cond_v = VSlot { .. };
+    if op == OP_IF {
+        let cv, ok_c = pop_typed(st, ValType.I32);
+        guard ok_c else { return WasmError.TypeValidationFailed; }
+        cond_v = cv;
+    }
+    let pa_i: i64 = next_ctrl.params_arity;
+    let unreach = cur_unreach(st);
+    var base_d: i64 = st.vstack.len;
+    if !unreach {
+        guard st.vstack.len >= cur_base_depth(st) + pa_i else { return WasmError.TypeValidationFailed; }
+        base_d = st.vstack.len - pa_i;
+        for j in pa_i {
+            let v = st.vstack[base_d + j];
+            if !v.poly && v.vt != ctrl_param_vt(mod, next_ctrl, j) { return WasmError.TypeValidationFailed; }
+        }
+        let moved = preserve_all_locals(mod, st, st.vstack.len);
+        if pa_i > 0 {
+            guard materialize_range_to_base(mod, st, base_d, pa_i) else { return WasmError.ValidationFailed; }
+        }
+        if op == OP_IF {
+            let fuel = ir_fuel_byte(st.block_ops);
+            st.block_ops = 0;
+            if !moved && pa_i == 0 {
+                if_br = try_fuse_cmp_branch(mod, st, cond_v, true, 0, fuel);
+            }
+            if if_br < 0 {
+                let r_c = ensure_in_reg(mod, st, cond_v, st.vstack.len);
+                if_br = emit_ir(mod, st, IrInstr { op: IrOp.BrIfZero, r0: fuel, r1: r_c, imm: 0, .. });
+            }
+        } else if op == OP_LOOP {
+            clear_peephole(st);
+        }
+    } else {
+        for k in pa_i {
+            let _, ok_p = pop_typed(st, ctrl_param_vt(mod, next_ctrl, pa_i - 1 - k));
+            guard ok_p else { return WasmError.TypeValidationFailed; }
+        }
+        base_d = st.vstack.len;
+        for k in pa_i {
+            guard push_vslot(st, VSlot { kind: VK_TEMP, vt: ctrl_param_vt(mod, next_ctrl, k), .. }) else {
+                return WasmError.ValidationFailed;
+            }
+        }
+    }
+    next_ctrl.kind = if op == OP_LOOP { CTRL_KIND_LOOP } else if op == OP_IF { CTRL_KIND_IF } else { CTRL_KIND_BLOCK };
+    next_ctrl.start_pc = mod.ir.len as! u32;
+    next_ctrl.if_br_idx = if_br;
+    next_ctrl.base_depth = base_d;
+    next_ctrl.unreachable = unreach;
+    st.ctrl.push(next_ctrl);
+    return WasmError.Ok;
+}
+
+fn compile_else(mod: Module&, st: CompState&) -> WasmError {
+    guard st.ctrl.len > 1 else { return WasmError.ValidationFailed; }
+    let cur_idx = st.ctrl.len - 1;
+    let f = st.ctrl[cur_idx];
+    guard f.kind == CTRL_KIND_IF && !f.has_else else { return WasmError.ValidationFailed; }
+    guard validate_ctrl_types(mod, st, f, false, true) else { return WasmError.TypeValidationFailed; }
+    st.ctrl[cur_idx].has_else = true;
+
+    let parent_unreach = st.ctrl[cur_idx - 1].unreachable;
+    if !parent_unreach {
+        if !f.unreachable {
+            let ra_i: i64 = f.results_arity;
+            if ra_i > 0 {
+                guard materialize_range_to_base(mod, st, f.base_depth, ra_i) else {
+                    return WasmError.ValidationFailed;
+                }
+            }
+            let fuel = ir_fuel_byte(st.block_ops);
+            st.block_ops = 0;
+            let end_br = emit_ir(mod, st, IrInstr { op: IrOp.Br, r0: fuel, imm: 0, .. });
+            guard add_fixup(st, end_br, cur_idx) else { return WasmError.ValidationFailed; }
+        }
+        if f.if_br_idx >= 0 && f.if_br_idx < mod.ir.len {
+            mod.ir[f.if_br_idx].imm = mod.ir.len as! u32;
+        }
+    }
+    st.ctrl[cur_idx].unreachable = parent_unreach;
+    if f.base_depth >= 0 && f.base_depth <= st.vstack.len {
+        st.vstack.resize(f.base_depth, VSlot { .. });
+    }
+    for j in f.params_arity as i64 {
+        let h = if parent_unreach { 0 } else { home_slot(st, f.base_depth + j) };
+        let _ = push_vslot(st, VSlot { kind: VK_TEMP, vt: ctrl_param_vt(mod, f, j), reg: h, .. });
+    }
+    clear_peephole(st);
+    return WasmError.Ok;
+}
+
+// Handles `end` opcode. Returns `(err, finished_func)`.
+fn compile_end(mod: Module&, st: CompState&, at_eof: bool) -> WasmError, bool {
+    guard st.ctrl.len > 0 else { return WasmError.ValidationFailed, false; }
+    let cur_idx = st.ctrl.len - 1;
+    let closed = st.ctrl[cur_idx];
+    guard validate_ctrl_types(mod, st, closed, false, true) else { return WasmError.TypeValidationFailed, false; }
+    if closed.kind == CTRL_KIND_IF && !closed.has_else {
+        guard closed.params_arity == closed.results_arity else { return WasmError.TypeValidationFailed, false; }
+        for j in closed.params_arity as i64 {
+            guard ctrl_param_vt(mod, closed, j) == ctrl_result_vt(mod, closed, j) else {
+                return WasmError.TypeValidationFailed, false;
+            }
+        }
+    }
+
+    let ra_i: i64 = closed.results_arity;
+    if closed.kind == CTRL_KIND_FUNC {
+        guard at_eof else { return WasmError.ValidationFailed, false; }
+        let fuel = ir_fuel_byte(st.block_ops);
+        if closed.fixup_head >= 0 {
+            if !closed.unreachable && ra_i > 0 {
+                guard materialize_range_to_base(mod, st, 0, ra_i) else {
+                    return WasmError.ValidationFailed, false;
+                }
+            }
+            patch_fixups(mod, st, 0, mod.ir.len as! u32);
+            st.ctrl.clear();
+            st.vstack.clear();
+            for j in ra_i {
+                let _ = push_vslot(st, VSlot {
+                    kind: VK_TEMP, vt: ctrl_result_vt(mod, closed, j), reg: home_slot(st, j), ..
+                });
+            }
+            guard emit_return_epilogue(mod, st, ra_i, fuel) else { return WasmError.ValidationFailed, false; }
+        } else if !closed.unreachable {
+            st.ctrl.clear();
+            guard emit_return_epilogue(mod, st, ra_i, fuel) else { return WasmError.ValidationFailed, false; }
+        } else {
+            st.ctrl.clear();
+            let _ = emit_ir(mod, st, IrInstr { op: IrOp.TrapUnreach, .. });
+        }
+        return WasmError.Ok, true;
+    }
+
+    guard cur_idx > 0 else { return WasmError.ValidationFailed, false; }
+    let parent_unreach = st.ctrl[cur_idx - 1].unreachable;
+    if !parent_unreach {
+        if !closed.unreachable && ra_i > 0 {
+            guard materialize_range_to_base(mod, st, closed.base_depth, ra_i) else {
+                return WasmError.ValidationFailed, false;
+            }
+        }
+        let end_pc = mod.ir.len as! u32;
+        if closed.kind == CTRL_KIND_IF && !closed.has_else && closed.if_br_idx >= 0 && closed.if_br_idx < mod.ir.len {
+            mod.ir[closed.if_br_idx].imm = end_pc;
+        }
+        patch_fixups(mod, st, cur_idx, end_pc);
+    }
+    st.ctrl.pop();
+    if closed.base_depth >= 0 && closed.base_depth <= st.vstack.len {
+        st.vstack.resize(closed.base_depth, VSlot { .. });
+    }
+    for j in ra_i {
+        let h = if parent_unreach { 0 } else { home_slot(st, closed.base_depth + j) };
+        if !parent_unreach { touch_reg(st, h); }
+        let _ = push_vslot(st, VSlot { kind: VK_TEMP, vt: ctrl_result_vt(mod, closed, j), reg: h, .. });
+    }
+    clear_peephole(st);
+    return WasmError.Ok, false;
+}

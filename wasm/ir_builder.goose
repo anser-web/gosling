@@ -70,11 +70,9 @@ root struct CompState {
     block_ops:         u32            = 0,
     slot_overflow:     bool           = false,
     ext_locals:        bool           = false,
-    vstack_len:        i64            = 0,
-    ctrl_len:          i64            = 0,
     local_fast:        ValType[64]    = default<ValType[64]>(),
-    vstack:            VSlot[>..]     = [],
-    ctrl:              CompCtrl[>..]  = [],
+    vstack:            VSlot[>..<]    = [],
+    ctrl:              CompCtrl[>..<] = [],
     fixups:            JumpFixup[>..] = [],
 }
 
@@ -104,54 +102,45 @@ fn reset_comp_state(
     st.block_ops = 0;
     st.slot_overflow = false;
     st.ext_locals = ext_locals;
-    st.vstack_len = 0;
-    st.ctrl_len = 0;
+    if st.vstack.len > 0 { st.vstack.clear(); }
+    if st.ctrl.len > 0 { st.ctrl.clear(); }
     if st.fixups.len > 0 { st.fixups.clear(); }
 }
 
 // Resolves local `li`'s `ValType` in O(1) via inline 64-slot cache, falling back to `local_decls`.
-fn lookup_local_type(mod: const Module&, st: const CompState&, li: i64) -> ValType, bool {
+checkfree fn lookup_local_type(mod: const Module&, st: const CompState&, li: i64) -> ValType, bool {
     guard li >= 0 && li < st.num_locals else { return ValType.EmptyBlock, false; }
-    if li < st.local_fast_len {
+    if li < st.local_fast_len && li < st.local_fast.len {
         return st.local_fast[li], true;
     }
     let p_len: i64 = st.fn_param_len;
     if li < p_len {
         let idx = st.fn_param_start + li;
-        guard idx < mod.type_vals.len else { return ValType.EmptyBlock, false; }
+        guard idx >= 0 && idx < mod.type_vals.len else { return ValType.EmptyBlock, false; }
         return mod.type_vals[idx], true;
     }
     var rem = li - p_len;
     let ld_start: i64 = st.fn_local_start;
-    let ld_len:   i64 = st.fn_local_decl_len;
-    guard ld_start >= 0 && ld_len >= 0 && ld_start <= mod.local_decls.len - ld_len else {
+    let ld_end = ld_start + st.fn_local_decl_len;
+    guard ld_start >= 0 && ld_start <= ld_end && ld_end <= mod.local_decls.len else {
         return ValType.EmptyBlock, false;
     }
-    let decls = mod.local_decls[ld_start..ld_start + ld_len];
-    for g in ld_len {
-        let cnt: i64 = decls[g].count;
-        if rem < cnt { return decls[g].val_type, true; }
+    for &decl in mod.local_decls[ld_start..ld_end] {
+        let cnt: i64 = decl.count;
+        if rem < cnt { return decl.val_type, true; }
         rem -= cnt;
     }
     return ValType.EmptyBlock, false;
 }
 
-fn push_ctrl(st: CompState&, cf: CompCtrl) {
-    if st.ctrl_len < st.ctrl.len {
-        st.ctrl[st.ctrl_len] = cf;
-    } else {
-        st.ctrl.push(cf);
-    }
-    st.ctrl_len += 1;
-}
-
 // Parses a Wasm blocktype (0x40 empty, single ValType, or non-negative type index s33)
 // into `out_ctrl`'s param/result signature fields and advances `ip`.
 fn parse_block_ctrl(mod: const Module&, code: const u8[:], ip: i64&, out_ctrl: CompCtrl&) -> bool {
-    guard ip < code.len else { return false; }
-    let b = code[ip];
+    let p = ip;
+    guard p >= 0 && p < code.len else { return false; }
+    let b = code[p];
     if b == 0x40 {
-        ip += 1;
+        ip = p + 1;
         out_ctrl.params_arity = 0;
         out_ctrl.results_arity = 0;
         out_ctrl.has_single_res = false;
@@ -159,7 +148,7 @@ fn parse_block_ctrl(mod: const Module&, code: const u8[:], ip: i64&, out_ctrl: C
     }
     let vt, ok_vt = parse_val_type(b);
     if ok_vt && vt != ValType.EmptyBlock {
-        ip += 1;
+        ip = p + 1;
         out_ctrl.params_arity = 0;
         out_ctrl.results_arity = 1;
         out_ctrl.single_res = vt;
@@ -167,8 +156,9 @@ fn parse_block_ctrl(mod: const Module&, code: const u8[:], ip: i64&, out_ctrl: C
         return true;
     }
     let type_idx, ok_t = decode_i32_leb(code, ip);
-    guard ok_t && type_idx >= 0 && type_idx < mod.types.len else { return false; }
-    let ft = mod.types[type_idx as i64];
+    let ti: i64 = type_idx;
+    guard ok_t && ti >= 0 && ti < mod.types.len else { return false; }
+    let ft = mod.types[ti];
     out_ctrl.param_start = ft.param_start;
     out_ctrl.params_arity = ft.param_len;
     out_ctrl.res_start = ft.result_start;
@@ -177,63 +167,57 @@ fn parse_block_ctrl(mod: const Module&, code: const u8[:], ip: i64&, out_ctrl: C
     return true;
 }
 
-fn ctrl_param_vt(mod: const Module&, cf: const CompCtrl&, j: i64) -> ValType {
+checkfree fn ctrl_param_vt(mod: const Module&, cf: const CompCtrl&, j: i64) -> ValType {
     let idx = cf.param_start + j;
     guard idx >= 0 && idx < mod.type_vals.len else { return ValType.EmptyBlock; }
     return mod.type_vals[idx];
 }
 
-fn ctrl_result_vt(mod: const Module&, cf: const CompCtrl&, j: i64) -> ValType {
+checkfree fn ctrl_result_vt(mod: const Module&, cf: const CompCtrl&, j: i64) -> ValType {
     if cf.has_single_res { return cf.single_res; }
     let idx = cf.res_start + j;
     guard idx >= 0 && idx < mod.type_vals.len else { return ValType.EmptyBlock; }
     return mod.type_vals[idx];
 }
 
-fn ctrl_branch_arity(cf: const CompCtrl&) -> i64 {
+inline fn ctrl_branch_arity(cf: const CompCtrl&) -> i64 {
     return if cf.kind == CTRL_KIND_LOOP { cf.params_arity } else { cf.results_arity };
 }
 
-fn ctrl_branch_vt(mod: const Module&, cf: const CompCtrl&, j: i64) -> ValType {
+checkfree fn ctrl_branch_vt(mod: const Module&, cf: const CompCtrl&, j: i64) -> ValType {
     if cf.kind == CTRL_KIND_LOOP { return ctrl_param_vt(mod, cf, j); }
     return ctrl_result_vt(mod, cf, j);
 }
 
-inline fn cur_unreach(st: const CompState&) -> bool {
-    guard st.ctrl_len > 0 else { return false; }
-    return st.ctrl[st.ctrl_len - 1].unreachable;
+checkfree inline fn cur_unreach(st: const CompState&) -> bool {
+    guard st.ctrl.len > 0 else { return false; }
+    return st.ctrl[st.ctrl.len - 1].unreachable;
 }
 
-inline fn cur_base_depth(st: const CompState&) -> i64 {
-    guard st.ctrl_len > 0 else { return 0; }
-    return st.ctrl[st.ctrl_len - 1].base_depth;
+checkfree inline fn cur_base_depth(st: const CompState&) -> i64 {
+    guard st.ctrl.len > 0 else { return 0; }
+    return st.ctrl[st.ctrl.len - 1].base_depth;
 }
 
 // Marks the current control frame unreachable and resets the virtual stack to its `base_depth`
 // so subsequent dead instructions validate against a polymorphic stack bottom (W3C Section 3.3.10).
 fn mark_unreachable(st: CompState&) {
-    guard st.ctrl_len > 0 else { return; }
-    let idx = st.ctrl_len - 1;
-    st.ctrl[idx].unreachable = true;
-    st.vstack_len = st.ctrl[idx].base_depth;
+    guard st.ctrl.len > 0 else { return; }
+    let cf .= st.ctrl[st.ctrl.len - 1];
+    cf.unreachable = true;
+    if cf.base_depth >= 0 && cf.base_depth <= st.vstack.len {
+        st.vstack.resize(cf.base_depth, VSlot { .. });
+    }
 }
 
 // Returns log2 of the natural alignment in bytes for a memory load/store opcode.
 fn mem_natural_align_log2(op: u8) -> u32 {
-    if op == OP_I32_LOAD8_S || op == OP_I32_LOAD8_U || op == OP_I64_LOAD8_S || op == OP_I64_LOAD8_U
-        || op == OP_I32_STORE8 || op == OP_I64_STORE8
-    {
-        return 0;
-    }
-    if op == OP_I32_LOAD16_S || op == OP_I32_LOAD16_U || op == OP_I64_LOAD16_S || op == OP_I64_LOAD16_U
-        || op == OP_I32_STORE16 || op == OP_I64_STORE16
-    {
-        return 1;
-    }
-    if op == OP_I64_LOAD || op == OP_F64_LOAD || op == OP_I64_STORE || op == OP_F64_STORE {
-        return 3;
-    }
-    return 2;
+    return match op {
+        OP_I32_LOAD8_S, OP_I32_LOAD8_U, OP_I64_LOAD8_S, OP_I64_LOAD8_U, OP_I32_STORE8, OP_I64_STORE8 => 0,
+        OP_I32_LOAD16_S, OP_I32_LOAD16_U, OP_I64_LOAD16_S, OP_I64_LOAD16_U, OP_I32_STORE16, OP_I64_STORE16 => 1,
+        OP_I64_LOAD, OP_F64_LOAD, OP_I64_STORE, OP_F64_STORE => 3,
+        _ => 2,
+    };
 }
 
 inline fn ir_fuel_byte(ops: u32) -> u8 {
@@ -297,23 +281,20 @@ inline fn emit_dst_ir(mod: Module&, st: CompState&, ins: IrInstr, is_cmp: bool =
     return idx;
 }
 
-fn push_vslot(st: CompState&, slot: VSlot) -> bool {
-    guard st.vstack_len < 256 else { return false; }
-    if st.vstack_len < st.vstack.len {
-        st.vstack[st.vstack_len] = slot;
-    } else {
-        st.vstack.push(slot);
-    }
-    st.vstack_len += 1;
+inline fn push_vslot(st: CompState&, slot: VSlot) -> bool {
+    guard st.vstack.len < 256 else { return false; }
+    st.vstack.push(slot);
     return true;
 }
 
 // Pops any operand from the current control frame, honoring polymorphic unreachable bottoms.
 fn pop_any(st: CompState&) -> VSlot, bool {
     let base = cur_base_depth(st);
-    if st.vstack_len > base {
-        st.vstack_len -= 1;
-        return st.vstack[st.vstack_len], true;
+    let top = st.vstack.len;
+    if top > base && top > 0 {
+        let v = st.vstack[top - 1];
+        st.vstack.pop();
+        return v, true;
     }
     if cur_unreach(st) {
         return VSlot { kind: VK_TEMP, vt: ValType.EmptyBlock, poly: true, .. }, true;
@@ -351,8 +332,9 @@ fn emit_push(
 }
 
 fn finish_fused(mod: Module&, st: CompState&, ins: IrInstr, vt: ValType) -> WasmError {
-    guard st.last_dst_ir >= 0 && st.last_dst_ir < mod.ir.len else { return WasmError.ValidationFailed; }
-    mod.ir[st.last_dst_ir] = ins;
+    let idx = st.last_dst_ir;
+    guard idx >= 0 && idx < mod.ir.len else { return WasmError.ValidationFailed; }
+    mod.ir[idx] = ins;
     touch_reg(st, ins.r0);
     st.last_cmp_ir = -1;
     st.last_tee_ir = -1;
@@ -365,25 +347,26 @@ fn emit_move_to(mod: Module&, st: CompState&, dst: u8, v: VSlot) {
     if cur_unreach(st) { return; }
     touch_reg(st, dst);
     if (v.kind == VK_TEMP || v.kind == VK_LOCAL) && v.reg == dst { return; }
-    if v.kind == VK_TEMP || v.kind == VK_LOCAL {
-        let mov_op = if v.vt == ValType.V128 { IrOp.MovV128 } else { IrOp.Mov };
-        let _ = emit_ir(mod, st, IrInstr { op: mov_op, r0: dst, r1: v.reg, .. });
-        return;
+    match v.kind {
+        VK_LOCAL, VK_TEMP => {
+            let mov_op = if v.vt == ValType.V128 { IrOp.MovV128 } else { IrOp.Mov };
+            let _ = emit_ir(mod, st, IrInstr { op: mov_op, r0: dst, r1: v.reg, .. });
+        },
+        VK_CONST32 => {
+            let _ = emit_ir(mod, st, IrInstr { op: IrOp.ConstU32, r0: dst, imm: v.bits as! u32, .. });
+        },
+        VK_CONST64 => {
+            let cidx = add_const64(mod, v.bits);
+            let _ = emit_ir(mod, st, IrInstr { op: IrOp.Const64, r0: dst, imm: cidx, .. });
+        },
+        _ => {
+            let cidx = mod.const64.len as! u32;
+            mod.const64.push(v.bits);
+            mod.const64.push(v.bits_hi);
+            mod.uses_v128 = true;
+            let _ = emit_ir(mod, st, IrInstr { op: IrOp.V128Const, r0: dst, imm: cidx, .. });
+        },
     }
-    if v.kind == VK_CONST32 {
-        let _ = emit_ir(mod, st, IrInstr { op: IrOp.ConstU32, r0: dst, imm: v.bits as! u32, .. });
-        return;
-    }
-    if v.kind == VK_CONST64 {
-        let cidx = add_const64(mod, v.bits);
-        let _ = emit_ir(mod, st, IrInstr { op: IrOp.Const64, r0: dst, imm: cidx, .. });
-        return;
-    }
-    let cidx = mod.const64.len as! u32;
-    mod.const64.push(v.bits);
-    mod.const64.push(v.bits_hi);
-    mod.uses_v128 = true;
-    let _ = emit_ir(mod, st, IrInstr { op: IrOp.V128Const, r0: dst, imm: cidx, .. });
 }
 
 fn ensure_in_reg(mod: Module&, st: CompState&, v: VSlot, depth: i64) -> u8 {
@@ -405,7 +388,7 @@ fn emit_unary_op(
 ) -> WasmError {
     let a, ok = pop_typed(st, in_vt);
     guard ok else { return WasmError.TypeValidationFailed; }
-    let depth = st.vstack_len;
+    let depth = st.vstack.len;
     let r_a = ensure_in_reg(mod, st, a, depth);
     let dst = if cur_unreach(st) { 0 } else { home_slot(st, depth) };
     return emit_push(mod, st, IrInstr { op: op, r0: dst, r1: r_a, imm: imm, .. }, out_vt, is_cmp);
@@ -423,7 +406,7 @@ fn emit_binary_op(
 ) -> WasmError {
     let a, b, ok = pop2_typed(st, in1_vt, in2_vt);
     guard ok else { return WasmError.TypeValidationFailed; }
-    let depth = st.vstack_len;
+    let depth = st.vstack.len;
     let r_a = ensure_in_reg(mod, st, a, depth);
     let r_b = ensure_in_reg(mod, st, b, depth + 1);
     let dst = if cur_unreach(st) { 0 } else { home_slot(st, depth) };
@@ -436,7 +419,7 @@ fn emit_bulk3(mod: Module&, st: CompState&, imm: u32, t1: ValType = ValType.I32,
     let dst_v, ok3 = pop_typed(st, t1);
     guard ok1 && ok2 && ok3 else { return WasmError.TypeValidationFailed; }
     if !cur_unreach(st) {
-        let base_d = st.vstack_len;
+        let base_d = st.vstack.len;
         let r_dst = ensure_in_reg(mod, st, dst_v, base_d);
         let r_src = ensure_in_reg(mod, st, src_v, base_d + 1);
         let r_cnt = ensure_in_reg(mod, st, cnt_v, base_d + 2);
@@ -447,9 +430,9 @@ fn emit_bulk3(mod: Module&, st: CompState&, imm: u32, t1: ValType = ValType.I32,
 
 // Validates that the top `arity` values on the stack match `cf`'s branch/result signature.
 // When `require_exact_height` is true (at `else` / `end` of a reachable frame), also rejects leftover values.
-fn validate_ctrl_types(
+checkfree fn validate_ctrl_types(
     mod:                  const Module&,
-    st:                   CompState&,
+    st:                   const CompState&,
     cf:                   const CompCtrl&,
     is_branch:            bool,
     require_exact_height: bool,
@@ -457,49 +440,47 @@ fn validate_ctrl_types(
     let arity = if is_branch { ctrl_branch_arity(cf) } else { cf.results_arity as i64 };
     let unreach = cur_unreach(st);
     let base = cur_base_depth(st);
+    let vlen = st.vstack.len;
     if !unreach {
         if require_exact_height {
-            guard st.vstack_len == base + arity else { return false; }
+            guard vlen == base + arity else { return false; }
         } else {
-            guard st.vstack_len >= base + arity else { return false; }
+            guard vlen >= base + arity else { return false; }
         }
-        let start = st.vstack_len - arity;
-        for j in arity {
+        let start = vlen - arity;
+        guard start >= 0 && start <= vlen else { return false; }
+        for &v, j in st.vstack[start..vlen] {
             let expected = if is_branch { ctrl_branch_vt(mod, cf, j) } else { ctrl_result_vt(mod, cf, j) };
-            let v = st.vstack[start + j];
             if !v.poly && v.vt != expected { return false; }
         }
         return true;
     }
-    // Unreachable frame: pop from top down to polymorphic bottom, checking any concrete values present.
-    let saved_len = st.vstack_len;
-    var j = arity - 1;
-    while j >= 0 {
-        let expected = if is_branch { ctrl_branch_vt(mod, cf, j) } else { ctrl_result_vt(mod, cf, j) };
-        let _, ok = pop_typed(st, expected);
-        guard ok else {
-            st.vstack_len = saved_len;
-            return false;
+    // Unreachable frame: inspect from top down to polymorphic bottom without mutating `st.vstack`.
+    var top = vlen;
+    for k in arity {
+        let j = arity - 1 - k;
+        if top > base && top > 0 {
+            top -= 1;
+            let expected = if is_branch { ctrl_branch_vt(mod, cf, j) } else { ctrl_result_vt(mod, cf, j) };
+            let v = st.vstack[top];
+            if !v.poly && v.vt != expected { return false; }
         }
-        j -= 1;
     }
-    if require_exact_height && st.vstack_len != base {
-        st.vstack_len = saved_len;
-        return false;
-    }
-    st.vstack_len = saved_len;
+    if require_exact_height && top != base { return false; }
     return true;
 }
 
 // Materializes any deferred `VK_LOCAL(local_idx)` sitting in `vstack[0..limit]` so mutating
 // `local_idx` cannot clobber pending stack operands. Returns true if any move was emitted.
 fn preserve_local(mod: Module&, st: CompState&, local_idx: u8, limit: i64) -> bool {
+    let n = min(limit, st.vstack.len);
     var moved = false;
-    for i in limit {
-        if st.vstack[i].kind == VK_LOCAL && st.vstack[i].reg == local_idx {
+    for i in n {
+        let v = st.vstack[i];
+        if v.kind == VK_LOCAL && v.reg == local_idx {
             let dst = home_slot(st, i);
-            emit_move_to(mod, st, dst, st.vstack[i]);
-            st.vstack[i] = VSlot { kind: VK_TEMP, vt: st.vstack[i].vt, reg: dst, .. };
+            emit_move_to(mod, st, dst, v);
+            st.vstack[i] = VSlot { kind: VK_TEMP, vt: v.vt, reg: dst, .. };
             moved = true;
         }
     }
@@ -508,12 +489,14 @@ fn preserve_local(mod: Module&, st: CompState&, local_idx: u8, limit: i64) -> bo
 
 // Materializes all deferred locals in `vstack[0..limit]` before entering a structured block/loop/if.
 fn preserve_all_locals(mod: Module&, st: CompState&, limit: i64) -> bool {
+    let n = min(limit, st.vstack.len);
     var moved = false;
-    for i in limit {
-        if st.vstack[i].kind == VK_LOCAL {
+    for i in n {
+        let v = st.vstack[i];
+        if v.kind == VK_LOCAL {
             let dst = home_slot(st, i);
-            emit_move_to(mod, st, dst, st.vstack[i]);
-            st.vstack[i] = VSlot { kind: VK_TEMP, vt: st.vstack[i].vt, reg: dst, .. };
+            emit_move_to(mod, st, dst, v);
+            st.vstack[i] = VSlot { kind: VK_TEMP, vt: v.vt, reg: dst, .. };
             moved = true;
         }
     }
@@ -523,48 +506,57 @@ fn preserve_all_locals(mod: Module&, st: CompState&, limit: i64) -> bool {
 // Materializes top `count` entries of `vstack` into `home_slot(target_base + 0..count-1)`.
 fn materialize_range_to_base(mod: Module&, st: CompState&, target_base: i64, count: i64) -> bool {
     if cur_unreach(st) { return true; }
-    guard count >= 0 && st.vstack_len >= count else { return false; }
-    let src_start = st.vstack_len - count;
+    let vlen = st.vstack.len;
+    guard count >= 0 && vlen >= count else { return false; }
+    let src_start = vlen - count;
     if src_start == target_base {
         for j in count {
+            let idx = src_start + j;
+            guard idx < st.vstack.len else { return false; }
             let dst = home_slot(st, target_base + j);
-            let v = st.vstack[src_start + j];
+            let v = st.vstack[idx];
             if !(v.kind == VK_TEMP && v.reg == dst) {
                 emit_move_to(mod, st, dst, v);
-                st.vstack[src_start + j] = VSlot { kind: VK_TEMP, vt: v.vt, reg: dst, .. };
+                st.vstack[idx] = VSlot { kind: VK_TEMP, vt: v.vt, reg: dst, .. };
             }
         }
         return true;
     }
     for k in count {
         let j = if target_base < src_start { k } else { count - 1 - k };
+        let idx = src_start + j;
+        guard idx >= 0 && idx < st.vstack.len else { return false; }
         let dst = home_slot(st, target_base + j);
-        emit_move_to(mod, st, dst, st.vstack[src_start + j]);
+        emit_move_to(mod, st, dst, st.vstack[idx]);
     }
     return true;
 }
 
 // Appends a forward branch fixup onto `ctrl_idx`'s intrusive list in O(1).
 fn add_fixup(st: CompState&, ir_idx: i64, ctrl_idx: i64, in_table: bool = false) -> bool {
-    guard ctrl_idx >= 0 && ctrl_idx < st.ctrl_len else { return false; }
+    guard ctrl_idx >= 0 && ctrl_idx < st.ctrl.len else { return false; }
     let idx = st.fixups.len as! i32;
-    let prev = st.ctrl[ctrl_idx].fixup_head;
+    let cf .= st.ctrl[ctrl_idx];
+    let prev = cf.fixup_head;
     st.fixups.push(JumpFixup { ir_idx: ir_idx as! u32, next: prev, in_table: in_table });
-    st.ctrl[ctrl_idx].fixup_head = idx;
+    cf.fixup_head = idx;
     return true;
 }
 
 // Patches only the fixups targeting `ctrl_idx` in O(fixups_for_block), avoiding O(B * F) scans.
 fn patch_fixups(mod: Module&, st: CompState&, ctrl_idx: i64, target_pc: u32) {
     guard ctrl_idx >= 0 && ctrl_idx < st.ctrl.len else { return; }
-    var cur = st.ctrl[ctrl_idx].fixup_head;
-    st.ctrl[ctrl_idx].fixup_head = -1;
-    while cur >= 0 && cur < st.fixups.len {
+    let cf .= st.ctrl[ctrl_idx];
+    var cur = cf.fixup_head;
+    cf.fixup_head = -1;
+    let flen = st.fixups.len;
+    while cur >= 0 && cur < flen {
         let f = st.fixups[cur];
+        let slot: i64 = f.ir_idx;
         if f.in_table {
-            mod.br_targets[f.ir_idx] = target_pc;
+            if slot < mod.br_targets.len { mod.br_targets[slot] = target_pc; }
         } else {
-            mod.ir[f.ir_idx].imm = target_pc;
+            if slot < mod.ir.len { mod.ir[slot].imm = target_pc; }
         }
         cur = f.next;
     }
@@ -572,18 +564,20 @@ fn patch_fixups(mod: Module&, st: CompState&, ctrl_idx: i64, target_pc: u32) {
 
 fn emit_return_epilogue(mod: Module&, st: CompState&, res_count: i64, fuel: u8) -> bool {
     if cur_unreach(st) { return true; }
-    guard st.vstack_len >= res_count else { return false; }
+    let vlen = st.vstack.len;
+    guard res_count >= 0 && vlen >= res_count else { return false; }
     if res_count == 0 {
         let _ = emit_ir(mod, st, IrInstr { op: IrOp.Ret0, r2: fuel, .. });
         return true;
     }
     if res_count == 1 {
-        let v = st.vstack[st.vstack_len - 1];
-        if v.kind == VK_TEMP && v.vt != ValType.V128 && is_last_ir(st.last_dst_ir, mod.ir.len)
-            && mod.ir[st.last_dst_ir].op == IrOp.I32Add && mod.ir[st.last_dst_ir].r0 == v.reg
+        let v = st.vstack[vlen - 1];
+        let lidx = st.last_dst_ir;
+        if v.kind == VK_TEMP && v.vt != ValType.V128 && is_last_ir(lidx, mod.ir.len)
+            && mod.ir[lidx].op == IrOp.I32Add && mod.ir[lidx].r0 == v.reg
         {
-            let prev = mod.ir[st.last_dst_ir];
-            mod.ir[st.last_dst_ir] = IrInstr { op: IrOp.RetI32Add, r0: prev.r1, r1: prev.r2, r2: fuel, .. };
+            let prev = mod.ir[lidx];
+            mod.ir[lidx] = IrInstr { op: IrOp.RetI32Add, r0: prev.r1, r1: prev.r2, r2: fuel, .. };
             clear_peephole(st);
             return true;
         }
@@ -599,24 +593,28 @@ fn emit_return_epilogue(mod: Module&, st: CompState&, res_count: i64, fuel: u8) 
         return true;
     }
     guard res_count <= 255 else { return false; }
-    let src_start = st.vstack_len - res_count;
+    let src_start = vlen - res_count;
     for j in res_count {
-        emit_move_to(mod, st, home_slot(st, src_start + j), st.vstack[src_start + j]);
+        let idx = src_start + j;
+        guard idx < st.vstack.len else { return false; }
+        emit_move_to(mod, st, home_slot(st, idx), st.vstack[idx]);
     }
     let _ = emit_ir(mod, st, IrInstr { op: IrOp.RetN, r0: res_count as! u8, r1: home_slot(st, src_start), r2: fuel, .. });
     return true;
 }
 
 fn push_call_results(mod: const Module&, st: CompState&, ft: FuncType, call_base: u8, arg_start: i64) -> WasmError {
-    if !cur_unreach(st) { st.vstack_len = arg_start; }
-    let rs_i:  i64 = ft.result_start;
-    let r_cnt: i64 = ft.result_len;
-    guard rs_i >= 0 && r_cnt >= 0 && rs_i <= mod.type_vals.len - r_cnt else { return WasmError.ValidationFailed; }
-    let rvals = mod.type_vals[rs_i..rs_i + r_cnt];
-    for j in r_cnt {
-        let r_slot = if cur_unreach(st) { 0 } else { call_base + (j as! u8) };
-        if !cur_unreach(st) { touch_reg(st, r_slot); }
-        guard push_vslot(st, VSlot { kind: VK_TEMP, vt: rvals[j], reg: r_slot, .. }) else {
+    if !cur_unreach(st) && arg_start >= 0 && arg_start <= st.vstack.len {
+        st.vstack.resize(arg_start, VSlot { .. });
+    }
+    let rs_i: i64 = ft.result_start;
+    let r_end = rs_i + ft.result_len;
+    guard rs_i >= 0 && rs_i <= r_end && r_end <= mod.type_vals.len else { return WasmError.ValidationFailed; }
+    let unreach = cur_unreach(st);
+    for vt, j in mod.type_vals[rs_i..r_end] {
+        let r_slot = if unreach { 0 } else { call_base + (j as! u8) };
+        if !unreach { touch_reg(st, r_slot); }
+        guard push_vslot(st, VSlot { kind: VK_TEMP, vt: vt, reg: r_slot, .. }) else {
             return WasmError.ValidationFailed;
         }
     }

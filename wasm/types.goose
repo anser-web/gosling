@@ -83,27 +83,25 @@ struct FuncType {
     result_len:   u16 = 0,
 }
 
-fn func_type_equals(type_vals: const ValType[:], a: const FuncType&, b: const FuncType&) -> bool {
+checkfree fn func_type_equals(type_vals: const ValType[:], a: const FuncType&, b: const FuncType&) -> bool {
     guard a.param_len == b.param_len && a.result_len == b.result_len else { return false; }
-    let ap_s = a.param_start as i64;
-    let bp_s = b.param_start as i64;
-    let p_len = a.param_len as i64;
-    guard ap_s <= type_vals.len - p_len && bp_s <= type_vals.len - p_len else { return false; }
-    let ap = type_vals[ap_s..ap_s + p_len];
-    let bp = type_vals[bp_s..bp_s + p_len];
-    for i in p_len {
-        if ap[i] != bp[i] { return false; }
-    }
-    let ar_s = a.result_start as i64;
-    let br_s = b.result_start as i64;
-    let r_len = a.result_len as i64;
-    guard ar_s <= type_vals.len - r_len && br_s <= type_vals.len - r_len else { return false; }
-    let ar = type_vals[ar_s..ar_s + r_len];
-    let br = type_vals[br_s..br_s + r_len];
-    for i in r_len {
-        if ar[i] != br[i] { return false; }
-    }
-    return true;
+    let ap_s:  i64 = a.param_start;
+    let bp_s:  i64 = b.param_start;
+    let p_len: i64 = a.param_len;
+    let ap_e = ap_s + p_len;
+    let bp_e = bp_s + p_len;
+    guard ap_s >= 0 && ap_s <= ap_e && ap_e <= type_vals.len else { return false; }
+    guard bp_s >= 0 && bp_s <= bp_e && bp_e <= type_vals.len else { return false; }
+    guard type_vals[ap_s..ap_e] == type_vals[bp_s..bp_e] else { return false; }
+
+    let ar_s:  i64 = a.result_start;
+    let br_s:  i64 = b.result_start;
+    let r_len: i64 = a.result_len;
+    let ar_e = ar_s + r_len;
+    let br_e = br_s + r_len;
+    guard ar_s >= 0 && ar_s <= ar_e && ar_e <= type_vals.len else { return false; }
+    guard br_s >= 0 && br_s <= br_e && br_e <= type_vals.len else { return false; }
+    return type_vals[ar_s..ar_e] == type_vals[br_s..br_e];
 }
 
 // Bounded runtime value representation.

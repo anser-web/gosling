@@ -41,8 +41,8 @@ fn init_table(
         return true;
     }
     t.elements.resize(min_size as i64, TABLE_UNINITIALIZED);
-    for i in min_size as i64 {
-        t.elements[i] = TABLE_UNINITIALIZED;
+    for &slot in t.elements {
+        slot = TABLE_UNINITIALIZED;
     }
     return true;
 }
@@ -51,29 +51,32 @@ inline fn table_size(t: const Table&) -> u32 {
     return t.size;
 }
 
-fn table_get_raw(t: const Table&, idx: u32) -> u32, TrapCode {
-    guard idx < t.size else {
+checkfree fn table_get_raw(t: const Table&, idx: u32) -> u32, TrapCode {
+    let i: i64 = idx;
+    guard i < t.elements.len else {
         return TABLE_UNINITIALIZED, TrapCode.TableOutOfBounds;
     }
-    return t.elements[idx as i64], TrapCode.None;
+    return t.elements[i], TrapCode.None;
 }
 
-fn table_get(t: const Table&, idx: u32) -> u32, TrapCode {
-    guard idx < t.size else {
+checkfree fn table_get(t: const Table&, idx: u32) -> u32, TrapCode {
+    let i: i64 = idx;
+    guard i < t.elements.len else {
         return 0, TrapCode.TableOutOfBounds;
     }
-    let ref_val = t.elements[idx as i64];
+    let ref_val = t.elements[i];
     if ref_val == TABLE_UNINITIALIZED {
         return 0, TrapCode.UninitializedElement;
     }
     return ref_val, TrapCode.None;
 }
 
-fn table_set(t: Table&, idx: u32, func_idx: u32) -> TrapCode {
-    guard idx < t.size else {
+checkfree fn table_set(t: Table&, idx: u32, func_idx: u32) -> TrapCode {
+    let i: i64 = idx;
+    guard i < t.elements.len else {
         return TrapCode.TableOutOfBounds;
     }
-    t.elements[idx as i64] = func_idx;
+    t.elements[i] = func_idx;
     return TrapCode.None;
 }
 
@@ -91,58 +94,52 @@ fn table_grow(t: Table&, delta: u32, init_val: u32) -> i32 {
     let prev_idx = prev_size as i64;
     let new_idx = new_size_u64 as i64;
     t.elements.resize(new_idx, init_val);
-    for i in prev_idx..new_idx {
-        t.elements[i] = init_val;
+    if prev_idx >= 0 && prev_idx <= t.elements.len {
+        for &slot in t.elements[prev_idx..] {
+            slot = init_val;
+        }
     }
     t.size = new_size_u64 as! u32;
     return prev_size as! i32;
 }
 
-fn table_init(t: Table&, dst_offset: u32, func_indices: const u32[:]) -> TrapCode {
-    let end_idx = dst_offset + (func_indices.len as u64);
-    guard end_idx <= t.size else {
+checkfree fn table_init(t: Table&, dst_offset: u32, func_indices: const u32[:]) -> TrapCode {
+    let base: i64 = dst_offset;
+    let cnt = func_indices.len;
+    let end = base + cnt;
+    guard base >= 0 && base <= end && end <= t.elements.len else {
         return TrapCode.TableOutOfBounds;
     }
-    guard func_indices.len > 0 else { return TrapCode.None; }
-    let base = dst_offset as i64;
-    for i in func_indices.len {
-        t.elements[base + i] = func_indices[i];
-    }
+    guard cnt > 0 else { return TrapCode.None; }
+    t.elements[base..end].move_from(func_indices);
     return TrapCode.None;
 }
 
-fn table_copy(t: Table&, dst: u32, src: u32, count: u32) -> TrapCode {
-    let dst_end = (dst as u64) + count;
-    let src_end = (src as u64) + count;
-    guard dst_end <= t.size && src_end <= t.size else { return TrapCode.TableOutOfBounds; }
-    guard count > 0 else { return TrapCode.None; }
-    let d_base = dst as i64;
-    let s_base = src as i64;
-    let cnt = count as i64;
-    guard d_base <= t.elements.len - cnt && s_base <= t.elements.len - cnt else {
+checkfree fn table_copy(t: Table&, dst: u32, src: u32, count: u32) -> TrapCode {
+    let d_base: i64 = dst;
+    let s_base: i64 = src;
+    let cnt:    i64 = count;
+    let d_end = d_base + cnt;
+    let s_end = s_base + cnt;
+    guard d_base >= 0 && d_base <= d_end && d_end <= t.elements.len else {
         return TrapCode.TableOutOfBounds;
     }
-    if dst <= src {
-        for i in cnt {
-            t.elements[d_base + i] = t.elements[s_base + i];
-        }
-    } else {
-        for k in cnt {
-            let i = cnt - 1 - k;
-            t.elements[d_base + i] = t.elements[s_base + i];
-        }
+    guard s_base >= 0 && s_base <= s_end && s_end <= t.elements.len else {
+        return TrapCode.TableOutOfBounds;
     }
+    guard cnt > 0 else { return TrapCode.None; }
+    t.elements[d_base..d_end].move_from(t.elements[s_base..s_end]);
     return TrapCode.None;
 }
 
-fn table_fill(t: Table&, dst: u32, val: u32, count: u32) -> TrapCode {
-    let end_idx = (dst as u64) + count;
-    guard end_idx <= t.size else {
+checkfree fn table_fill(t: Table&, dst: u32, val: u32, count: u32) -> TrapCode {
+    let d_base: i64 = dst;
+    let d_end = d_base + count;
+    guard d_base >= 0 && d_base <= d_end && d_end <= t.elements.len else {
         return TrapCode.TableOutOfBounds;
     }
-    let d_base = dst as i64;
-    for i in count as i64 {
-        t.elements[d_base + i] = val;
+    for &slot in t.elements[d_base..d_end] {
+        slot = val;
     }
     return TrapCode.None;
 }

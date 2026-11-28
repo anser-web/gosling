@@ -32,10 +32,12 @@ fuel). Exceeding a limit returns a `WasmError` during parsing/validation or a
 
 Raw WebAssembly bytes pass through two ingress gates before execution:
 
-1. `decode_module` (`wasm/module.goose`) validates `\0asm` magic, version `1`,
+1. `decode_module` (`wasm/decode.goose`) validates `\0asm` magic, version `1`,
    monotonic section order (sections 1 to 12 including Wasm 2.0 `DataCount`),
-   exact section sizes, UTF-8 names, and unique export names.
+   exact section sizes, UTF-8 names, and unique export names into `Module`
+   (`wasm/module.goose`).
 2. `validate_module` (`wasm/validate.goose`, `wasm/ir_builder.goose`,
+   `wasm/compile_ctrl.goose`, `wasm/compile_numeric.goose`,
    `wasm/compile_ops.goose`) runs a single-pass W3C Section 3 type-checking
    validator and register-machine IR compiler over every function body:
    - Enforces concrete `ValType` matching across all numeric, memory, control,
@@ -62,7 +64,7 @@ Execution is decoupled from WASI and host policies via `ExecState` and
   internal call IR instructions in a tight register-machine loop and exits cleanly
   to `step()` on completion, traps, out-of-fuel, frame growth, or cold
   instructions.
-- `step()` (`wasm/interp.goose`) handles cold instructions (`CallImport`,
+- `step()` (`wasm/exec.goose`) handles cold instructions (`CallImport`,
   `CallIndirect`, `CallExt`, `LocalGetExt`, `LocalSetExt`, `MemoryGrow`,
   `TableGet`, `TableSet`, `BulkOp`, `ConvCold`, float unary/min/max, and v128
   SIMD) and yields control back to the caller as a `StepEvent`:
@@ -107,25 +109,35 @@ Execution is decoupled from WASI and host policies via `ExecState` and
   `table.get`, `table.set`, `table.grow`, `table.init`, `table.copy`, and
   `table.fill`.
 - `wasm/stack.goose`: limit-bounded `ValueStack` bridge for stack-style tests.
-- `wasm/module.goose`: binary module decoder and `root struct Module`.
-- `wasm/ir_builder.goose`: `CompState`, typed virtual stack (`VSlot`), control
-  frame signatures (`CompCtrl`), polymorphic unreachable validation, and
-  unlimited jump fixups.
-- `wasm/compile_ops.goose`: strictly-typed lowering for numeric, conversion,
-  memory, `0xFC` bulk memory/table, and `0xFD` SIMD instructions.
-- `wasm/validate.goose`: single-pass control-flow validation, peephole branch
-  fusion, `validate_module`, and `parse_module`.
+- `wasm/module.goose`: `root struct Module`, item descriptors, and export
+  lookup.
+- `wasm/decode.goose`: Wasm 1.0/2.0 binary section decoders and `decode_module`.
+- `wasm/ir_builder.goose`: `CompState`, native resizable operand/control stacks
+  (`VSlot[>..<]`, `CompCtrl[>..<]`), polymorphic unreachable validation, and
+  O(1) intrusive jump fixups.
+- `wasm/compile_ctrl.goose`: structured control-flow lowering (`block`, `loop`,
+  `if`/`else`/`end`, `br`, `br_if`, `br_table`) and compare-branch / loop
+  superinstruction fusion.
+- `wasm/compile_numeric.goose`: strictly-typed scalar `i32`/`i64`/`f32`/`f64`
+  arithmetic, comparisons, constant folding, and conversions.
+- `wasm/compile_ops.goose`: calls, locals, globals, tables, refs, memory, `0xFC`
+  bulk memory/table, and `0xFD` SIMD lowering.
+- `wasm/validate.goose`: top-level single-pass `validate_function`,
+  `validate_module`, and `parse_module` driver.
 - `wasm/state.goose`: `Instance`, `ExecState`, `StepEvent`, `ExternRefTable`,
   multi-table dispatch (`inst_table_*`), and signed truncation/div helpers.
 - `wasm/interp_cold.goose`: WASI Preview 1 register dispatch, extended-frame
   initialization, float unary/min/max, saturating/trapping conversions, bulk
   memory/table execution, and 128-bit SIMD kernels.
-- `wasm/interp.goose`: hot `run_ir_loop`, Sans-IO `begin_call` / `step` /
-  `step_exec`, default WASI loop `execute_ir_entry`, and `execute_function`.
-- `wasm/jit_x64.goose`, `wasm/jit_emit.goose`, `wasm/jit.goose`: opt-in x86-64
-  SSE2 baseline JIT compiler (`JitModule`, `jit_compile_module`, `jit_step`,
-  `jit_call`, `jit_free`) lowering `Module.ir` into strict W^X RX native code
-  with seamless `RUN_COLD` / `OutOfFuel` / `HostCall` bailout to `step_exec`.
+- `wasm/interp.goose`: hot `run_ir_loop` register-machine interpreter kernel.
+- `wasm/exec.goose`: Sans-IO `begin_call` / `step` / `step_exec`, JIT/interp
+  bridge, cold call/table/ext-local handlers, `execute_ir_entry`, and
+  `execute_function`.
+- `wasm/jit_x64.goose`, `wasm/jit_emit.goose`, `wasm/jit_ops.goose`,
+  `wasm/jit_branch.goose`, `wasm/jit.goose`: opt-in x86-64 SSE2 baseline JIT
+  compiler (`JitModule`, `jit_compile_module`, `jit_step`, `jit_call`,
+  `jit_free`) lowering `Module.ir` into strict W^X RX native code with
+  `RUN_COLD` / `OutOfFuel` / `HostCall` bailout to `step_exec`.
 - `wasm/instance.goose`: `instantiate`, `instantiate_with_globals`, fuel
   helpers, `begin_export_call`, `finish_export_call`, `call`, and
   memory/global/output inspection helpers.

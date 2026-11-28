@@ -1,0 +1,546 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lemon4ksan
+
+// Sans-IO WebAssembly execution cursor (`begin_call`, `step`, `step_exec`),
+// JIT/interpreter dispatch bridge, cold call/table/ext-local handlers, and WASI driver.
+namespace gosling;
+
+import std;
+import .types;
+import .ir;
+import .memory;
+import .stack;
+import .module;
+import .state;
+import .interp_cold;
+import .interp;
+
+const ZERO_CONSTS256: u64[256] = default<u64[256]>();
+
+extern fn native_jit_run(
+    code_base:  u64,
+    pc_table:   const u32[:],
+    consts:     const u64[:],
+    br_targets: const u32[:],
+    regs:       u64[:],
+    frames:     FastCallFrame[:],
+    globals:    u64[:],
+    mem:        u8[:],
+    pc:         i64&,
+    fp:         i64&,
+    csp:        i64&,
+    fuel:       u64&,
+    fuel_on:    i32,
+    out_trap:   i32&,
+) -> u8 = "gosling_jit_run";
+
+fn jit_code_to_trap(code: i32) -> TrapCode {
+    return match code {
+        0 => TrapCode.None,
+        1 => TrapCode.Unreachable,
+        2 => TrapCode.MemoryOutOfBounds,
+        3 => TrapCode.IntegerDivideByZero,
+        4 => TrapCode.IntegerOverflow,
+        5 => TrapCode.CallStackExhausted,
+        6 => TrapCode.ValueStackExhausted,
+        7 => TrapCode.OutOfFuel,
+        8 => TrapCode.InvalidGlobalIndex,
+        _ => TrapCode.HostTrap,
+    };
+}
+
+inline fn fail_exec(exec: ExecState&, trap: TrapCode) -> StepEvent {
+    exec.active = false;
+    return StepEvent { kind: StepKind.Trap, trap: trap, .. };
+}
+
+// Prepares a resumable Sans-IO execution cursor for `raw_func_idx`.
+// Arguments must already be placed in `inst.regs[base_fp .. base_fp + param_count - 1]`.
+// Passing `base_fp > 0` / `base_csp > 0` enables re-entrant `Wasm -> Host -> Wasm` calls on the same `Instance`.
+fn begin_call(
+    inst:           Instance&,
+    mod:            const Module&,
+    raw_func_idx:   u32,
+    exec:           ExecState&,
+    base_fp:        i64  = 0,
+    base_csp:       i64  = 0,
+    intercept_grow: bool = false,
+) -> TrapCode {
+    if raw_func_idx < mod.import_func_count {
+        guard raw_func_idx < mod.import_funcs.len else { return TrapCode.InvalidFunctionIndex; }
+        let tr_cap = ensure_reg_capacity(inst, mod, base_fp + 16, base_fp);
+        guard tr_cap == TrapCode.None else { return tr_cap; }
+        exec = ExecState {
+            base_fp:         base_fp,
+            base_csp:        base_csp,
+            fuel:            inst.fuel_remaining,
+            fuel_on:         inst.fuel_enabled,
+            intercept_grow:  intercept_grow,
+            pending_import:  true,
+            pending_imp_idx: raw_func_idx,
+            active:          true,
+            ..
+        };
+        return TrapCode.None;
+    }
+    let internal_idx: i64 = raw_func_idx - mod.import_func_count;
+    guard internal_idx >= 0 && internal_idx < mod.funcs.len else { return TrapCode.InvalidFunctionIndex; }
+    let entry_fn = mod.funcs[internal_idx];
+    let fs_i: i64 = entry_fn.frame_slots;
+    let tr_cap = ensure_reg_capacity(inst, mod, base_fp + fs_i, base_fp);
+    guard tr_cap == TrapCode.None else { return tr_cap; }
+    let need_frames = base_csp + inst.limits.max_call_depth;
+    if inst.fast_frames.len < need_frames {
+        inst.fast_frames.resize(need_frames, FastCallFrame { .. });
+    }
+
+    if entry_fn.ext_locals {
+        init_ext_frame_for_fn(inst, mod, entry_fn, base_fp);
+    } else if entry_fn.non_param_locals > 0 {
+        if entry_fn.has_ref_locals {
+            init_ref_locals_for_fn(inst, mod, entry_fn, base_fp);
+        } else {
+            let lb: i64 = entry_fn.param_count;
+            let le = lb + entry_fn.non_param_locals;
+            let f_end = base_fp + MAX_FRAME_SLOTS;
+            guard base_fp >= 0 && base_fp <= f_end && f_end <= inst.regs.len && lb <= le && le <= MAX_FRAME_SLOTS else {
+                return TrapCode.ValueStackExhausted;
+            }
+            for &slot in inst.regs[base_fp + lb..base_fp + le] {
+                slot = 0;
+            }
+        }
+    }
+
+    exec = ExecState {
+        pc:             entry_fn.ir_start,
+        fp:             0,
+        csp:            0,
+        base_fp:        base_fp,
+        base_csp:       base_csp,
+        fuel:           inst.fuel_remaining,
+        fuel_on:        inst.fuel_enabled,
+        intercept_grow: intercept_grow,
+        active:         true,
+        ..
+    };
+    return TrapCode.None;
+}
+
+// Shared callee-frame push and local initialization for cold `CallIndirect` and `CallExt`.
+fn enter_cold_callee(
+    inst:     Instance&,
+    mod:      const Module&,
+    exec:     ExecState&,
+    abs_fp:   i64,
+    callee:   FunctionBody,
+    ret_slot: u8,
+) -> TrapCode {
+    let r0_i: i64 = ret_slot;
+    let caller_slots = find_fn_frame_slots(mod, exec.pc - 1);
+    let shift = if caller_slots > MAX_FRAME_SLOTS { caller_slots } else { r0_i };
+    let new_rel_fp = exec.fp + shift;
+    let new_abs_fp = abs_fp + shift;
+    let abs_csp = exec.base_csp + exec.csp;
+    guard abs_csp >= 0 && abs_csp < inst.fast_frames.len else { return TrapCode.CallStackExhausted; }
+
+    let fs_i: i64 = callee.frame_slots;
+    let tr_c = ensure_reg_capacity(inst, mod, new_abs_fp + fs_i, new_abs_fp);
+    guard tr_c == TrapCode.None else { return tr_c; }
+
+    if shift != r0_i {
+        let pc_i: i64 = callee.param_count;
+        let src = abs_fp + r0_i;
+        let src_end = src + pc_i;
+        let dst_end = new_abs_fp + pc_i;
+        guard src >= 0 && src <= src_end && src_end <= inst.regs.len
+            && new_abs_fp >= 0 && new_abs_fp <= dst_end && dst_end <= inst.regs.len
+        else {
+            return TrapCode.ValueStackExhausted;
+        }
+        inst.regs[new_abs_fp..dst_end].move_from(inst.regs[src..src_end]);
+        if mod.uses_v128 && src_end <= inst.v128_hi.len && dst_end <= inst.v128_hi.len {
+            inst.v128_hi[new_abs_fp..dst_end].move_from(inst.v128_hi[src..src_end]);
+        }
+    }
+
+    inst.fast_frames[abs_csp] = FastCallFrame {
+        return_pc: exec.pc as! u32, prev_fp: exec.fp as! u32, ret_slot: ret_slot,
+    };
+    exec.csp += 1;
+    exec.fp = new_rel_fp;
+    exec.pc = callee.ir_start;
+
+    if callee.ext_locals {
+        init_ext_frame_for_fn(inst, mod, callee, new_abs_fp);
+    } else if callee.non_param_locals > 0 {
+        if callee.has_ref_locals {
+            init_ref_locals_for_fn(inst, mod, callee, new_abs_fp);
+        } else {
+            let lb: i64 = callee.param_count;
+            let le = lb + callee.non_param_locals;
+            let z_start = new_abs_fp + lb;
+            let z_end = new_abs_fp + le;
+            if z_start >= 0 && z_start <= z_end && z_end <= inst.regs.len {
+                for &slot in inst.regs[z_start..z_end] { slot = 0; }
+            }
+        }
+    }
+    return TrapCode.None;
+}
+
+// Handles cold `CallIndirect`. Returns `(done_stepping, event)`.
+fn exec_cold_call_indirect(
+    inst:   Instance&,
+    mod:    const Module&,
+    exec:   ExecState&,
+    abs_fp: i64,
+    ins:    IrInstr,
+) -> bool, StepEvent {
+    if !charge_fuel(exec.fuel, ins.r2, exec.fuel_on) {
+        exec.pc -= 1;
+        inst.fuel_remaining = 0;
+        return true, StepEvent { kind: StepKind.OutOfFuel, trap: TrapCode.OutOfFuel, .. };
+    }
+    let f_end = abs_fp + MAX_FRAME_SLOTS;
+    guard abs_fp >= 0 && abs_fp <= f_end && f_end <= inst.regs.len else {
+        return true, fail_exec(exec, TrapCode.ValueStackExhausted);
+    }
+    let tbl_idx = ins.imm >> 24;
+    let type_idx: i64 = ins.imm & 0x00FFFFFF;
+    let elem_idx = inst.regs[abs_fp..f_end][ins.r1] as! u32;
+    let target_func, t_get = inst_table_get(inst, tbl_idx, elem_idx);
+    guard t_get == TrapCode.None else { return true, fail_exec(exec, t_get); }
+    guard type_idx < mod.types.len else { return true, fail_exec(exec, TrapCode.InvalidTypeIndex); }
+
+    let expected_type = mod.types[type_idx];
+    let actual_tidx: i64 = if target_func < mod.import_func_count {
+        let ii: i64 = target_func;
+        guard ii < mod.import_funcs.len else { return true, fail_exec(exec, TrapCode.InvalidFunctionIndex); }
+        mod.import_funcs[ii].type_idx
+    } else {
+        let fidx: i64 = target_func - mod.import_func_count;
+        guard fidx < mod.funcs.len else { return true, fail_exec(exec, TrapCode.InvalidFunctionIndex); }
+        mod.funcs[fidx].type_idx
+    };
+    guard actual_tidx < mod.types.len else { return true, fail_exec(exec, TrapCode.InvalidTypeIndex); }
+    guard func_type_equals(mod.type_vals[..], expected_type, mod.types[actual_tidx]) else {
+        return true, fail_exec(exec, TrapCode.IndirectCallTypeMismatch);
+    }
+
+    if target_func < mod.import_func_count {
+        inst.fuel_remaining = exec.fuel;
+        return true, StepEvent {
+            kind:       StepKind.HostCall,
+            import_idx: target_func,
+            args_base:  abs_fp + ins.r0,
+            ..
+        };
+    }
+    let fidx: i64 = target_func - mod.import_func_count;
+    guard fidx < mod.funcs.len else { return true, fail_exec(exec, TrapCode.InvalidFunctionIndex); }
+    let tr = enter_cold_callee(inst, mod, exec, abs_fp, mod.funcs[fidx], ins.r0);
+    guard tr == TrapCode.None else { return true, fail_exec(exec, tr); }
+    return false, StepEvent { .. };
+}
+
+fn exec_cold_ext_local(inst: Instance&, mod: const Module&, abs_fp: i64, ins: IrInstr, is_set: bool) -> TrapCode {
+    let slot = abs_fp + ins.imm;
+    let reg_slot = abs_fp + (if is_set { ins.r1 } else { ins.r0 });
+    guard abs_fp >= 0 && reg_slot >= 0 && reg_slot < inst.regs.len && slot >= 0 && slot < inst.regs.len else {
+        return TrapCode.ValueStackExhausted;
+    }
+    if is_set {
+        inst.regs[slot] = inst.regs[reg_slot];
+        if mod.uses_v128 && reg_slot < inst.v128_hi.len && slot < inst.v128_hi.len {
+            inst.v128_hi[slot] = inst.v128_hi[reg_slot];
+        }
+    } else {
+        inst.regs[reg_slot] = inst.regs[slot];
+        if mod.uses_v128 && reg_slot < inst.v128_hi.len && slot < inst.v128_hi.len {
+            inst.v128_hi[reg_slot] = inst.v128_hi[slot];
+        }
+    }
+    return TrapCode.None;
+}
+
+// Advances a Sans-IO execution cursor using either the x86-64 JIT (`jit_code != 0`) or
+// the register-IR interpreter (`jit_code == 0`), sharing all cold/host/grow/trap handlers.
+fn step_exec(
+    inst:         Instance&,
+    mod:          const Module&,
+    exec:         ExecState&,
+    jit_code:     u64,
+    jit_pc_table: const u32[:],
+) -> StepEvent {
+    guard exec.active else { return StepEvent { kind: StepKind.Done, .. }; }
+    if exec.pending_import {
+        exec.pending_import = false;
+        exec.active = false;
+        return StepEvent {
+            kind:       StepKind.HostCall,
+            import_idx: exec.pending_imp_idx,
+            args_base:  exec.base_fp,
+            ..
+        };
+    }
+
+    let consts_slice: const u64[:] = if mod.const64.len >= 256 { mod.const64[..] } else { ZERO_CONSTS256[..] };
+
+    while true {
+        let bfp = exec.base_fp;
+        let bcsp = exec.base_csp;
+        guard bfp >= 0 && bfp <= inst.regs.len else { return fail_exec(exec, TrapCode.ValueStackExhausted); }
+        guard bcsp >= 0 && bcsp <= inst.fast_frames.len else { return fail_exec(exec, TrapCode.CallStackExhausted); }
+
+        var trap = TrapCode.None;
+        var status: u8 = RUN_DONE;
+        if jit_code != 0 && jit_pc_table.len > 0 {
+            var trap_code: i32 = 0;
+            status = native_jit_run(
+                jit_code, jit_pc_table, consts_slice, mod.br_targets[..],
+                inst.regs[bfp..], inst.fast_frames[bcsp..], inst.globals[..],
+                inst.mem.bytes[..],
+                exec.pc, exec.fp, exec.csp, exec.fuel,
+                if exec.fuel_on { 1 } else { 0 },
+                trap_code,
+            );
+            trap = jit_code_to_trap(trap_code);
+        } else {
+            let t_i, s_i = run_ir_loop(
+                mod.ir[..], consts_slice, mod.funcs[..], mod.br_tables[..], mod.br_targets[..],
+                inst.regs[bfp..], inst.fast_frames[bcsp..], inst.globals[..],
+                inst.mem.bytes[..],
+                exec.pc, exec.fp, exec.csp, exec.fuel, exec.fuel_on,
+            );
+            trap = t_i;
+            status = s_i;
+        }
+        inst.fuel_remaining = exec.fuel;
+        if status == RUN_DONE {
+            exec.active = false;
+            return StepEvent { kind: StepKind.Done, .. };
+        }
+        if status == RUN_TRAP {
+            if trap == TrapCode.OutOfFuel {
+                return StepEvent { kind: StepKind.OutOfFuel, trap: TrapCode.OutOfFuel, .. };
+            }
+            return fail_exec(exec, trap);
+        }
+
+        let abs_fp = bfp + exec.fp;
+        if status == RUN_GROW_REGS {
+            let pc_i = exec.pc;
+            guard pc_i >= 0 && pc_i < mod.ir.len else { return fail_exec(exec, TrapCode.InvalidCodeBody); }
+            let call_ins = mod.ir[pc_i];
+            let ci: i64 = call_ins.imm;
+            guard ci < mod.funcs.len else { return fail_exec(exec, TrapCode.InvalidFunctionIndex); }
+            let callee = mod.funcs[ci];
+            let new_abs_fp = abs_fp + call_ins.r0;
+            let tr_g = ensure_reg_capacity(inst, mod, new_abs_fp + callee.frame_slots, new_abs_fp);
+            guard tr_g == TrapCode.None else { return fail_exec(exec, tr_g); }
+            continue;
+        }
+        if status == RUN_INIT_REF_LOCALS {
+            let abs_csp = bcsp + exec.csp;
+            guard exec.csp > 0 && abs_csp > 0 && abs_csp <= inst.fast_frames.len else {
+                return fail_exec(exec, TrapCode.CallStackExhausted);
+            }
+            let rpc: i64 = inst.fast_frames[abs_csp - 1].return_pc;
+            guard rpc > 0 && rpc <= mod.ir.len else { return fail_exec(exec, TrapCode.InvalidCodeBody); }
+            let cidx: i64 = mod.ir[rpc - 1].imm;
+            guard cidx < mod.funcs.len else { return fail_exec(exec, TrapCode.InvalidFunctionIndex); }
+            init_ref_locals_for_fn(inst, mod, mod.funcs[cidx], abs_fp);
+            continue;
+        }
+
+        // RUN_COLD: execute cold instruction at `exec.pc` and advance `exec.pc`
+        let pc_i = exec.pc;
+        guard pc_i >= 0 && pc_i < mod.ir.len else { return fail_exec(exec, TrapCode.InvalidCodeBody); }
+        let ins = mod.ir[pc_i];
+        exec.pc = pc_i + 1;
+        let f_end = abs_fp + MAX_FRAME_SLOTS;
+
+        match ins.op {
+            MovV128 => {
+                guard abs_fp >= 0 && abs_fp <= f_end && f_end <= inst.regs.len && f_end <= inst.v128_hi.len else {
+                    return fail_exec(exec, TrapCode.ValueStackExhausted);
+                }
+                let fregs = inst.regs[abs_fp..f_end];
+                let fhi = inst.v128_hi[abs_fp..f_end];
+                fregs[ins.r0] = fregs[ins.r1];
+                fhi[ins.r0] = fhi[ins.r1];
+            },
+            CallImport => {
+                if !charge_fuel(exec.fuel, ins.r1, exec.fuel_on) {
+                    exec.pc -= 1;
+                    inst.fuel_remaining = 0;
+                    return StepEvent { kind: StepKind.OutOfFuel, trap: TrapCode.OutOfFuel, .. };
+                }
+                inst.fuel_remaining = exec.fuel;
+                return StepEvent {
+                    kind:       StepKind.HostCall,
+                    import_idx: ins.imm,
+                    args_base:  abs_fp + ins.r0,
+                    ..
+                };
+            },
+            CallIndirect => {
+                let stop, ev = exec_cold_call_indirect(inst, mod, exec, abs_fp, ins);
+                if stop { return ev; }
+            },
+            CallExt => {
+                if !charge_fuel(exec.fuel, ins.r1, exec.fuel_on) {
+                    exec.pc -= 1;
+                    inst.fuel_remaining = 0;
+                    return StepEvent { kind: StepKind.OutOfFuel, trap: TrapCode.OutOfFuel, .. };
+                }
+                let ci: i64 = ins.imm;
+                guard ci < mod.funcs.len else { return fail_exec(exec, TrapCode.InvalidFunctionIndex); }
+                let tr = enter_cold_callee(inst, mod, exec, abs_fp, mod.funcs[ci], ins.r0);
+                guard tr == TrapCode.None else { return fail_exec(exec, tr); }
+            },
+            LocalGetExt, LocalSetExt => {
+                let tr = exec_cold_ext_local(inst, mod, abs_fp, ins, ins.op == IrOp.LocalSetExt);
+                guard tr == TrapCode.None else { return fail_exec(exec, tr); }
+            },
+            MemoryGrow => {
+                guard abs_fp >= 0 && abs_fp <= f_end && f_end <= inst.regs.len else {
+                    return fail_exec(exec, TrapCode.ValueStackExhausted);
+                }
+                let fregs = inst.regs[abs_fp..f_end];
+                let delta = fregs[ins.r1] as! u32;
+                if exec.intercept_grow {
+                    return StepEvent {
+                        kind:       StepKind.MemoryGrow,
+                        grow_delta: delta,
+                        grow_dst:   abs_fp + ins.r0,
+                        ..
+                    };
+                }
+                fregs[ins.r0] = memory_grow(inst.mem, delta) as! u32;
+            },
+            TableGet => {
+                guard abs_fp >= 0 && abs_fp <= f_end && f_end <= inst.regs.len else {
+                    return fail_exec(exec, TrapCode.ValueStackExhausted);
+                }
+                let fregs = inst.regs[abs_fp..f_end];
+                let raw_ref, t_g = inst_table_get_raw(inst, ins.imm, fregs[ins.r1] as! u32);
+                guard t_g == TrapCode.None else { return fail_exec(exec, t_g); }
+                fregs[ins.r0] = raw_ref;
+            },
+            TableSet => {
+                guard abs_fp >= 0 && abs_fp <= f_end && f_end <= inst.regs.len else {
+                    return fail_exec(exec, TrapCode.ValueStackExhausted);
+                }
+                let fregs = inst.regs[abs_fp..f_end];
+                let t_s = inst_table_set(inst, ins.imm, fregs[ins.r1] as! u32, fregs[ins.r2] as! u32);
+                guard t_s == TrapCode.None else { return fail_exec(exec, t_s); }
+            },
+            F32Unary, F32MinMax, F64Unary, F64MinMax => {
+                let tr_f = exec_cold_float(inst.regs[..], abs_fp, ins);
+                guard tr_f == TrapCode.None else { return fail_exec(exec, tr_f); }
+            },
+            ConvCold => {
+                let tr_c = exec_cold_conv(inst.regs[..], abs_fp, ins);
+                guard tr_c == TrapCode.None else { return fail_exec(exec, tr_c); }
+            },
+            BulkOp => {
+                let tr_b = exec_cold_bulk(inst, mod, abs_fp, ins);
+                guard tr_b == TrapCode.None else { return fail_exec(exec, tr_b); }
+            },
+            V128Load, V128Store, V128Const, SimdOp => {
+                let tr_s = exec_cold_simd(inst, mod, abs_fp, ins);
+                guard tr_s == TrapCode.None else { return fail_exec(exec, tr_s); }
+            },
+            I32Popcnt, I64Popcnt => {
+                guard abs_fp >= 0 && abs_fp <= f_end && f_end <= inst.regs.len else {
+                    return fail_exec(exec, TrapCode.ValueStackExhausted);
+                }
+                let fregs = inst.regs[abs_fp..f_end];
+                fregs[ins.r0] = if ins.op == IrOp.I32Popcnt {
+                    popcount(fregs[ins.r1] as! u32) as! u64
+                } else {
+                    popcount(fregs[ins.r1]) as! u64
+                };
+            },
+            _ => { return fail_exec(exec, TrapCode.UnsupportedOpcode); },
+        }
+    }
+    exec.active = false;
+    return StepEvent { kind: StepKind.Done, .. };
+}
+
+// Advances a Sans-IO execution cursor using the register-IR interpreter backend.
+fn step(inst: Instance&, mod: const Module&, exec: ExecState&) -> StepEvent {
+    let empty_pc: u32[..1] = [];
+    return step_exec(inst, mod, exec, 0, empty_pc[..]);
+}
+
+// Default WASI Preview 1 driver built purely on top of Sans-IO `begin_call` / `step`.
+fn execute_ir_entry(inst: Instance&, mod: const Module&, raw_func_idx: u32) -> TrapCode {
+    var exec = ExecState { .. };
+    let tr_b = begin_call(inst, mod, raw_func_idx, exec);
+    guard tr_b == TrapCode.None else { return tr_b; }
+    while true {
+        let ev = step(inst, mod, exec);
+        match ev.kind {
+            Done => { return TrapCode.None; },
+            Trap => { return ev.trap; },
+            OutOfFuel => { return TrapCode.OutOfFuel; },
+            HostCall => {
+                let tr_i = dispatch_import_regs(inst, mod, ev.import_idx, ev.args_base);
+                guard tr_i == TrapCode.None else { return tr_i; }
+            },
+            MemoryGrow => {
+                let prev = memory_grow(inst.mem, ev.grow_delta);
+                if ev.grow_dst >= 0 && ev.grow_dst < inst.regs.len {
+                    inst.regs[ev.grow_dst] = prev as! u32;
+                }
+            },
+        }
+    }
+    return TrapCode.None;
+}
+
+// Stack-bridge entrypoint executing a function with arguments/results passed on `inst.vs`.
+fn execute_function(inst: Instance&, mod: const Module&, raw_func_idx: u32) -> TrapCode {
+    let type_idx: i64 = if raw_func_idx < mod.import_func_count {
+        let ii: i64 = raw_func_idx;
+        guard ii < mod.import_funcs.len else { return TrapCode.InvalidFunctionIndex; }
+        mod.import_funcs[ii].type_idx
+    } else {
+        let ii: i64 = raw_func_idx - mod.import_func_count;
+        guard ii < mod.funcs.len else { return TrapCode.InvalidFunctionIndex; }
+        mod.funcs[ii].type_idx
+    };
+    guard type_idx < mod.types.len else { return TrapCode.InvalidTypeIndex; }
+    let ft = mod.types[type_idx];
+    let p_cnt: i64 = ft.param_len;
+    let r_cnt: i64 = ft.result_len;
+
+    let tr_cap = ensure_reg_capacity(inst, mod, max(max(p_cnt, r_cnt), 16), 0);
+    guard tr_cap == TrapCode.None else { return tr_cap; }
+
+    for k in p_cnt {
+        let p = p_cnt - 1 - k;
+        let v, t = pop(inst.vs); guard t == TrapCode.None else { return t; }
+        if p < inst.regs.len { inst.regs[p] = v.bits; }
+        if mod.uses_v128 && p < inst.v128_hi.len { inst.v128_hi[p] = v.bits_hi; }
+    }
+
+    let tr = execute_ir_entry(inst, mod, raw_func_idx);
+    guard tr == TrapCode.None else { return tr; }
+
+    let rs_i: i64 = ft.result_start;
+    let rs_e = rs_i + r_cnt;
+    guard rs_i >= 0 && rs_i <= rs_e && rs_e <= mod.type_vals.len && r_cnt <= inst.regs.len else {
+        return TrapCode.ValueStackExhausted;
+    }
+    for vt, i in mod.type_vals[rs_i..rs_e] {
+        let hi = if vt == ValType.V128 && mod.uses_v128 && i < inst.v128_hi.len { inst.v128_hi[i] } else { 0 };
+        let tp = push(inst.vs, Val { kind: vt, bits: inst.regs[i], bits_hi: hi });
+        guard tp == TrapCode.None else { return tp; }
+    }
+    return TrapCode.None;
+}

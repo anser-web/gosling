@@ -15,7 +15,7 @@ import .module;
 import .wasi;
 import .state;
 import .interp_cold;
-import .interp;
+import .exec;
 
 // Instantiates a validated `Module` into `inst` under `limits`, binding values for imported globals
 // in module import order (missing entries fall back to zero-initialized defaults).

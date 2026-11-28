@@ -39,10 +39,6 @@ const CC_GE: u8 = 0xD; // signed >=
 const CC_LE: u8 = 0xE; // signed <=
 const CC_G:  u8 = 0xF; // signed >
 
-inline fn emit_u8(c: u8[>..]&, b: u8) {
-    c.push(b);
-}
-
 inline fn emit_u32_le(c: u8[>..]&, v: u32) {
     c.push((v & 0xFF) as! u8);
     c.push(((v >> 8) & 0xFF) as! u8);
@@ -59,13 +55,16 @@ inline fn emit_u64_le(c: u8[>..]&, v: u64) {
     emit_u32_le(c, (v >> 32) as! u32);
 }
 
-inline fn patch_rel32(c: u8[>..]&, disp_off: i64, target_off: i64) {
-    guard disp_off >= 0 && disp_off + 4 <= c.len else { return; }
-    let rel = (target_off - (disp_off + 4)) as! u32;
-    c[disp_off] = (rel & 0xFF) as! u8;
-    c[disp_off + 1] = ((rel >> 8) & 0xFF) as! u8;
-    c[disp_off + 2] = ((rel >> 16) & 0xFF) as! u8;
-    c[disp_off + 3] = ((rel >> 24) & 0xFF) as! u8;
+checkfree inline fn patch_rel32(c: u8[>..]&, disp_off: i64, target_off: i64) {
+    let end = disp_off + 4;
+    guard disp_off >= 0 && disp_off <= end && end <= c.len else { return; }
+    let rel = (target_off - end) as! u32;
+    let dst = c[disp_off..end];
+    guard dst.len == 4 else { return; }
+    dst[0] = (rel & 0xFF) as! u8;
+    dst[1] = ((rel >> 8) & 0xFF) as! u8;
+    dst[2] = ((rel >> 16) & 0xFF) as! u8;
+    dst[3] = ((rel >> 24) & 0xFF) as! u8;
 }
 
 inline fn emit_rex(c: u8[>..]&, w: bool, reg: u8, idx: u8, rm: u8) {

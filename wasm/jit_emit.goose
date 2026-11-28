@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lemon4ksan
 
-// x86-64 code-emission helpers for gosling baseline JIT (`wasm/jit.goose`).
+// x86-64 ABI prologue/epilogue, call/return, div/rem, bit-scan, and FP comparison helpers
+// for gosling's strict W^X baseline JIT (`wasm/jit.goose`).
 // Uses pinned registers:
 //   rbx = GoslingJitCtx*
 //   r12 = &regs[fp]  (current 256-slot frame)
@@ -50,9 +51,11 @@ const JIT_TRAP_VAL_STK:  u32 = 6;
 const JIT_TRAP_FUEL:     u32 = 7;
 const JIT_TRAP_GLOB:     u32 = 8;
 
+const JIT_FIXUP_EXIT: u32 = 0xFFFFFFFF;
+
 struct JitPcFixup {
     disp_off:  u32 = 0,
-    target_pc: u32 = 0,
+    target_pc: u32 = 0, // JIT_FIXUP_EXIT patches to shared exit epilogue
 }
 
 struct JitBailFixup {
@@ -65,10 +68,8 @@ struct JitBailFixup {
 
 root struct JitBuilder {
     code:        u8[>..]           = [],
-    pc_offsets:  u32[>..]          = [],
     pc_fixups:   JitPcFixup[>..]   = [],
     bail_fixups: JitBailFixup[>..] = [],
-    exit_fixups: u32[>..]          = [],
 }
 
 inline fn jit_reg_off(r: u8) -> i32 {
@@ -97,7 +98,7 @@ inline fn jit_emit_exit_now(b: JitBuilder&, pc: u32, trap: u32, status: u8, zero
     x64_mov_ri32(b.code, RCX, trap);
     x64_mov_ri32(b.code, RDX, status);
     let d = x64_jmp_rel32(b.code);
-    b.exit_fixups.push(d as! u32);
+    jit_add_pc_fixup(b, d, JIT_FIXUP_EXIT);
 }
 
 inline fn jit_emit_fuel_check(b: JitBuilder&, cost: u8, resume_pc: u32) {
@@ -203,7 +204,7 @@ fn jit_emit_epilogue(b: JitBuilder&) -> i64 {
     return exit_off;
 }
 
-// Emits `r9 = &frames[rbp]` (`sizeof(FastCallFrame) == 12`).
+// Emits `dst = &frames[rbp]` (`sizeof(FastCallFrame) == 12`).
 inline fn jit_emit_frame_ptr(c: u8[>..]&, dst: u8) {
     x64_lea_sib(c, dst, RBP, RBP, 1); // dst = rbp * 3
     x64_shift_imm(c, true, 4, dst, 2); // dst = rbp * 12
@@ -220,7 +221,27 @@ inline fn jit_emit_jmp_pc_eax(c: u8[>..]&) {
     x64_jmp_reg(c, RAX);
 }
 
+// Emits a `rcx`-element 8-byte copy loop from `[rsi]` to `[rdi]`.
+fn jit_emit_copy_qwords(c: u8[>..]&) {
+    let lp = c.len;
+    x64_test_rr(c, false, RCX, RCX);
+    let done = x64_jcc_rel32(c, CC_E);
+    x64_load_disp(c, true, RAX, RSI, 0);
+    x64_store_disp(c, true, RDI, 0, RAX);
+    x64_alu_ri(c, true, 0, RSI, 8);
+    x64_alu_ri(c, true, 0, RDI, 8);
+    x64_alu_ri(c, false, 5, RCX, 1);
+    let back = x64_jmp_rel32(c);
+    patch_rel32(c, back, lp);
+    patch_rel32(c, done, c.len);
+}
+
 fn jit_emit_call_internal(b: JitBuilder&, mod: const Module&, cur_pc: u32, ins: IrInstr) {
+    let ci: i64 = ins.imm;
+    guard ci < mod.funcs.len else {
+        jit_emit_exit_now(b, cur_pc, JIT_TRAP_NONE, RUN_COLD);
+        return;
+    }
     let c .= b.code;
     jit_emit_fuel_check(b, ins.r1, cur_pc);
 
@@ -250,7 +271,7 @@ fn jit_emit_call_internal(b: JitBuilder&, mod: const Module&, cur_pc: u32, ins: 
     x64_alu_ri(c, true, 0, RBP, 1);
     x64_mov_rr(c, true, R12, R8);
 
-    let callee = mod.funcs[ins.imm];
+    let callee = mod.funcs[ci];
     if callee.non_param_locals > 0 {
         if callee.has_ref_locals {
             jit_emit_exit_now(b, callee.ir_start, JIT_TRAP_NONE, RUN_INIT_REF_LOCALS);
@@ -330,17 +351,7 @@ fn jit_emit_return(b: JitBuilder&, cur_pc: u32, ins: IrInstr) {
     x64_test_rr(c, true, RBP, RBP);
     let not_root = x64_jcc_rel32(c, CC_G);
     x64_load_disp(c, true, RDI, RBX, CTX_REGS);
-    let rloop = c.len;
-    x64_test_rr(c, false, RCX, RCX);
-    let rdone = x64_jcc_rel32(c, CC_E);
-    x64_load_disp(c, true, RAX, RSI, 0);
-    x64_store_disp(c, true, RDI, 0, RAX);
-    x64_alu_ri(c, true, 0, RSI, 8);
-    x64_alu_ri(c, true, 0, RDI, 8);
-    x64_alu_ri(c, false, 5, RCX, 1);
-    let rback = x64_jmp_rel32(c);
-    patch_rel32(c, rback, rloop);
-    patch_rel32(c, rdone, c.len);
+    jit_emit_copy_qwords(c);
     jit_emit_exit_now(b, cur_pc + 1, JIT_TRAP_NONE, RUN_DONE);
 
     patch_rel32(c, not_root, c.len);
@@ -351,183 +362,9 @@ fn jit_emit_return(b: JitBuilder&, cur_pc: u32, ins: IrInstr) {
     x64_lea_sib(c, R12, R12, RDX, 3);
     x64_load8u_disp(c, RDX, R9, 8); // ret_slot
     x64_lea_sib(c, RDI, R12, RDX, 3);
-    let cloop = c.len;
-    x64_test_rr(c, false, RCX, RCX);
-    let cdone = x64_jcc_rel32(c, CC_E);
-    x64_load_disp(c, true, RAX, RSI, 0);
-    x64_store_disp(c, true, RDI, 0, RAX);
-    x64_alu_ri(c, true, 0, RSI, 8);
-    x64_alu_ri(c, true, 0, RDI, 8);
-    x64_alu_ri(c, false, 5, RCX, 1);
-    let cback = x64_jmp_rel32(c);
-    patch_rel32(c, cback, cloop);
-    patch_rel32(c, cdone, c.len);
+    jit_emit_copy_qwords(c);
     x64_load_disp(c, false, RAX, R9, 0); // return_pc
     jit_emit_jmp_pc_eax(c);
-}
-
-// Computes effective address in `rax` and verifies `rax + width <= r14` (unsigned).
-fn jit_emit_mem_addr_check(b: JitBuilder&, cur_pc: u32, r_base: u8, off: u32, width: i32, wrap32: bool) {
-    let c .= b.code;
-    x64_load_disp(c, false, RAX, R12, jit_reg_off(r_base)); // zero-extended u32 base
-    if off != 0 {
-        if wrap32 {
-            x64_alu_ri(c, false, 0, RAX, off as! i32); // 32-bit wrap, zero-extended into rax
-        } else if off <= 0x7FFFFFFF {
-            x64_alu_ri(c, true, 0, RAX, off as! i32);
-        } else {
-            x64_mov_ri32(c, RDX, off);
-            x64_alu_rr(c, true, 0x01, RAX, RDX);
-        }
-    }
-    x64_lea_disp(c, RCX, RAX, width);
-    x64_alu_rr(c, true, 0x39, RCX, R14); // cmp rcx, r14 (end vs mem_len)
-    let oob = x64_jcc_rel32(c, CC_A);
-    jit_add_bail(b, oob, cur_pc + 1, JIT_TRAP_MEM_OOB, RUN_TRAP);
-}
-
-// Emits all linear memory load/store/size IR instructions. Returns true if handled.
-fn jit_emit_mem_op(b: JitBuilder&, cur_pc: u32, ins: IrInstr) -> bool {
-    let c .= b.code;
-    match ins.op {
-        I32Load => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 4, false);
-            x64_load_sib(c, false, RAX, R13, RAX, 0);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        I32LoadAdd => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 4, true);
-            x64_load_sib(c, false, RAX, R13, RAX, 0);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        F32Load => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 4, false);
-            x64_load_sib(c, false, RAX, R13, RAX, 0);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        I64Load => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 8, false);
-            x64_load_sib(c, true, RAX, R13, RAX, 0);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        F64Load => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 8, false);
-            x64_load_sib(c, true, RAX, R13, RAX, 0);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        I32Load8S => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 1, false);
-            x64_load8s_sib(c, false, RAX, R13, RAX);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        I32Load8U => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 1, false);
-            x64_load8u_sib(c, RAX, R13, RAX);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        I32Load8UAdd => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 1, true);
-            x64_load8u_sib(c, RAX, R13, RAX);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        I32Load16S => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 2, false);
-            x64_load16s_sib(c, false, RAX, R13, RAX);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        I32Load16U => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 2, false);
-            x64_load16u_sib(c, RAX, R13, RAX);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        I64Load8S => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 1, false);
-            x64_load8s_sib(c, true, RAX, R13, RAX);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        I64Load8U => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 1, false);
-            x64_load8u_sib(c, RAX, R13, RAX);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        I64Load16S => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 2, false);
-            x64_load16s_sib(c, true, RAX, R13, RAX);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        I64Load16U => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 2, false);
-            x64_load16u_sib(c, RAX, R13, RAX);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        I64Load32S => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 4, false);
-            x64_load32s_sib(c, RAX, R13, RAX);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        I64Load32U => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 4, false);
-            x64_load_sib(c, false, RAX, R13, RAX, 0);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        I32Store => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 4, false);
-            x64_load_disp(c, false, RDX, R12, jit_reg_off(ins.r2));
-            x64_store_sib(c, false, R13, RAX, 0, RDX);
-        },
-        I32StoreAdd => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 4, true);
-            x64_load_disp(c, false, RDX, R12, jit_reg_off(ins.r2));
-            x64_store_sib(c, false, R13, RAX, 0, RDX);
-        },
-        I64Store => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 8, false);
-            x64_load_disp(c, true, RDX, R12, jit_reg_off(ins.r2));
-            x64_store_sib(c, true, R13, RAX, 0, RDX);
-        },
-        I32Store8 => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 1, false);
-            x64_load_disp(c, false, RDX, R12, jit_reg_off(ins.r2));
-            x64_store8_sib(c, R13, RAX, RDX);
-        },
-        I32Store8Imm => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 1, false);
-            x64_mov_ri32(c, RDX, ins.r0);
-            x64_store8_sib(c, R13, RAX, RDX);
-        },
-        I32Store8ImmAdd => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 1, true);
-            x64_mov_ri32(c, RDX, ins.r0);
-            x64_store8_sib(c, R13, RAX, RDX);
-        },
-        I32Store16 => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 2, false);
-            x64_load_disp(c, false, RDX, R12, jit_reg_off(ins.r2));
-            x64_store16_sib(c, R13, RAX, RDX);
-        },
-        I64Store8 => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 1, false);
-            x64_load_disp(c, false, RDX, R12, jit_reg_off(ins.r2));
-            x64_store8_sib(c, R13, RAX, RDX);
-        },
-        I64Store16 => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 2, false);
-            x64_load_disp(c, false, RDX, R12, jit_reg_off(ins.r2));
-            x64_store16_sib(c, R13, RAX, RDX);
-        },
-        I64Store32 => {
-            jit_emit_mem_addr_check(b, cur_pc, ins.r1, ins.imm, 4, false);
-            x64_load_disp(c, false, RDX, R12, jit_reg_off(ins.r2));
-            x64_store_sib(c, false, R13, RAX, 0, RDX);
-        },
-        MemorySize => {
-            x64_mov_rr(c, true, RAX, R14);
-            x64_shift_imm(c, true, 5, RAX, 16);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        _ => { return false; },
-    }
-    return true;
 }
 
 // Emits signed/unsigned division or remainder for 32-bit (`w=false`) or 64-bit (`w=true`).
@@ -597,210 +434,24 @@ fn jit_emit_bit_scan(c: u8[>..]&, ins: IrInstr, w: bool, is_clz: bool) {
 // Emits IEEE-754 `f32`/`f64` comparison (`FCMP_*`) with exact NaN handling into `fregs[dst]`.
 fn jit_emit_fp_cmp(c: u8[>..]&, is_f64: bool, fc: u32, dst: u8) {
     // Assumes lhs in xmm0, rhs in xmm1.
-    if fc == FCMP_EQ {
-        x64_ucomi(c, is_f64, 0, 1);
-        x64_setcc(c, CC_NP, RAX);
-        x64_setcc(c, CC_E, RCX);
-        x64_alu_rr(c, false, 0x21, RAX, RCX);
-    } else if fc == FCMP_NE {
-        x64_ucomi(c, is_f64, 0, 1);
-        x64_setcc(c, CC_P, RAX);
-        x64_setcc(c, CC_NE, RCX);
-        x64_alu_rr(c, false, 0x09, RAX, RCX);
-    } else if fc == FCMP_LT {
-        x64_ucomi(c, is_f64, 1, 0);
-        x64_setcc(c, CC_A, RAX);
-    } else if fc == FCMP_GT {
-        x64_ucomi(c, is_f64, 0, 1);
-        x64_setcc(c, CC_A, RAX);
-    } else if fc == FCMP_LE {
-        x64_ucomi(c, is_f64, 1, 0);
-        x64_setcc(c, CC_AE, RAX);
-    } else {
-        x64_ucomi(c, is_f64, 0, 1);
-        x64_setcc(c, CC_AE, RAX);
+    match fc {
+        FCMP_EQ => {
+            x64_ucomi(c, is_f64, 0, 1);
+            x64_setcc(c, CC_NP, RAX);
+            x64_setcc(c, CC_E, RCX);
+            x64_alu_rr(c, false, 0x21, RAX, RCX);
+        },
+        FCMP_NE => {
+            x64_ucomi(c, is_f64, 0, 1);
+            x64_setcc(c, CC_P, RAX);
+            x64_setcc(c, CC_NE, RCX);
+            x64_alu_rr(c, false, 0x09, RAX, RCX);
+        },
+        FCMP_LT => { x64_ucomi(c, is_f64, 1, 0); x64_setcc(c, CC_A, RAX); },
+        FCMP_GT => { x64_ucomi(c, is_f64, 0, 1); x64_setcc(c, CC_A, RAX); },
+        FCMP_LE => { x64_ucomi(c, is_f64, 1, 0); x64_setcc(c, CC_AE, RAX); },
+        _ => { x64_ucomi(c, is_f64, 0, 1); x64_setcc(c, CC_AE, RAX); },
     }
     x64_movzx_r_r8(c, RAX, RAX);
     x64_store_disp(c, true, R12, jit_reg_off(dst), RAX);
-}
-
-// Emits all `f32`/`f64` arithmetic, comparisons, and fast conversions. Returns true if handled.
-fn jit_emit_float_and_conv(b: JitBuilder&, ins: IrInstr) -> bool {
-    let c .= b.code;
-    match ins.op {
-        F32Add => {
-            x64_xmm_load_disp(c, false, 0, R12, jit_reg_off(ins.r1));
-            x64_xmm_load_disp(c, false, 1, R12, jit_reg_off(ins.r2));
-            x64_xmm_alu(c, false, 0x58, 0, 1);
-            x64_store_imm_disp(c, true, R12, jit_reg_off(ins.r0), 0);
-            x64_xmm_store_disp(c, false, R12, jit_reg_off(ins.r0), 0);
-        },
-        F32Sub => {
-            x64_xmm_load_disp(c, false, 0, R12, jit_reg_off(ins.r1));
-            x64_xmm_load_disp(c, false, 1, R12, jit_reg_off(ins.r2));
-            x64_xmm_alu(c, false, 0x5C, 0, 1);
-            x64_store_imm_disp(c, true, R12, jit_reg_off(ins.r0), 0);
-            x64_xmm_store_disp(c, false, R12, jit_reg_off(ins.r0), 0);
-        },
-        F32Mul => {
-            x64_xmm_load_disp(c, false, 0, R12, jit_reg_off(ins.r1));
-            x64_xmm_load_disp(c, false, 1, R12, jit_reg_off(ins.r2));
-            x64_xmm_alu(c, false, 0x59, 0, 1);
-            x64_store_imm_disp(c, true, R12, jit_reg_off(ins.r0), 0);
-            x64_xmm_store_disp(c, false, R12, jit_reg_off(ins.r0), 0);
-        },
-        F32Div => {
-            x64_xmm_load_disp(c, false, 0, R12, jit_reg_off(ins.r1));
-            x64_xmm_load_disp(c, false, 1, R12, jit_reg_off(ins.r2));
-            x64_xmm_alu(c, false, 0x5E, 0, 1);
-            x64_store_imm_disp(c, true, R12, jit_reg_off(ins.r0), 0);
-            x64_xmm_store_disp(c, false, R12, jit_reg_off(ins.r0), 0);
-        },
-        F32Cmp => {
-            x64_xmm_load_disp(c, false, 0, R12, jit_reg_off(ins.r1));
-            x64_xmm_load_disp(c, false, 1, R12, jit_reg_off(ins.r2));
-            jit_emit_fp_cmp(c, false, ins.imm, ins.r0);
-        },
-        F64Add => {
-            x64_xmm_load_disp(c, true, 0, R12, jit_reg_off(ins.r1));
-            x64_xmm_load_disp(c, true, 1, R12, jit_reg_off(ins.r2));
-            x64_xmm_alu(c, true, 0x58, 0, 1);
-            x64_xmm_store_disp(c, true, R12, jit_reg_off(ins.r0), 0);
-        },
-        F64Sub => {
-            x64_xmm_load_disp(c, true, 0, R12, jit_reg_off(ins.r1));
-            x64_xmm_load_disp(c, true, 1, R12, jit_reg_off(ins.r2));
-            x64_xmm_alu(c, true, 0x5C, 0, 1);
-            x64_xmm_store_disp(c, true, R12, jit_reg_off(ins.r0), 0);
-        },
-        F64Mul => {
-            x64_xmm_load_disp(c, true, 0, R12, jit_reg_off(ins.r1));
-            x64_xmm_load_disp(c, true, 1, R12, jit_reg_off(ins.r2));
-            x64_xmm_alu(c, true, 0x59, 0, 1);
-            x64_xmm_store_disp(c, true, R12, jit_reg_off(ins.r0), 0);
-        },
-        F64Div => {
-            x64_xmm_load_disp(c, true, 0, R12, jit_reg_off(ins.r1));
-            x64_xmm_load_disp(c, true, 1, R12, jit_reg_off(ins.r2));
-            x64_xmm_alu(c, true, 0x5E, 0, 1);
-            x64_xmm_store_disp(c, true, R12, jit_reg_off(ins.r0), 0);
-        },
-        F64AddConst => {
-            x64_xmm_load_disp(c, true, 0, R12, jit_reg_off(ins.r1));
-            jit_load_const_f64(c, 1, ins.imm);
-            x64_xmm_alu(c, true, 0x58, 0, 1);
-            x64_xmm_store_disp(c, true, R12, jit_reg_off(ins.r0), 0);
-        },
-        F64SubConst => {
-            x64_xmm_load_disp(c, true, 0, R12, jit_reg_off(ins.r1));
-            jit_load_const_f64(c, 1, ins.imm);
-            x64_xmm_alu(c, true, 0x5C, 0, 1);
-            x64_xmm_store_disp(c, true, R12, jit_reg_off(ins.r0), 0);
-        },
-        F64MulConst => {
-            x64_xmm_load_disp(c, true, 0, R12, jit_reg_off(ins.r1));
-            jit_load_const_f64(c, 1, ins.imm);
-            x64_xmm_alu(c, true, 0x59, 0, 1);
-            x64_xmm_store_disp(c, true, R12, jit_reg_off(ins.r0), 0);
-        },
-        F64MulAdd => {
-            x64_xmm_load_disp(c, true, 0, R12, jit_reg_off(ins.r1));
-            x64_xmm_load_disp(c, true, 1, R12, jit_reg_off(ins.r2));
-            x64_xmm_alu(c, true, 0x59, 0, 1);
-            x64_xmm_load_disp(c, true, 2, R12, jit_reg_off(ins.imm as! u8));
-            x64_xmm_alu(c, true, 0x58, 0, 2);
-            x64_xmm_store_disp(c, true, R12, jit_reg_off(ins.r0), 0);
-        },
-        F64SubAdd => {
-            x64_xmm_load_disp(c, true, 0, R12, jit_reg_off(ins.r1));
-            x64_xmm_load_disp(c, true, 1, R12, jit_reg_off(ins.r2));
-            x64_xmm_alu(c, true, 0x5C, 0, 1);
-            x64_xmm_load_disp(c, true, 2, R12, jit_reg_off(ins.imm as! u8));
-            x64_xmm_alu(c, true, 0x58, 0, 2);
-            x64_xmm_store_disp(c, true, R12, jit_reg_off(ins.r0), 0);
-        },
-        F64Cmp => {
-            x64_xmm_load_disp(c, true, 0, R12, jit_reg_off(ins.r1));
-            x64_xmm_load_disp(c, true, 1, R12, jit_reg_off(ins.r2));
-            jit_emit_fp_cmp(c, true, ins.imm, ins.r0);
-        },
-        F64CmpConst => {
-            x64_xmm_load_disp(c, true, 0, R12, jit_reg_off(ins.r1));
-            jit_load_const_f64(c, 1, ins.r2);
-            jit_emit_fp_cmp(c, true, ins.imm, ins.r0);
-        },
-        I32WrapI64 => {
-            x64_load_disp(c, false, RAX, R12, jit_reg_off(ins.r1));
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        I64ExtendI32S => {
-            x64_load_disp(c, false, RAX, R12, jit_reg_off(ins.r1));
-            x64_movsxd(c, RAX, RAX);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        I64ExtendI32U => {
-            x64_load_disp(c, false, RAX, R12, jit_reg_off(ins.r1));
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        F64ConvertI32S => {
-            x64_load_disp(c, false, RAX, R12, jit_reg_off(ins.r1));
-            x64_cvtsi2fp(c, true, false, 0, RAX);
-            x64_xmm_store_disp(c, true, R12, jit_reg_off(ins.r0), 0);
-        },
-        F64ConvertI32U => {
-            x64_load_disp(c, false, RAX, R12, jit_reg_off(ins.r1)); // zero-extended into rax
-            x64_cvtsi2fp(c, true, true, 0, RAX);
-            x64_xmm_store_disp(c, true, R12, jit_reg_off(ins.r0), 0);
-        },
-        F32ConvertI32S => {
-            x64_load_disp(c, false, RAX, R12, jit_reg_off(ins.r1));
-            x64_cvtsi2fp(c, false, false, 0, RAX);
-            x64_store_imm_disp(c, true, R12, jit_reg_off(ins.r0), 0);
-            x64_xmm_store_disp(c, false, R12, jit_reg_off(ins.r0), 0);
-        },
-        F32ConvertI32U => {
-            x64_load_disp(c, false, RAX, R12, jit_reg_off(ins.r1));
-            x64_cvtsi2fp(c, false, true, 0, RAX);
-            x64_store_imm_disp(c, true, R12, jit_reg_off(ins.r0), 0);
-            x64_xmm_store_disp(c, false, R12, jit_reg_off(ins.r0), 0);
-        },
-        F64PromoteF32 => {
-            x64_xmm_load_disp(c, false, 0, R12, jit_reg_off(ins.r1));
-            x64_cvtfp2fp(c, true, 0, 0);
-            x64_xmm_store_disp(c, true, R12, jit_reg_off(ins.r0), 0);
-        },
-        F32DemoteF64 => {
-            x64_xmm_load_disp(c, true, 0, R12, jit_reg_off(ins.r1));
-            x64_cvtfp2fp(c, false, 0, 0);
-            x64_store_imm_disp(c, true, R12, jit_reg_off(ins.r0), 0);
-            x64_xmm_store_disp(c, false, R12, jit_reg_off(ins.r0), 0);
-        },
-        I32Extend8S => {
-            x64_load_disp(c, false, RAX, R12, jit_reg_off(ins.r1));
-            x64_movsx_r_r8(c, false, RAX, RAX);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        I32Extend16S => {
-            x64_load_disp(c, false, RAX, R12, jit_reg_off(ins.r1));
-            x64_movsx_r_r16(c, false, RAX, RAX);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        I64Extend8S => {
-            x64_load_disp(c, true, RAX, R12, jit_reg_off(ins.r1));
-            x64_movsx_r_r8(c, true, RAX, RAX);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        I64Extend16S => {
-            x64_load_disp(c, true, RAX, R12, jit_reg_off(ins.r1));
-            x64_movsx_r_r16(c, true, RAX, RAX);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        I64Extend32S => {
-            x64_load_disp(c, false, RAX, R12, jit_reg_off(ins.r1));
-            x64_movsxd(c, RAX, RAX);
-            x64_store_disp(c, true, R12, jit_reg_off(ins.r0), RAX);
-        },
-        _ => { return false; },
-    }
-    return true;
 }
