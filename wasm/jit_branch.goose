@@ -320,7 +320,7 @@ fn jit_emit_branch_op(
     return true;
 }
 
-fn jit_emit_misc_op(b: JitBuilder&, rc: RegCache&, cur_pc: u32, ins: IrInstr) -> bool {
+fn jit_emit_misc_op(b: JitBuilder&, rc: RegCache&, mod: const Module&, cur_pc: u32, ins: IrInstr) -> bool {
     let c .= b.code;
     match ins.op {
         Nop => {},
@@ -350,7 +350,12 @@ fn jit_emit_misc_op(b: JitBuilder&, rc: RegCache&, cur_pc: u32, ins: IrInstr) ->
         },
         Const64 => {
             let rd = rc_alloc_gpr_dst(c, rc, ins.r0);
-            jit_load_const64(c, rd, ins.imm);
+            let ci: i64 = ins.imm;
+            if ci < mod.const64.len {
+                x64_mov_ri64(c, rd, mod.const64[ci]);
+            } else {
+                jit_load_const64(c, rd, ins.imm);
+            }
         },
         Select => {
             let cond = rc_get_gpr(c, rc, ins.imm as! u8);

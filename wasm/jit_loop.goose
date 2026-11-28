@@ -27,6 +27,9 @@ const HOIST_NONE:       u8 = 0;
 const HOIST_INC_S:      u8 = 1; // I32IncBrIfLeS / I32IncBrIfLtS
 const HOIST_ADD_S:      u8 = 2; // I32AddBrIfLeS / I32AddBrIfLtS
 const HOIST_ADD_IMM_NE: u8 = 3; // I32AddImmBrIfNe (power-of-2 positive imm)
+const HOIST_INC_U:      u8 = 4; // I32IncBrIfLeU / I32IncBrIfLtU
+const HOIST_ADD_U:      u8 = 5; // I32AddBrIfLeU / I32AddBrIfLtU
+const HOIST_DEC_PTR:    u8 = 6; // I32DecBrIf(cnt) + I32AddImm(ptr, ptr, step)
 
 struct JitLoopPlan {
     active:     bool    = false,
@@ -45,9 +48,9 @@ struct JitLoopPlan {
     x_cnt:      i64     = 0,
     g_vreg:     u8[6]   = [0, 0, 0, 0, 0, 0],
     g_dirty:    bool[6] = [false, false, false, false, false, false],
-    x_vreg:     u8[6]   = [0, 0, 0, 0, 0, 0],
-    x_dirty:    bool[6] = [false, false, false, false, false, false],
-    x_is_f64:   bool[6] = [false, false, false, false, false, false],
+    x_vreg:     u8[8]   = [0, 0, 0, 0, 0, 0, 0, 0],
+    x_dirty:    bool[8] = [false, false, false, false, false, false, false, false],
+    x_is_f64:   bool[8] = [false, false, false, false, false, false, false, false],
 }
 
 inline fn jit_is_cond_branch_op(op: IrOp) -> bool {
@@ -271,11 +274,30 @@ fn jit_try_plan_inner_loop(mod: const Module&, lbits: const u64[:], head_pc: i64
 
     var has_3gpr = false;
     var uses_consts = false;
+    var has_xmm_op = false;
     for &ins in ir[head_pc..tail_pc + 1] {
         if ins.op == IrOp.Select || ins.op == IrOp.I32AddBrIfLeS || ins.op == IrOp.I32AddBrIfLtS
             || ins.op == IrOp.I32AddBrIfLeU || ins.op == IrOp.I32AddBrIfLtU || ins.op == IrOp.I32AddBrIfNe
         {
             has_3gpr = true;
+        }
+        if ins.op == IrOp.F32Add || ins.op == IrOp.F32Sub || ins.op == IrOp.F32Mul || ins.op == IrOp.F32Div
+            || ins.op == IrOp.F32Cmp || ins.op == IrOp.F64Add || ins.op == IrOp.F64Sub || ins.op == IrOp.F64Mul
+            || ins.op == IrOp.F64Div || ins.op == IrOp.F64AddConst || ins.op == IrOp.F64SubConst
+            || ins.op == IrOp.F64MulConst || ins.op == IrOp.F64MulAdd || ins.op == IrOp.F64SubAdd
+            || ins.op == IrOp.F64Cmp || ins.op == IrOp.F64CmpConst || ins.op == IrOp.F64AddBrIfGtConst
+            || ins.op == IrOp.F64ConvertI32S || ins.op == IrOp.F64ConvertI32U
+            || ins.op == IrOp.F32ConvertI32S || ins.op == IrOp.F32ConvertI32U
+            || ins.op == IrOp.F64PromoteF32 || ins.op == IrOp.F32DemoteF64
+            || ins.op == IrOp.BrIfF64Lt || ins.op == IrOp.BrIfF64Gt || ins.op == IrOp.BrIfF64Le
+            || ins.op == IrOp.BrIfF64Ge || ins.op == IrOp.BrIfNotF64Lt || ins.op == IrOp.BrIfNotF64Gt
+            || ins.op == IrOp.BrIfNotF64Le || ins.op == IrOp.BrIfNotF64Ge
+            || ins.op == IrOp.BrIfF64LtConst || ins.op == IrOp.BrIfF64GtConst
+            || ins.op == IrOp.BrIfF64LeConst || ins.op == IrOp.BrIfF64GeConst
+            || ins.op == IrOp.BrIfNotF64LtConst || ins.op == IrOp.BrIfNotF64GtConst
+            || ins.op == IrOp.BrIfNotF64LeConst || ins.op == IrOp.BrIfNotF64GeConst
+        {
+            has_xmm_op = true;
         }
         if ins.op == IrOp.Const64 || ins.op == IrOp.I64MulConst || ins.op == IrOp.I64XorMulConst
             || ins.op == IrOp.F64AddConst || ins.op == IrOp.F64SubConst || ins.op == IrOp.F64MulConst
@@ -301,13 +323,42 @@ fn jit_try_plan_inner_loop(mod: const Module&, lbits: const u64[:], head_pc: i64
         else if k == LOOP_KIND_F64 || k == LOOP_KIND_F32 { total_x += 1; }
         else if k == LOOP_KIND_MIXED { has_mix = true; }
     }
+    // In pure integer loops (literally zero XMM ops), `Mov` is strictly GPR-to-GPR so MIXED vars are pure GPR.
+    if has_mix && !has_xmm_op {
+        for v in used {
+            if kind[v] == LOOP_KIND_MIXED {
+                kind[v] = LOOP_KIND_GPR;
+                total_g += 1;
+            }
+        }
+        has_mix = false;
+    }
 
     // Reserve slot 5 (`R11`) for immutable `CTX_CONSTS` when the loop uses `const64` and has a free GPR.
     let pin_consts = uses_consts && !has_mix && total_g < RC_GPR_COUNT;
     let avail_g:    i64 = if pin_consts { RC_GPR_COUNT - 1 } else { RC_GPR_COUNT };
-    let g_fallback: i64 = if has_3gpr { 3 } else { 4 };
+    let g_fallback: i64 = if has_3gpr { 3 } else { 5 };
     let g_cap:      i64 = min(avail_g, if !has_mix && total_g <= avail_g { total_g } else { g_fallback });
-    let x_cap:      i64 = min(RC_XMM_COUNT, if !has_mix && total_x <= RC_XMM_COUNT { total_x } else { 4 });
+    let x_cap:      i64 = min(RC_XMM_COUNT, if !has_mix && total_x <= RC_XMM_COUNT { total_x } else { 6 });
+
+    // Boost loop-tail control variables so induction/counter/limit regs are always prioritized for pinning.
+    let tail_ins = ir[tail_pc];
+    if tail_ins.op == IrOp.I32DecBrIf {
+        if freq[tail_ins.r0] < 230 { freq[tail_ins.r0] += 16; }
+    } else if tail_ins.op == IrOp.I32IncBrIfLeS || tail_ins.op == IrOp.I32IncBrIfLtS
+        || tail_ins.op == IrOp.I32IncBrIfLeU || tail_ins.op == IrOp.I32IncBrIfLtU
+        || tail_ins.op == IrOp.I32IncBrIfNe || tail_ins.op == IrOp.I32AddImmBrIfNe
+    {
+        if freq[tail_ins.r0] < 230 { freq[tail_ins.r0] += 16; }
+        if freq[tail_ins.r1] < 230 { freq[tail_ins.r1] += 16; }
+    } else if tail_ins.op == IrOp.I32AddBrIfLeS || tail_ins.op == IrOp.I32AddBrIfLtS
+        || tail_ins.op == IrOp.I32AddBrIfLeU || tail_ins.op == IrOp.I32AddBrIfLtU
+        || tail_ins.op == IrOp.I32AddBrIfNe
+    {
+        if freq[tail_ins.r0] < 230 { freq[tail_ins.r0] += 16; }
+        if freq[tail_ins.r1] < 230 { freq[tail_ins.r1] += 16; }
+        if freq[tail_ins.r2] < 230 { freq[tail_ins.r2] += 16; }
+    }
 
     var picked = default<bool[256]>();
     while plan.g_cnt < g_cap {
@@ -325,6 +376,25 @@ fn jit_try_plan_inner_loop(mod: const Module&, lbits: const u64[:], head_pc: i64
         plan.g_vreg[idx] = best_v;
         plan.g_dirty[idx] = written[best_v];
         plan.g_cnt = idx + 1;
+    }
+    // If we pinned 5 GPRs in a loop with >5 GPRs (or MIXED vars), verify every op touches <=1 distinct
+    // unpinned GPR (including its destination `r0`!); otherwise cap to 4 so `rc_pick_slot` never evicts pinned.
+    if plan.g_cnt == 5 && (total_g > 5 || has_mix) {
+        var need_2_unpinned = false;
+        for &ins in ir[head_pc..tail_pc + 1] {
+            var u0: u8 = 0xFF;
+            if (kind[ins.r0] == LOOP_KIND_GPR || kind[ins.r0] == LOOP_KIND_MIXED) && !picked[ins.r0] { u0 = ins.r0; }
+            if (kind[ins.r1] == LOOP_KIND_GPR || kind[ins.r1] == LOOP_KIND_MIXED) && !picked[ins.r1] {
+                if u0 != 0xFF && u0 != ins.r1 { need_2_unpinned = true; break; }
+                u0 = ins.r1;
+            }
+            if (kind[ins.r2] == LOOP_KIND_GPR || kind[ins.r2] == LOOP_KIND_MIXED) && !picked[ins.r2] {
+                if u0 != 0xFF && u0 != ins.r2 { need_2_unpinned = true; break; }
+            }
+        }
+        if need_2_unpinned {
+            plan.g_cnt = 4;
+        }
     }
     while plan.x_cnt < x_cap {
         var best_v: u8  = 0;
@@ -391,9 +461,23 @@ fn jit_try_plan_mem_hoist(ir: const IrInstr[:], plan: JitLoopPlan&) {
             h_lim = tail.r1;
             h_step = 1;
         },
+        I32IncBrIfLeU, I32IncBrIfLtU => {
+            hk = HOIST_INC_U;
+            h_le = tail.op == IrOp.I32IncBrIfLeU;
+            h_idx = tail.r0;
+            h_lim = tail.r1;
+            h_step = 1;
+        },
         I32AddBrIfLeS, I32AddBrIfLtS => {
             hk = HOIST_ADD_S;
             h_le = tail.op == IrOp.I32AddBrIfLeS;
+            h_idx = tail.r0;
+            h_step = tail.r1;
+            h_lim = tail.r2;
+        },
+        I32AddBrIfLeU, I32AddBrIfLtU => {
+            hk = HOIST_ADD_U;
+            h_le = tail.op == IrOp.I32AddBrIfLeU;
             h_idx = tail.r0;
             h_step = tail.r1;
             h_lim = tail.r2;
@@ -406,11 +490,32 @@ fn jit_try_plan_mem_hoist(ir: const IrInstr[:], plan: JitLoopPlan&) {
                 h_step = tail.r2;
             }
         },
+        I32DecBrIf => {
+            // Look for a single pointer bump `I32AddImm(ptr, ptr, 1..64)` in the body (`arx_mem` pattern).
+            var cand_ptr:  u8  = 0;
+            var cand_step: u8  = 0;
+            var bump_cnt:  i64 = 0;
+            for &b_ins in ir[plan.head_pc..plan.tail_pc] {
+                if b_ins.op == IrOp.I32AddImm && b_ins.r0 == b_ins.r1 && b_ins.r0 != tail.r0
+                    && b_ins.imm >= 1 && b_ins.imm <= 64
+                {
+                    cand_ptr = b_ins.r0;
+                    cand_step = b_ins.imm as! u8;
+                    bump_cnt += 1;
+                }
+            }
+            if bump_cnt == 1 {
+                hk = HOIST_DEC_PTR;
+                h_idx = cand_ptr;
+                h_lim = tail.r0; // loop counter `cnt`
+                h_step = cand_step;
+            }
+        },
         _ => {},
     }
     guard hk != HOIST_NONE else { return; }
     guard jit_plan_has_pinned_gpr(plan, h_idx) && jit_plan_has_pinned_gpr(plan, h_lim) else { return; }
-    if hk == HOIST_ADD_S {
+    if hk == HOIST_ADD_S || hk == HOIST_ADD_U {
         guard jit_plan_has_pinned_gpr(plan, h_step) && h_step != h_idx else { return; }
     }
     guard h_idx != h_lim else { return; }
@@ -421,6 +526,8 @@ fn jit_try_plan_mem_hoist(ir: const IrInstr[:], plan: JitLoopPlan&) {
     var body_used: u8[..128] = [];
     var max_end:   i64       = 0;
     var mem_cnt:   i64       = 0;
+    var ptr_bumped = false;
+    var ptr_wr_cnt: i64 = 0;
     for &ins in ir[plan.head_pc..plan.tail_pc] {
         if jit_is_cond_branch_op(ins.op)
             || ins.op == IrOp.I32DivS || ins.op == IrOp.I32DivU || ins.op == IrOp.I32RemS || ins.op == IrOp.I32RemU
@@ -431,16 +538,32 @@ fn jit_try_plan_mem_hoist(ir: const IrInstr[:], plan: JitLoopPlan&) {
         if !loop_classify_instr(ins, body_kind[..], body_freq[..], body_wr[..], body_used) {
             return;
         }
+        if hk == HOIST_DEC_PTR && ins.op == IrOp.I32AddImm && ins.r0 == h_idx && ins.r1 == h_idx
+            && ins.imm == h_step
+        {
+            ptr_bumped = true;
+            ptr_wr_cnt += 1;
+            continue;
+        }
+        if hk == HOIST_DEC_PTR && body_wr[h_idx] && !ptr_bumped {
+            return;
+        }
         let w = jit_mem_op_width(ins.op) as! i64;
         if w > 0 && ins.r1 == h_idx {
+            if ptr_bumped { return; }
             let end_i = ins.imm + w;
             if end_i > max_end { max_end = end_i; }
             mem_cnt += 1;
         }
     }
     guard mem_cnt > 0 && max_end <= 0x7FFFFFFF else { return; }
-    guard !body_wr[h_idx] && !body_wr[h_lim] else { return; }
-    if hk == HOIST_ADD_S {
+    guard !body_wr[h_lim] else { return; }
+    if hk == HOIST_DEC_PTR {
+        guard ptr_wr_cnt == 1 else { return; }
+    } else {
+        guard !body_wr[h_idx] else { return; }
+    }
+    if hk == HOIST_ADD_S || hk == HOIST_ADD_U {
         guard !body_wr[h_step] else { return; }
     }
 
@@ -528,6 +651,49 @@ fn jit_emit_hoist_guard(c: u8[>..]&, rc: const RegCache&, plan: const JitLoopPla
         }
         x64_mov_rr(c, false, RAX, pl);
         x64_alu_ri(c, true, 5, RAX, step_i32);
+        x64_alu_ri(c, true, 0, RAX, max_end_i32);
+        x64_alu_rr(c, true, 0x39, RAX, R14);
+        fixups.push(x64_jcc_rel32(c, CC_A) as! u32);
+    } else if plan.hoist_kind == HOIST_INC_U {
+        x64_alu_rr(c, false, 0x39, pi, pl);
+        fixups.push(x64_jcc_rel32(c, CC_A) as! u32);
+        if plan.hoist_le {
+            x64_alu_ri(c, false, 7, pl, -1);
+            fixups.push(x64_jcc_rel32(c, CC_E) as! u32);
+        }
+        x64_mov_rr(c, false, RAX, pl);
+        x64_alu_ri(c, true, 0, RAX, max_end_i32);
+        x64_alu_rr(c, true, 0x39, RAX, R14);
+        fixups.push(x64_jcc_rel32(c, CC_A) as! u32);
+    } else if plan.hoist_kind == HOIST_ADD_U {
+        let ss = rc_find_gpr(rc, plan.hoist_step);
+        guard ss >= 0 else { return fixups; }
+        let ps = rc_gpr_phys(ss);
+        x64_test_rr(c, false, ps, ps);
+        fixups.push(x64_jcc_rel32(c, CC_E) as! u32);
+        x64_alu_rr(c, false, 0x39, pi, pl);
+        fixups.push(x64_jcc_rel32(c, CC_A) as! u32);
+        x64_mov_rr(c, false, RAX, pl);
+        x64_mov_rr(c, false, RCX, ps);
+        x64_alu_rr(c, true, 0x01, RAX, RCX);
+        x64_mov_ri32(c, RDX, 0xFFFFFFFF);
+        x64_alu_rr(c, true, 0x39, RAX, RDX);
+        fixups.push(x64_jcc_rel32(c, CC_A) as! u32);
+        x64_mov_rr(c, false, RAX, pl);
+        x64_alu_ri(c, true, 0, RAX, max_end_i32);
+        x64_alu_rr(c, true, 0x39, RAX, R14);
+        fixups.push(x64_jcc_rel32(c, CC_A) as! u32);
+    } else if plan.hoist_kind == HOIST_DEC_PTR {
+        let step_i32: i32 = plan.hoist_step;
+        x64_test_rr(c, false, pl, pl);
+        fixups.push(x64_jcc_rel32(c, CC_LE) as! u32);
+        x64_mov_rr(c, false, RAX, pl);
+        x64_alu_ri(c, true, 5, RAX, 1);
+        if step_i32 > 1 {
+            x64_imul_ri(c, true, RAX, RAX, step_i32);
+        }
+        x64_mov_rr(c, false, RCX, pi);
+        x64_alu_rr(c, true, 0x01, RAX, RCX);
         x64_alu_ri(c, true, 0, RAX, max_end_i32);
         x64_alu_rr(c, true, 0x39, RAX, R14);
         fixups.push(x64_jcc_rel32(c, CC_A) as! u32);

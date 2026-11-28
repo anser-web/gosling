@@ -7,6 +7,7 @@ namespace gosling;
 
 import std;
 import .ir;
+import .module;
 import .jit_x64;
 import .jit_regcache;
 import .jit_emit;
@@ -396,7 +397,7 @@ fn jit_emit_i32_op(b: JitBuilder&, rc: RegCache&, cur_pc: u32, ins: IrInstr) -> 
     return true;
 }
 
-fn jit_emit_i64_op(b: JitBuilder&, rc: RegCache&, cur_pc: u32, ins: IrInstr) -> bool {
+fn jit_emit_i64_op(b: JitBuilder&, rc: RegCache&, mod: const Module&, cur_pc: u32, ins: IrInstr) -> bool {
     let c .= b.code;
     match ins.op {
         I64Add => { jit_emit_alu_rr(c, rc, true, 0x01, true, ins); },
@@ -409,8 +410,9 @@ fn jit_emit_i64_op(b: JitBuilder&, rc: RegCache&, cur_pc: u32, ins: IrInstr) -> 
             let p1 = rc_get_gpr(c, rc, ins.r1);
             let rd = rc_alloc_gpr_dst(c, rc, ins.r0, p1);
             if rd != p1 { x64_mov_rr(c, true, rd, p1); }
-            if rc.consts_gpr != RC_NO_PROTECT {
-                x64_load_disp(c, true, RCX, rc.consts_gpr, (ins.imm as! i32) * 8);
+            let ci: i64 = ins.imm;
+            if ci < mod.const64.len {
+                x64_mov_ri64(c, RCX, mod.const64[ci]);
             } else {
                 jit_load_const64(c, RCX, ins.imm);
             }
@@ -419,8 +421,9 @@ fn jit_emit_i64_op(b: JitBuilder&, rc: RegCache&, cur_pc: u32, ins: IrInstr) -> 
         I64XorMulConst => {
             jit_emit_alu_rr(c, rc, true, 0x31, true, ins);
             let rd = rc_get_gpr(c, rc, ins.r0);
-            if rc.consts_gpr != RC_NO_PROTECT {
-                x64_load_disp(c, true, RCX, rc.consts_gpr, (ins.imm as! i32) * 8);
+            let ci: i64 = ins.imm;
+            if ci < mod.const64.len {
+                x64_mov_ri64(c, RCX, mod.const64[ci]);
             } else {
                 jit_load_const64(c, RCX, ins.imm);
             }

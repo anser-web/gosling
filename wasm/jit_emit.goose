@@ -89,9 +89,9 @@ struct JitLoopBail {
     x_cnt:     u8      = 0,
     g_vreg:    u8[6]   = [0, 0, 0, 0, 0, 0],
     g_slot:    u8[6]   = [0, 0, 0, 0, 0, 0],
-    x_vreg:    u8[6]   = [0, 0, 0, 0, 0, 0],
-    x_slot:    u8[6]   = [0, 0, 0, 0, 0, 0],
-    x_is_f64:  bool[6] = [false, false, false, false, false, false],
+    x_vreg:    u8[8]   = [0, 0, 0, 0, 0, 0, 0, 0],
+    x_slot:    u8[8]   = [0, 0, 0, 0, 0, 0, 0, 0],
+    x_is_f64:  bool[8] = [false, false, false, false, false, false, false, false],
 }
 
 root struct JitBuilder {
@@ -176,9 +176,11 @@ fn jit_emit_prologue(b: JitBuilder&, is_sysv: bool) {
     x64_push(c, R14);
     x64_push(c, R15);
     if !is_sysv {
-        x64_alu_ri(c, true, 5, RSP, 40);
+        x64_alu_ri(c, true, 5, RSP, 72);
         x64_movdqu_store_disp(c, RSP, 0, 6);
         x64_movdqu_store_disp(c, RSP, 16, 7);
+        x64_movdqu_store_disp(c, RSP, 32, 8);
+        x64_movdqu_store_disp(c, RSP, 48, 9);
     } else {
         x64_alu_ri(c, true, 5, RSP, 8);
     }
@@ -283,7 +285,9 @@ fn jit_emit_epilogue(b: JitBuilder&, is_sysv: bool) -> i64 {
     if !is_sysv {
         x64_movdqu_load_disp(c, 6, RSP, 0);
         x64_movdqu_load_disp(c, 7, RSP, 16);
-        x64_alu_ri(c, true, 0, RSP, 40);
+        x64_movdqu_load_disp(c, 8, RSP, 32);
+        x64_movdqu_load_disp(c, 9, RSP, 48);
+        x64_alu_ri(c, true, 0, RSP, 72);
     } else {
         x64_alu_ri(c, true, 0, RSP, 8);
     }
@@ -371,8 +375,147 @@ fn jit_emit_copy_qwords(c: u8[>..]&) {
     patch_rel32(c, done, c.len);
 }
 
+// Computes a bitmask of non-param locals `0..min(8, non_param_locals)-1` that may be read before write.
+// Locals proven to be written before any read on every path skip redundant zero-stores in `CallInternal`.
+fn jit_callee_zero_mask(mod: const Module&, callee: FunctionBody, lbits: const u64[:]) -> u8 {
+    let l_cnt: i64 = callee.non_param_locals;
+    guard l_cnt > 0 && l_cnt <= 8 && !callee.has_ref_locals && !callee.ext_locals else { return 0xFF; }
+    let l_base: i64 = callee.param_count;
+    let start:  i64 = callee.ir_start;
+    let end:    i64 = start + callee.ir_len;
+    guard start >= 0 && start < end && end <= mod.ir.len else { return 0xFF; }
+
+    var entry_def: u8   = 0;
+    var block_def: u8   = 0;
+    var needs_z:   u8   = 0;
+    var in_entry:  bool = true;
+
+    for &ins, off in mod.ir[start..end] {
+        let pc = start + off;
+        if off > 0 {
+            let w = pc >> 6;
+            if w >= lbits.len || (lbits[w] & ((1 as u64) << ((pc & 63) as! u64))) != 0 {
+                in_entry = false;
+                block_def = entry_def;
+            }
+        }
+        // Determine definite pure-destination writes (r0 written without reading r0) vs reads.
+        var pure_wr_r0 = false;
+        var rd_r0 = false;
+        var rd_r1 = false;
+        var rd_r2 = false;
+        var rd_imm_reg = false;
+        match ins.op {
+            Nop => {},
+            ConstU32, Const64, RefFunc, RefNull, GlobalGet, MemorySize => { pure_wr_r0 = true; },
+            Mov, I32Eqz, I32Clz, I32Ctz, I64Eqz, I64Clz, I64Ctz, RefIsNull,
+            I32AddImm, I32SubImm, I32MulImm, I32AndImm, I32OrImm, I32XorImm,
+            I32ShlImm, I32ShrSImm, I32ShrUImm, I32RotlImm, I32RotrImm,
+            I32EqImm, I32NeImm, I32LtSImm, I32LtUImm, I32GtSImm, I32GtUImm,
+            I32LeSImm, I32LeUImm, I32GeSImm, I32GeUImm, I64MulConst, I64ShrUImm,
+            F64AddConst, F64SubConst, F64MulConst, F64CmpConst,
+            I32WrapI64, I64ExtendI32S, I64ExtendI32U, I32Extend8S, I32Extend16S,
+            I64Extend8S, I64Extend16S, I64Extend32S, F64ConvertI32S, F64ConvertI32U,
+            F32ConvertI32S, F32ConvertI32U, F64PromoteF32, F32DemoteF64,
+            I32Load, I32LoadAdd, I64Load, F32Load, F64Load, I32Load8S, I32Load8U, I32Load8UAdd,
+            I32Load16S, I32Load16U, I64Load8S, I64Load8U, I64Load16S, I64Load16U, I64Load32S, I64Load32U => {
+                pure_wr_r0 = true; rd_r1 = true;
+            },
+            I32Add, I32Sub, I32Mul, I32DivS, I32DivU, I32RemS, I32RemU, I32And, I32Or, I32Xor,
+            I32Shl, I32ShrS, I32ShrU, I32Rotl, I32Rotr, I32XorRotlImm, I32AddRotlImm, I32XorShrUImm,
+            I32Eq, I32Ne, I32LtS, I32LtU, I32GtS, I32GtU, I32LeS, I32LeU, I32GeS, I32GeU,
+            I64Add, I64Sub, I64Mul, I64XorMulConst, I64DivS, I64DivU, I64RemS, I64RemU,
+            I64And, I64Or, I64Xor, I64Shl, I64ShrS, I64ShrU, I64Rotl, I64Rotr,
+            I64Eq, I64Ne, I64LtS, I64LtU, I64GtS, I64GtU, I64LeS, I64LeU, I64GeS, I64GeU,
+            F32Add, F32Sub, F32Mul, F32Div, F32Cmp, F64Add, F64Sub, F64Mul, F64Div, F64Cmp => {
+                pure_wr_r0 = true; rd_r1 = true; rd_r2 = true;
+            },
+            Select, F64MulAdd, F64SubAdd => {
+                pure_wr_r0 = true; rd_r1 = true; rd_r2 = true; rd_imm_reg = true;
+            },
+            I32Store, I32StoreAdd, I64Store, I32Store8, I64Store8, I32Store16, I64Store16, I64Store32 => {
+                rd_r1 = true; rd_r2 = true;
+            },
+            I32Store8Imm, I32Store8ImmAdd, GlobalSet => { rd_r1 = true; },
+            Br, Ret0, TrapUnreach => { in_entry = false; },
+            Ret1 => { rd_r1 = true; in_entry = false; },
+            RetI32Add => { rd_r0 = true; rd_r1 = true; in_entry = false; },
+            BrIf, BrIfZero, BrIfI32EqImm, BrIfI32NeImm, BrIfI32LtSImm, BrIfI32LtUImm,
+            BrIfI32GtSImm, BrIfI32GtUImm, BrIfI32LeSImm, BrIfI32LeUImm, BrIfI32GeSImm, BrIfI32GeUImm,
+            BrIfF64LtConst, BrIfF64GtConst, BrIfF64LeConst, BrIfF64GeConst,
+            BrIfNotF64LtConst, BrIfNotF64GtConst, BrIfNotF64LeConst, BrIfNotF64GeConst, BrTable => {
+                rd_r1 = true; in_entry = false;
+            },
+            BrIfI32Eq, BrIfI32Ne, BrIfI32LtS, BrIfI32LtU, BrIfI32GtS, BrIfI32GtU,
+            BrIfI32LeS, BrIfI32LeU, BrIfI32GeS, BrIfI32GeU,
+            BrIfF64Lt, BrIfF64Gt, BrIfF64Le, BrIfF64Ge,
+            BrIfNotF64Lt, BrIfNotF64Gt, BrIfNotF64Le, BrIfNotF64Ge => {
+                rd_r1 = true; rd_r2 = true; in_entry = false;
+            },
+            F64AddBrIfGtConst => { rd_r0 = true; rd_r1 = true; in_entry = false; },
+            I32AddBrIfLeS, I32AddBrIfLtS, I32AddBrIfLeU, I32AddBrIfLtU, I32AddBrIfNe => {
+                rd_r0 = true; rd_r1 = true; rd_r2 = true; in_entry = false;
+            },
+            I32IncBrIfLtS, I32IncBrIfLeS, I32IncBrIfLtU, I32IncBrIfLeU, I32IncBrIfNe, I32AddImmBrIfNe => {
+                rd_r0 = true; rd_r1 = true; in_entry = false;
+            },
+            I32DecBrIf => { rd_r0 = true; in_entry = false; },
+            CallInternal => {
+                // Arguments sit at `r0..r0 + param_count - 1`; conservatively treat all slots >= r0 as read if < l_base+l_cnt
+                let r0_i: i64 = ins.r0;
+                for k in l_cnt {
+                    if l_base + k >= r0_i {
+                        let b = ((1 as u32) << (k as! u32)) as! u8;
+                        if (block_def & b) == 0 { needs_z |= b; }
+                    }
+                }
+                in_entry = false;
+            },
+            _ => { return 0xFF; },
+        }
+
+        if rd_r0 {
+            let k = ins.r0 - l_base;
+            if k >= 0 && k < l_cnt {
+                let b = ((1 as u32) << (k as! u32)) as! u8;
+                if (block_def & b) == 0 { needs_z |= b; }
+            }
+        }
+        if rd_r1 {
+            let k = ins.r1 - l_base;
+            if k >= 0 && k < l_cnt {
+                let b = ((1 as u32) << (k as! u32)) as! u8;
+                if (block_def & b) == 0 { needs_z |= b; }
+            }
+        }
+        if rd_r2 {
+            let k = ins.r2 - l_base;
+            if k >= 0 && k < l_cnt {
+                let b = ((1 as u32) << (k as! u32)) as! u8;
+                if (block_def & b) == 0 { needs_z |= b; }
+            }
+        }
+        if rd_imm_reg {
+            let k = (ins.imm as! u8) - l_base;
+            if k >= 0 && k < l_cnt {
+                let b = ((1 as u32) << (k as! u32)) as! u8;
+                if (block_def & b) == 0 { needs_z |= b; }
+            }
+        }
+        if pure_wr_r0 {
+            let k = ins.r0 - l_base;
+            if k >= 0 && k < l_cnt {
+                let b = ((1 as u32) << (k as! u32)) as! u8;
+                block_def |= b;
+                if in_entry { entry_def |= b; }
+            }
+        }
+    }
+    return needs_z;
+}
+
 // Emits native `call rel32` fast path for `CallInternal` with single-cmp combined csp/depth guard.
-fn jit_emit_call_internal(b: JitBuilder&, mod: const Module&, cur_pc: u32, ins: IrInstr) {
+fn jit_emit_call_internal(b: JitBuilder&, mod: const Module&, lbits: const u64[:], cur_pc: u32, ins: IrInstr) {
     let ci: i64 = ins.imm;
     guard ci < mod.funcs.len else {
         jit_emit_exit_now(b, cur_pc, JIT_TRAP_NONE, RUN_COLD);
@@ -421,8 +564,11 @@ fn jit_emit_call_internal(b: JitBuilder&, mod: const Module&, cur_pc: u32, ins: 
         let l_base: i64 = callee.param_count;
         let l_cnt:  i64 = callee.non_param_locals;
         if l_cnt <= 8 {
+            let zmask = jit_callee_zero_mask(mod, callee, lbits);
             for k in l_cnt {
-                x64_store_imm_disp(c, true, R12, ((l_base + k) as! i32) * 8, 0);
+                if (zmask & (((1 as u32) << (k as! u32)) as! u8)) != 0 {
+                    x64_store_imm_disp(c, true, R12, ((l_base + k) as! i32) * 8, 0);
+                }
             }
         } else {
             x64_lea_disp(c, RDI, R12, (l_base as! i32) * 8);

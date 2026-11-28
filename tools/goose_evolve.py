@@ -148,9 +148,14 @@ def collect_bench_metrics() -> dict:
             raise RuntimeError(f"bench {label} failed:\n{p.stdout}\n{p.stderr}")
         row_map: dict[str, float] = {}
         for line in p.stdout.splitlines():
+            if line.startswith("ERROR"):
+                raise RuntimeError(f"bench {label} reported error: {line}")
             if line.startswith("RESULT|"):
                 parts = line.split("|")
                 row_map[parts[2]] = round(int(parts[4]) / 1000.0, 2)
+        for req in ("fib_rec", "sieve", "mandelbrot", "arx_mem", "cold_start"):
+            if req not in row_map:
+                raise RuntimeError(f"bench {label} missing result for {req}")
         timings[label] = row_map
 
     jit_m = timings["jit"]

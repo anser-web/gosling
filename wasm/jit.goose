@@ -103,6 +103,7 @@ fn jit_emit_ir_instr(
     pc_offsets:     u32[>..]&,
     lp:             const JitLoopPlan&,
     mod:            const Module&,
+    lbits:          const u64[:],
     pc:             i64,
     ins:            IrInstr,
     cur_is_leader:  bool,
@@ -112,16 +113,16 @@ fn jit_emit_ir_instr(
     if ins.op == IrOp.CallInternal {
         rc_flush_all_and_clear(b.code, rc);
         if pc < pc_offsets.len { pc_offsets[pc] = b.code.len as! u32; }
-        jit_emit_call_internal(b, mod, cur_pc, ins);
+        jit_emit_call_internal(b, mod, lbits, cur_pc, ins);
     } else if ins.op == IrOp.Ret0 || ins.op == IrOp.Ret1 || ins.op == IrOp.RetI32Add || ins.op == IrOp.RetN {
         rc_flush_all_and_clear(b.code, rc);
         if pc < pc_offsets.len { pc_offsets[pc] = b.code.len as! u32; }
         jit_emit_return(b, cur_pc, ins);
     } else if jit_emit_branch_op(b, rc, pc_offsets, lp, mod, cur_pc, ins, cur_is_leader, next_is_leader) {
-    } else if jit_emit_misc_op(b, rc, cur_pc, ins) {
+    } else if jit_emit_misc_op(b, rc, mod, cur_pc, ins) {
     } else if jit_emit_mem_op(b, rc, cur_pc, ins) {
     } else if jit_emit_i32_op(b, rc, cur_pc, ins) {
-    } else if jit_emit_i64_op(b, rc, cur_pc, ins) {
+    } else if jit_emit_i64_op(b, rc, mod, cur_pc, ins) {
     } else if jit_emit_float_and_conv(b, rc, ins) {
     } else {
         rc_flush_all_and_clear(b.code, rc);
@@ -156,7 +157,7 @@ fn jit_emit_hoisted_loop(
         if off > 0 { pc_offsets.push(b.code.len as! u32); }
         let is_l = off == 0;
         let next_l = jit_is_leader(lbits, p + 1);
-        let _ = jit_emit_ir_instr(b, rc, pc_offsets, lp, mod, p, ins, is_l, next_l);
+        let _ = jit_emit_ir_instr(b, rc, pc_offsets, lp, mod, lbits, p, ins, is_l, next_l);
     }
     let skip_slow = x64_jmp_rel32(b.code);
 
@@ -171,7 +172,7 @@ fn jit_emit_hoisted_loop(
         let p = head + off;
         let is_l = off == 0;
         let next_l = jit_is_leader(lbits, p + 1);
-        let _ = jit_emit_ir_instr(b, rc, pc_offsets, lp, mod, p, ins, is_l, next_l);
+        let _ = jit_emit_ir_instr(b, rc, pc_offsets, lp, mod, lbits, p, ins, is_l, next_l);
     }
     patch_rel32(b.code, skip_slow, b.code.len);
     lp.active = false;
@@ -219,7 +220,7 @@ fn jit_compile_module(jit: JitModule&, mod: const Module&) -> bool {
             }
             jit_emit_loop_preheader(b.code, rc, lp);
         }
-        prev_was_cold = jit_emit_ir_instr(b, rc, jit.pc_offsets, lp, mod, pc, ins, cur_is_leader, next_is_leader);
+        prev_was_cold = jit_emit_ir_instr(b, rc, jit.pc_offsets, lp, mod, lbits, pc, ins, cur_is_leader, next_is_leader);
 
         if lp.active && pc >= lp.tail_pc {
             lp.active = false;
