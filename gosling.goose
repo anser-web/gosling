@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Lemon4ksan
 
 // gosling - Sandboxed WebAssembly Runtime for Goose.
-// Implements W3C WebAssembly 1.0/2.0 Core Specification and WASI Preview 1.
+// Implements W3C WebAssembly 1.0/2.0/3.0 Core Specification and WASI Preview 1.
 namespace gosling;
 
 import std;

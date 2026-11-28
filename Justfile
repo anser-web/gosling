@@ -44,11 +44,11 @@ fuzz runs="20000":
 
 # Format all Goose source files
 fmt:
-    goose format core.goose gosling.goose core wasm tests examples
+    goose format core.goose gosling.goose core wasm tests examples bench
 
 # Verify Goose source formatting without modifying files
 fmt-check:
-    goose format --check core.goose gosling.goose core wasm tests examples
+    goose format --check core.goose gosling.goose core wasm tests examples bench
 
 # Check SPDX Apache-2.0 license headers
 license-check:
@@ -65,10 +65,10 @@ lint:
 # Compile C acceleration shims with strict warning flags
 [unix]
 shims:
-    gcc -Wall -Wextra -Werror -c shim/simd.c
+    gcc -std=c11 -O2 -Wall -Wextra -Werror -c shim/simd.c shim/jit.c
     rm -f *.o
 
 [windows]
 shims:
-    gcc -Wall -Wextra -Werror -c shim/simd.c
+    gcc -std=c11 -O2 -Wall -Wextra -Werror -c shim/simd.c shim/jit.c
     Remove-Item -Force -ErrorAction SilentlyContinue *.o

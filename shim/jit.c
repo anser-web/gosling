@@ -5,9 +5,22 @@
 // Allocates RW pages, copies emitted machine code, switches protection to RX (never RWX),
 // and marshals Goose slices into a flat 8-byte-aligned GoslingJitCtx struct.
 
+#if !defined(_WIN32)
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
+#endif
+
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
 
 #if defined(_WIN32)
 #ifndef WIN32_LEAN_AND_MEAN
@@ -17,6 +30,9 @@
 #else
 #include <sys/mman.h>
 #include <unistd.h>
+#if !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
+#define MAP_ANONYMOUS MAP_ANON
+#endif
 #endif
 
 typedef struct { const uint8_t *data; int64_t len; } gosling_jit_bytes_ro;

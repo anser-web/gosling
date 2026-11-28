@@ -6,7 +6,7 @@
 c_sources_windows = ["shim/simd.c", "shim/jit.c"];
 c_sources_linux = ["shim/simd.c", "shim/jit.c"];
 c_sources_macos = ["shim/simd.c", "shim/jit.c"];
-c_flags_cc = ["-mstackrealign"];
+c_libs_linux = ["m"];
 c_flags_cc_windows = ["-mstackrealign", "-Wl,--stack,4194304"];
 c_flags_msvc = ["/std:c11"];
 exclude = ["scratch", "vendor", "tools", "bench"];

@@ -73,21 +73,34 @@ Raw WebAssembly bytes pass through two ingress gates before execution:
 ## Baseline x86-64 JIT backend
 
 `jit_compile_module` (`wasm/jit.goose`) lowers validated `Module.ir` in a single
-O(N) pass into strict W^X (`RW -> RX`) x86-64 + SSE2 machine code:
+O(N) pass into strict W^X (`RW -> RX`) x86-64 machine code with runtime CPUID
+feature detection (`SSE4.1`, `POPCNT`, and OS-enabled `AVX` via `OSXSAVE` +
+`XGETBV` in `shim/jit.c`):
 
 - **Native hardware RSB call/ret fast path** (`wasm/jit_emit.goose`): internal
   Wasm calls execute native `call rel32` / `ret` with a single-compare combined
-  call-stack and native-depth guard (`min(frames_len, base_csp + 512)`). Deeper
+  call-stack and native-depth guard (`min(frames_len, base_csp + 512)`). The
+  prologue pushes a `&slow_ret1` sentinel return address (`rsp % 16 == 0` on
+  both Win64 and SysV), making `Ret1` and `RetI32Add` branch-free. Deeper
   recursion or any `RUN_COLD`/`OutOfFuel` exit lazily materializes native frames
   into `Instance.fast_frames` via `flush_native_stub`.
-- **Basic-block GPR/XMM register cache** (`wasm/jit_regcache.goose`): O(1)-per-op
-  LRU cache across 6 GPRs (`rsi`, `rdi`, `r8..r11`) and 6 XMMs (`xmm2..xmm7`)
-  eliminating redundant `[r12 + vreg*8]` memory traffic and preserving exact
+- **Basic-block GPR/XMM register cache** (`wasm/jit_regcache.goose`): O(1)
+  bitmask LRU cache across 6 GPRs (`rsi`, `rdi`, `r8..r11`) and 8 XMMs
+  (`xmm2..xmm9`, with Win64 `xmm6..xmm9` saved and restored in the prologue and
+  epilogue) eliminating redundant `[r12 + vreg*8]` traffic and preserving exact
   cache flushing on every branch, leader, and post-cold resume PC.
-- **Single-entry inner-loop promotion** (`wasm/jit_loop.goose`): O(N) loop
-  detector that pins hot loop-resident GPR and XMM registers in a preheader and
-  branches directly to `hot_off` on back-edges, flushing pinned dirty slots only
-  on loop exit or `OutOfFuel` bailout.
+- **Non-destructive AVX scalar FP and native unary/bitcount ops**
+  (`wasm/jit_x64.goose`, `wasm/jit_ops.goose`, `wasm/jit_branch.goose`): emits
+  3-operand VEX-128 scalar FP (`vaddsd`/`vsubsd`/`vmulsd`/`vdivsd`/`vsqrtsd`,
+  `vucomisd`, plus `vzeroupper` at entry/exit) while keeping exact two-rounding
+  IEEE-754 semantics (no hardware FMA). Also emits native `popcnt` (CPUID
+  `POPCNT`), `abs`/`neg`/`sqrt`/`copysign` (SSE2/AVX), and
+  `ceil`/`floor`/`trunc`/`nearest` (`roundss`/`roundsd`, CPUID `SSE4.1`).
+- **Single-entry inner-loop promotion and bounds hoisting**
+  (`wasm/jit_loop.goose`): O(N) loop detector that pins hot loop-resident GPR
+  and XMM registers in a preheader, hoists monotonic linear-memory bounds checks
+  out of counted loops, emits out-of-line loop exit stubs, and branches directly
+  to `hot_off` on back-edges.
 - **Full Sans-IO parity**: `jit_step` shares `step_exec` (`wasm/exec.goose`)
   with the interpreter, yielding identical `HostCall`, `OutOfFuel`,
   `MemoryGrow`, `Trap`, and `Done` events with bit-exact result and fuel parity.

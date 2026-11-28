@@ -1,6 +1,8 @@
 name: CI
 
 on:
+  push:
+    branches: [ main ]
   pull_request:
     branches: [ main ]
 
@@ -9,23 +11,6 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  changes:
-    name: Detect changes
-    runs-on: ubuntu-latest
-    outputs:
-      goose: ${{ steps.filter.outputs.goose }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Filter file paths
-        uses: dorny/paths-filter@v3
-        id: filter
-        with:
-          filters: |
-            goose:
-              - '**/*.goose'
-
   lint-and-licensing:
     name: Lint and license check
     runs-on: ubuntu-latest
@@ -64,10 +49,10 @@ jobs:
 
       - name: Compile with gcc
         run: |
-          gcc -Wall -Wextra -Werror -c shim/simd.c
+          gcc -std=c11 -O2 -Wall -Wextra -Werror -c shim/simd.c shim/jit.c
           rm -f *.o
 
       - name: Compile with clang
         run: |
-          clang -Wall -Wextra -Werror -c shim/simd.c
+          clang -std=c11 -O2 -Wall -Wextra -Werror -c shim/simd.c shim/jit.c
           rm -f *.o

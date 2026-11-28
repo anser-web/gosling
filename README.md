@@ -20,6 +20,9 @@ runs untrusted Wasm modules without a heap allocator, garbage collector, global
 signal handlers (`SIGSEGV`/`longjmp`), or RWX pages. Modules and instances live
 in Goose `root struct` data-stack arenas bounded by explicit `SandboxLimits`.
 
+See [docs/api.md](docs/api.md) for the public embedder API reference and
+[ARCHITECTURE.md](ARCHITECTURE.md) for the internal pipeline and JIT design.
+
 ## Subsystems
 
 | Subsystem | Responsibilities |
@@ -87,9 +90,10 @@ goose build -O2 -o gosling_cli examples/gosling_cli.goose
 
 ## Benchmarks
 
-Median execution latency on Windows x86-64 (`python bench/run_all.py --with-bun`,
-identical checksums verified across all runtimes, 531 KB `gosling` binary, 0
-kept compile-time BCE checks across all 47 library files):
+Median execution latency on Windows x86-64
+(`python bench/run_all.py --with-bun`, identical checksums verified across all
+runtimes, 531 KB `gosling` binary, 0 kept compile-time BCE checks across all 47
+library files):
 
 | Runtime | `fib_rec` | `sieve` | `mandelbrot` | `arx_mem` | `cold_start` | Peak RSS | Binary |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -119,7 +123,7 @@ goose-lit check .
 # Build and run all 16 unit, integration, JIT, Wasm 2.0/3.0, and constant-memory suites
 goose-lit tests
 
-# Run the official W3C WebAssembly 1.0/2.0 spec testsuite (Interp + JIT parity)
+# Run the official W3C WebAssembly 1.0/2.0 spec testsuite (requires local W3C JSON corpus via --spec-dir or vendor/)
 python tools/run_spec_tests.py --mode both --summary
 
 # Verify reproducible clang/rustc .wasm workloads
@@ -128,8 +132,8 @@ python tools/build_workloads.py --check
 # Run SanCov coverage-guided fuzzer with O(n) complexity & constant-RAM gate
 goose-lit fuzz tests/fuzz/gosling_fuzz.goose --runs 20000 --check-complexity --corpus tests/fuzz/corpus
 
-# Run cross-runtime benchmark suite (gosling interp/JIT vs wasmtime/wazero/wasmi)
-python bench/run_all.py
+# Run cross-runtime benchmark suite (gosling interp/JIT vs wasm3/wamr/wazero/bun)
+python bench/run_all.py --with-bun
 
 # Check formatting, licensing, smells, and C shim compilation
 just fmt-check
