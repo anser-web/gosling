@@ -124,8 +124,6 @@ fn test_fuel_metering_and_recovery(t: lit::T&) {
         let _, tr_spin = gosling::call(inst, mod, "spin", no_args[..]);
         sub.assert_eq(tr_spin, gosling::TrapCode.OutOfFuel, "infinite loop traps OutOfFuel");
         sub.assert_eq(gosling::remaining_fuel(inst), 0 as u64, "fuel exhausted to 0");
-        sub.assert_eq(inst.call_stack.top, 0, "call stack unwound");
-        sub.assert_eq(inst.cs.top, 0, "control stack unwound");
         sub.assert_eq(inst.vs.top, 0, "value stack unwound");
 
         // Refuel and run a normal function on the same instance

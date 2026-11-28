@@ -274,9 +274,6 @@ fn test_callstack_trampoline(t: lit::T&) {
         sub.assert_eq(gosling::instantiate(inst, mod), gosling::TrapCode.None, "instantiates");
         let trap = gosling::execute_function(inst, mod, 0);
         sub.assert_eq(trap, gosling::TrapCode.None, "execute_function with early return succeeds");
-        sub.assert_eq(inst.cs.top, 0, "control stack is completely unwound");
-        sub.assert_eq(inst.call_stack.top, 0, "call stack is completely unwound");
-        sub.assert_eq(inst.locals.top, 0, "locals stack is completely unwound");
         sub.assert_eq(inst.vs.top, 1, "value stack contains 1 result");
         let res, _ = gosling::pop(inst.vs);
         sub.assert_eq(gosling::as_i32(res), 42, "return value is 42");
@@ -299,9 +296,6 @@ fn test_callstack_trampoline(t: lit::T&) {
         sub.assert_eq(gosling::instantiate(inst, mod), gosling::TrapCode.None, "instantiates");
         let trap = gosling::execute_function(inst, mod, 0);
         sub.assert_eq(trap, gosling::TrapCode.None, "nested call succeeds");
-        sub.assert_eq(inst.call_stack.top, 0, "call stack is 0");
-        sub.assert_eq(inst.cs.top, 0, "control stack is 0");
-        sub.assert_eq(inst.locals.top, 0, "locals stack is 0");
         let res, _ = gosling::pop(inst.vs);
         sub.assert_eq(gosling::as_i32(res), 42, "(20 + 1) * 2 = 42");
     };
@@ -320,9 +314,7 @@ fn test_callstack_trampoline(t: lit::T&) {
         sub.assert_eq(gosling::instantiate(inst, mod), gosling::TrapCode.None, "instantiates");
         let trap = gosling::execute_function(inst, mod, 0);
         sub.assert_eq(trap, gosling::TrapCode.Unreachable, "unreachable instruction traps");
-        sub.assert_eq(inst.call_stack.top, 0, "call stack unwound to 0 on trap");
-        sub.assert_eq(inst.cs.top, 0, "control stack unwound to 0 on trap");
-        sub.assert_eq(inst.locals.top, 0, "locals stack unwound to 0 on trap");
+        sub.assert_eq(inst.vs.top, 0, "value stack clean on trap");
     };
 }
 

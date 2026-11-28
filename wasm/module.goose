@@ -63,6 +63,7 @@ struct FunctionBody {
     result_count:     u16  = 0,
     entry_fuel:       u16  = 1,
     has_ref_locals:   bool = false,
+    ext_locals:       bool = false,
 }
 
 struct DataSegment {

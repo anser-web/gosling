@@ -96,6 +96,51 @@ fn init_ref_locals_for_fn(inst: Instance&, mod: const Module&, fn_body: const Fu
     }
 }
 
+// Initializes an extended-frame function (>192 locals): moves params from `fp + 0..p_cnt-1`
+// to `fp + 256..` and initializes all non-param locals (zero or `REF_NULL_BITS`).
+fn init_ext_frame_for_fn(inst: Instance&, mod: const Module&, fn_body: const FunctionBody&, fp: i64) {
+    let p_cnt: i64 = fn_body.param_count;
+    let ext_base = fp + MAX_FRAME_SLOTS;
+    guard fp >= 0 && ext_base + p_cnt <= inst.regs.len else { return; }
+    for i in p_cnt {
+        inst.regs[ext_base + i] = inst.regs[fp + i];
+        if mod.uses_v128 && ext_base + i < inst.v128_hi.len && fp + i < inst.v128_hi.len {
+            inst.v128_hi[ext_base + i] = inst.v128_hi[fp + i];
+        }
+    }
+    var cur = ext_base + p_cnt;
+    let l_start = fn_body.local_start as i64;
+    let l_len = fn_body.local_decl_len as i64;
+    guard l_start >= 0 && l_len >= 0 && l_start <= mod.local_decls.len - l_len else { return; }
+    let decls = mod.local_decls[l_start..l_start + l_len];
+    for g in l_len {
+        let grp = decls[g];
+        let def_bits: u64 = if grp.val_type == ValType.FuncRef || grp.val_type == ValType.ExternRef {
+            REF_NULL_BITS
+        } else {
+            0
+        };
+        for _ in grp.count as i64 {
+            guard cur >= 0 && cur < inst.regs.len else { return; }
+            inst.regs[cur] = def_bits;
+            if mod.uses_v128 && cur < inst.v128_hi.len { inst.v128_hi[cur] = 0; }
+            cur += 1;
+        }
+    }
+}
+
+fn find_fn_frame_slots(mod: const Module&, pc: i64) -> i64 {
+    for i in mod.funcs.len {
+        let f = mod.funcs[i];
+        let st: i64 = f.ir_start;
+        let ln: i64 = f.ir_len;
+        if pc >= st && pc <= st + ln {
+            return max(f.frame_slots as i64, MAX_FRAME_SLOTS);
+        }
+    }
+    return MAX_FRAME_SLOTS;
+}
+
 fn lane8_eq(a: u64, b: u64) -> u64 {
     var res: u64 = 0;
     for i in 8 {
@@ -302,17 +347,21 @@ fn exec_cold_bulk(inst: Instance&, mod: const Module&, fp: i64, ins: IrInstr) ->
             let dst = fregs[ins.r0] as! u32;
             let src_offset = fregs[ins.r1] as! u32;
             let count = fregs[ins.r2] as! u32;
-            guard seg_idx < mod.elem_segments.len && seg_idx < inst.elem_dropped.len else {
+            let tbl_idx = (ins.imm >> 20) & 0xF;
+            let elem_idx = ins.imm & 0x000FFFFF;
+            guard elem_idx < mod.elem_segments.len && elem_idx < inst.elem_dropped.len else {
                 return TrapCode.TableOutOfBounds;
             }
-            if inst.elem_dropped[seg_idx] {
-                guard count == 0 && src_offset == 0 && dst <= table_size(inst.tbl) else {
+            if inst.elem_dropped[elem_idx] {
+                guard count == 0 && src_offset == 0 && dst <= inst_table_size(inst, tbl_idx) else {
                     return TrapCode.TableOutOfBounds;
                 }
                 return TrapCode.None;
             }
-            let seg = mod.elem_segments[seg_idx];
-            guard (src_offset as u64) + count <= seg.elem_len && (dst as u64) + count <= table_size(inst.tbl) else {
+            let seg = mod.elem_segments[elem_idx];
+            guard (src_offset as u64) + count <= seg.elem_len
+                && (dst as u64) + count <= inst_table_size(inst, tbl_idx)
+            else {
                 return TrapCode.TableOutOfBounds;
             }
             let base:  i64 = (seg.elem_start as i64) + src_offset;
@@ -322,7 +371,7 @@ fn exec_cold_bulk(inst: Instance&, mod: const Module&, fp: i64, ins: IrInstr) ->
             }
             let ef_slice = mod.elem_funcs[base..base + cnt_i];
             for i in cnt_i {
-                let t_set = table_set(inst.tbl, dst + (i as! u32), ef_slice[i]);
+                let t_set = inst_table_set(inst, tbl_idx, dst + (i as! u32), ef_slice[i]);
                 guard t_set == TrapCode.None else { return t_set; }
             }
             return TrapCode.None;
@@ -333,18 +382,22 @@ fn exec_cold_bulk(inst: Instance&, mod: const Module&, fp: i64, ins: IrInstr) ->
             return TrapCode.None;
         },
         OP_FC_TABLE_COPY => {
-            return table_copy(inst.tbl, fregs[ins.r0] as! u32, fregs[ins.r1] as! u32, fregs[ins.r2] as! u32);
+            let dst_t = (ins.imm >> 4) & 0xF;
+            let src_t = ins.imm & 0xF;
+            return inst_table_copy(
+                inst, dst_t, src_t, fregs[ins.r0] as! u32, fregs[ins.r1] as! u32, fregs[ins.r2] as! u32,
+            );
         },
         OP_FC_TABLE_GROW => {
-            fregs[ins.r0] = table_grow(inst.tbl, fregs[ins.r2] as! u32, fregs[ins.r1] as! u32) as! u32;
+            fregs[ins.r0] = inst_table_grow(inst, seg_idx, fregs[ins.r2] as! u32, fregs[ins.r1] as! u32) as! u32;
             return TrapCode.None;
         },
         OP_FC_TABLE_SIZE => {
-            fregs[ins.r0] = table_size(inst.tbl);
+            fregs[ins.r0] = inst_table_size(inst, seg_idx);
             return TrapCode.None;
         },
         OP_FC_TABLE_FILL => {
-            return table_fill(inst.tbl, fregs[ins.r0] as! u32, fregs[ins.r1] as! u32, fregs[ins.r2] as! u32);
+            return inst_table_fill(inst, seg_idx, fregs[ins.r0] as! u32, fregs[ins.r1] as! u32, fregs[ins.r2] as! u32);
         },
         _ => { return TrapCode.UnsupportedOpcode; },
     }

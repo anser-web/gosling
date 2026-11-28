@@ -273,7 +273,7 @@ enum IrOp {
     I64Extend32S,
     ConvCold,
 
-    // Cold table, 0xFC bulk memory/table, and 0xFD 128-bit SIMD ops
+    // Cold table, 0xFC bulk memory/table, 0xFD 128-bit SIMD, and extended-frame (>192 locals) ops
     TableGet,
     TableSet,
     BulkOp,
@@ -281,6 +281,9 @@ enum IrOp {
     V128Store,
     V128Const,
     SimdOp,
+    LocalGetExt,
+    LocalSetExt,
+    CallExt,
 }
 
 // 8-byte fixed-width register-machine instruction (single 64-bit load, 8 ops per cache line).

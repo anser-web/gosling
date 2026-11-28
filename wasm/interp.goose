@@ -69,14 +69,14 @@ fn run_ir_loop(
                 // ---- Control flow & fused compare-and-branch -------------------
                 Br => {
                     let c: u64 = ins.r0;
-                    if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                    if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                     lfuel -= c;
                     lpc = ins.imm;
                 },
                 BrIf => {
                     if (fregs[ins.r1] as! u32) != 0 {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -84,7 +84,7 @@ fn run_ir_loop(
                 BrIfZero => {
                     if (fregs[ins.r1] as! u32) == 0 {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -92,7 +92,7 @@ fn run_ir_loop(
                 BrIfI32Eq => {
                     if (fregs[ins.r1] as! u32) == (fregs[ins.r2] as! u32) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -100,7 +100,7 @@ fn run_ir_loop(
                 BrIfI32Ne => {
                     if (fregs[ins.r1] as! u32) != (fregs[ins.r2] as! u32) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -108,7 +108,7 @@ fn run_ir_loop(
                 BrIfI32LtS => {
                     if ((fregs[ins.r1] as! u32) as! i32) < ((fregs[ins.r2] as! u32) as! i32) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -116,7 +116,7 @@ fn run_ir_loop(
                 BrIfI32LtU => {
                     if (fregs[ins.r1] as! u32) < (fregs[ins.r2] as! u32) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -124,7 +124,7 @@ fn run_ir_loop(
                 BrIfI32GtS => {
                     if ((fregs[ins.r1] as! u32) as! i32) > ((fregs[ins.r2] as! u32) as! i32) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -132,7 +132,7 @@ fn run_ir_loop(
                 BrIfI32GtU => {
                     if (fregs[ins.r1] as! u32) > (fregs[ins.r2] as! u32) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -140,7 +140,7 @@ fn run_ir_loop(
                 BrIfI32LeS => {
                     if ((fregs[ins.r1] as! u32) as! i32) <= ((fregs[ins.r2] as! u32) as! i32) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -148,7 +148,7 @@ fn run_ir_loop(
                 BrIfI32LeU => {
                     if (fregs[ins.r1] as! u32) <= (fregs[ins.r2] as! u32) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -156,7 +156,7 @@ fn run_ir_loop(
                 BrIfI32GeS => {
                     if ((fregs[ins.r1] as! u32) as! i32) >= ((fregs[ins.r2] as! u32) as! i32) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -164,7 +164,7 @@ fn run_ir_loop(
                 BrIfI32GeU => {
                     if (fregs[ins.r1] as! u32) >= (fregs[ins.r2] as! u32) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -173,7 +173,7 @@ fn run_ir_loop(
                     let imm_s: i32 = ins.r2 as! i8;
                     if ((fregs[ins.r1] as! u32) as! i32) == imm_s {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -182,7 +182,7 @@ fn run_ir_loop(
                     let imm_s: i32 = ins.r2 as! i8;
                     if ((fregs[ins.r1] as! u32) as! i32) != imm_s {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -191,7 +191,7 @@ fn run_ir_loop(
                     let imm_s: i32 = ins.r2 as! i8;
                     if ((fregs[ins.r1] as! u32) as! i32) < imm_s {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -200,7 +200,7 @@ fn run_ir_loop(
                     let imm_u: u32 = ins.r2;
                     if (fregs[ins.r1] as! u32) < imm_u {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -209,7 +209,7 @@ fn run_ir_loop(
                     let imm_s: i32 = ins.r2 as! i8;
                     if ((fregs[ins.r1] as! u32) as! i32) > imm_s {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -218,7 +218,7 @@ fn run_ir_loop(
                     let imm_u: u32 = ins.r2;
                     if (fregs[ins.r1] as! u32) > imm_u {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -227,7 +227,7 @@ fn run_ir_loop(
                     let imm_s: i32 = ins.r2 as! i8;
                     if ((fregs[ins.r1] as! u32) as! i32) <= imm_s {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -236,7 +236,7 @@ fn run_ir_loop(
                     let imm_u: u32 = ins.r2;
                     if (fregs[ins.r1] as! u32) <= imm_u {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -245,7 +245,7 @@ fn run_ir_loop(
                     let imm_s: i32 = ins.r2 as! i8;
                     if ((fregs[ins.r1] as! u32) as! i32) >= imm_s {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -254,7 +254,7 @@ fn run_ir_loop(
                     let imm_u: u32 = ins.r2;
                     if (fregs[ins.r1] as! u32) >= imm_u {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -262,7 +262,7 @@ fn run_ir_loop(
                 BrIfF64Lt => {
                     if binary::f64_of_bits(fregs[ins.r1]) < binary::f64_of_bits(fregs[ins.r2]) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -270,7 +270,7 @@ fn run_ir_loop(
                 BrIfF64Gt => {
                     if binary::f64_of_bits(fregs[ins.r1]) > binary::f64_of_bits(fregs[ins.r2]) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -278,7 +278,7 @@ fn run_ir_loop(
                 BrIfF64Le => {
                     if binary::f64_of_bits(fregs[ins.r1]) <= binary::f64_of_bits(fregs[ins.r2]) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -286,7 +286,7 @@ fn run_ir_loop(
                 BrIfF64Ge => {
                     if binary::f64_of_bits(fregs[ins.r1]) >= binary::f64_of_bits(fregs[ins.r2]) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -294,7 +294,7 @@ fn run_ir_loop(
                 BrIfNotF64Lt => {
                     if !(binary::f64_of_bits(fregs[ins.r1]) < binary::f64_of_bits(fregs[ins.r2])) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -302,7 +302,7 @@ fn run_ir_loop(
                 BrIfNotF64Gt => {
                     if !(binary::f64_of_bits(fregs[ins.r1]) > binary::f64_of_bits(fregs[ins.r2])) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -310,7 +310,7 @@ fn run_ir_loop(
                 BrIfNotF64Le => {
                     if !(binary::f64_of_bits(fregs[ins.r1]) <= binary::f64_of_bits(fregs[ins.r2])) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -318,7 +318,7 @@ fn run_ir_loop(
                 BrIfNotF64Ge => {
                     if !(binary::f64_of_bits(fregs[ins.r1]) >= binary::f64_of_bits(fregs[ins.r2])) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -326,7 +326,7 @@ fn run_ir_loop(
                 BrIfF64LtConst => {
                     if binary::f64_of_bits(fregs[ins.r1]) < binary::f64_of_bits(c256[ins.r2]) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -334,7 +334,7 @@ fn run_ir_loop(
                 BrIfF64GtConst => {
                     if binary::f64_of_bits(fregs[ins.r1]) > binary::f64_of_bits(c256[ins.r2]) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -342,7 +342,7 @@ fn run_ir_loop(
                 BrIfF64LeConst => {
                     if binary::f64_of_bits(fregs[ins.r1]) <= binary::f64_of_bits(c256[ins.r2]) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -350,7 +350,7 @@ fn run_ir_loop(
                 BrIfF64GeConst => {
                     if binary::f64_of_bits(fregs[ins.r1]) >= binary::f64_of_bits(c256[ins.r2]) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -358,7 +358,7 @@ fn run_ir_loop(
                 BrIfNotF64LtConst => {
                     if !(binary::f64_of_bits(fregs[ins.r1]) < binary::f64_of_bits(c256[ins.r2])) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -366,7 +366,7 @@ fn run_ir_loop(
                 BrIfNotF64GtConst => {
                     if !(binary::f64_of_bits(fregs[ins.r1]) > binary::f64_of_bits(c256[ins.r2])) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -374,7 +374,7 @@ fn run_ir_loop(
                 BrIfNotF64LeConst => {
                     if !(binary::f64_of_bits(fregs[ins.r1]) <= binary::f64_of_bits(c256[ins.r2])) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -382,7 +382,7 @@ fn run_ir_loop(
                 BrIfNotF64GeConst => {
                     if !(binary::f64_of_bits(fregs[ins.r1]) >= binary::f64_of_bits(c256[ins.r2])) {
                         let c: u64 = ins.r0;
-                        if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -391,7 +391,7 @@ fn run_ir_loop(
                     let nv = (fregs[ins.r0] as! u32) + (fregs[ins.r1] as! u32);
                     fregs[ins.r0] = nv;
                     if (nv as! i32) <= ((fregs[ins.r2] as! u32) as! i32) {
-                        if lfuel < 4 { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < 4 { pc = ins.imm; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= 4;
                         lpc = ins.imm;
                     }
@@ -400,7 +400,7 @@ fn run_ir_loop(
                     let nv = (fregs[ins.r0] as! u32) + (fregs[ins.r1] as! u32);
                     fregs[ins.r0] = nv;
                     if (nv as! i32) < ((fregs[ins.r2] as! u32) as! i32) {
-                        if lfuel < 4 { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < 4 { pc = ins.imm; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= 4;
                         lpc = ins.imm;
                     }
@@ -409,7 +409,7 @@ fn run_ir_loop(
                     let nv = (fregs[ins.r0] as! u32) + (fregs[ins.r1] as! u32);
                     fregs[ins.r0] = nv;
                     if nv <= (fregs[ins.r2] as! u32) {
-                        if lfuel < 4 { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < 4 { pc = ins.imm; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= 4;
                         lpc = ins.imm;
                     }
@@ -418,7 +418,7 @@ fn run_ir_loop(
                     let nv = (fregs[ins.r0] as! u32) + (fregs[ins.r1] as! u32);
                     fregs[ins.r0] = nv;
                     if nv < (fregs[ins.r2] as! u32) {
-                        if lfuel < 4 { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < 4 { pc = ins.imm; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= 4;
                         lpc = ins.imm;
                     }
@@ -427,7 +427,7 @@ fn run_ir_loop(
                     let nv = (fregs[ins.r0] as! u32) + (fregs[ins.r1] as! u32);
                     fregs[ins.r0] = nv;
                     if nv != (fregs[ins.r2] as! u32) {
-                        if lfuel < 4 { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < 4 { pc = ins.imm; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= 4;
                         lpc = ins.imm;
                     }
@@ -437,7 +437,7 @@ fn run_ir_loop(
                     fregs[ins.r0] = nv;
                     if (nv as! i32) < ((fregs[ins.r1] as! u32) as! i32) {
                         let c: u64 = ins.r2;
-                        if lfuel < c { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = ins.imm; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -447,7 +447,7 @@ fn run_ir_loop(
                     fregs[ins.r0] = nv;
                     if (nv as! i32) <= ((fregs[ins.r1] as! u32) as! i32) {
                         let c: u64 = ins.r2;
-                        if lfuel < c { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = ins.imm; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -457,7 +457,7 @@ fn run_ir_loop(
                     fregs[ins.r0] = nv;
                     if nv < (fregs[ins.r1] as! u32) {
                         let c: u64 = ins.r2;
-                        if lfuel < c { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = ins.imm; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -467,7 +467,7 @@ fn run_ir_loop(
                     fregs[ins.r0] = nv;
                     if nv <= (fregs[ins.r1] as! u32) {
                         let c: u64 = ins.r2;
-                        if lfuel < c { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = ins.imm; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -477,7 +477,7 @@ fn run_ir_loop(
                     fregs[ins.r0] = nv;
                     if nv != (fregs[ins.r1] as! u32) {
                         let c: u64 = ins.r2;
-                        if lfuel < c { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = ins.imm; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -487,7 +487,7 @@ fn run_ir_loop(
                     let nv = (fregs[ins.r0] as! u32) + step;
                     fregs[ins.r0] = nv;
                     if nv != (fregs[ins.r1] as! u32) {
-                        if lfuel < 4 { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < 4 { pc = ins.imm; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= 4;
                         lpc = ins.imm;
                     }
@@ -497,7 +497,7 @@ fn run_ir_loop(
                     fregs[ins.r0] = nv;
                     if nv != 0 {
                         let c: u64 = ins.r1;
-                        if lfuel < c { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = ins.imm; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
                         lpc = ins.imm;
                     }
@@ -506,14 +506,14 @@ fn run_ir_loop(
                     if (binary::f64_of_bits(fregs[ins.r0]) + binary::f64_of_bits(fregs[ins.r1]))
                         > binary::f64_of_bits(c256[ins.r2])
                     {
-                        if lfuel < 2 { pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < 2 { pc = lpc - 1; fp = cur_fp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= 2;
                         lpc = ins.imm;
                     }
                 },
                 BrTable => {
                     let c: u64 = ins.r0;
-                    if lfuel < c { pc = lpc; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
+                    if lfuel < c { pc = lpc - 1; fp = lfp; csp = lcsp; fuel = 0; return TrapCode.OutOfFuel, RUN_TRAP; }
                     lfuel -= c;
                     let desc = br_tables[ins.imm];
                     let idx = fregs[ins.r1] as! u32;
@@ -528,7 +528,7 @@ fn run_ir_loop(
                 CallInternal => {
                     let c: u64 = ins.r1;
                     if lfuel < c {
-                        pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0;
+                        pc = lpc - 1; fp = cur_fp; csp = lcsp; fuel = 0;
                         return TrapCode.OutOfFuel, RUN_TRAP;
                     }
                     lfuel -= c;
@@ -571,7 +571,7 @@ fn run_ir_loop(
                 Ret0 => {
                     let c: u64 = ins.r2;
                     if lfuel < c {
-                        pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0;
+                        pc = lpc - 1; fp = cur_fp; csp = lcsp; fuel = 0;
                         return TrapCode.OutOfFuel, RUN_TRAP;
                     }
                     lfuel -= c;
@@ -592,7 +592,7 @@ fn run_ir_loop(
                 Ret1 => {
                     let c: u64 = ins.r2;
                     if lfuel < c {
-                        pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0;
+                        pc = lpc - 1; fp = cur_fp; csp = lcsp; fuel = 0;
                         return TrapCode.OutOfFuel, RUN_TRAP;
                     }
                     lfuel -= c;
@@ -622,7 +622,7 @@ fn run_ir_loop(
                 RetI32Add => {
                     let c: u64 = ins.r2;
                     if lfuel < c {
-                        pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0;
+                        pc = lpc - 1; fp = cur_fp; csp = lcsp; fuel = 0;
                         return TrapCode.OutOfFuel, RUN_TRAP;
                     }
                     lfuel -= c;
@@ -652,7 +652,7 @@ fn run_ir_loop(
                 RetN => {
                     let c: u64 = ins.r2;
                     if lfuel < c {
-                        pc = lpc; fp = cur_fp; csp = lcsp; fuel = 0;
+                        pc = lpc - 1; fp = cur_fp; csp = lcsp; fuel = 0;
                         return TrapCode.OutOfFuel, RUN_TRAP;
                     }
                     lfuel -= c;
@@ -1213,221 +1213,534 @@ fn run_ir_loop(
     return TrapCode.None, RUN_DONE;
 }
 
-// Executes a validated Wasm function whose arguments are already placed in `inst.regs[0..param_count-1]`.
-// Places return values in `inst.regs[0..result_count-1]` (and `inst.v128_hi` if v128).
-fn execute_ir_entry(inst: Instance&, mod: const Module&, raw_func_idx: u32) -> TrapCode {
+// Prepares a resumable Sans-IO execution cursor for `raw_func_idx`.
+// Arguments must already be placed in `inst.regs[base_fp .. base_fp + param_count - 1]`.
+// Passing `base_fp > 0` / `base_csp > 0` enables re-entrant `Wasm -> Host -> Wasm` calls on the same `Instance`.
+fn begin_call(
+    inst:           Instance&,
+    mod:            const Module&,
+    raw_func_idx:   u32,
+    exec:           ExecState&,
+    base_fp:        i64  = 0,
+    base_csp:       i64  = 0,
+    intercept_grow: bool = false,
+) -> TrapCode {
     if raw_func_idx < mod.import_func_count {
-        return dispatch_import_regs(inst, mod, raw_func_idx, 0);
+        guard raw_func_idx < mod.import_funcs.len else { return TrapCode.InvalidFunctionIndex; }
+        let tr_cap = ensure_reg_capacity(inst, mod, base_fp + 16, base_fp);
+        guard tr_cap == TrapCode.None else { return tr_cap; }
+        exec = ExecState {
+            base_fp:         base_fp,
+            base_csp:        base_csp,
+            fuel:            inst.fuel_remaining,
+            fuel_on:         inst.fuel_enabled,
+            intercept_grow:  intercept_grow,
+            pending_import:  true,
+            pending_imp_idx: raw_func_idx,
+            active:          true,
+            ..
+        };
+        return TrapCode.None;
     }
     let internal_idx: i64 = raw_func_idx - mod.import_func_count;
-    guard internal_idx >= 0 && internal_idx < mod.funcs.len else {
-        return TrapCode.InvalidFunctionIndex;
-    }
+    guard internal_idx >= 0 && internal_idx < mod.funcs.len else { return TrapCode.InvalidFunctionIndex; }
     let entry_fn = mod.funcs[internal_idx];
-    let tr_cap = ensure_reg_capacity(inst, mod, entry_fn.frame_slots, 0);
+    let fs_i: i64 = entry_fn.frame_slots;
+    let tr_cap = ensure_reg_capacity(inst, mod, base_fp + fs_i, base_fp);
     guard tr_cap == TrapCode.None else { return tr_cap; }
-    if inst.fast_frames.len < inst.limits.max_call_depth {
-        inst.fast_frames.resize(inst.limits.max_call_depth, FastCallFrame { .. });
+    let need_frames = base_csp + inst.limits.max_call_depth;
+    if inst.fast_frames.len < need_frames {
+        inst.fast_frames.resize(need_frames, FastCallFrame { .. });
     }
 
-    if entry_fn.non_param_locals > 0 {
+    if entry_fn.ext_locals {
+        init_ext_frame_for_fn(inst, mod, entry_fn, base_fp);
+    } else if entry_fn.non_param_locals > 0 {
         if entry_fn.has_ref_locals {
-            init_ref_locals_for_fn(inst, mod, entry_fn, 0);
+            init_ref_locals_for_fn(inst, mod, entry_fn, base_fp);
         } else {
             let lb: i64 = entry_fn.param_count;
             let lc: i64 = entry_fn.non_param_locals;
-            for i in lc {
-                inst.regs[lb + i] = 0;
+            guard base_fp >= 0 && base_fp <= inst.regs.len - MAX_FRAME_SLOTS && lb + lc <= MAX_FRAME_SLOTS else {
+                return TrapCode.ValueStackExhausted;
             }
+            let fregs = inst.regs[base_fp..base_fp + MAX_FRAME_SLOTS];
+            for idx in lb..lb + lc { fregs[idx] = 0; }
         }
     }
 
-    var pc:   i64 = entry_fn.ir_start;
-    var fp:   i64 = 0;
-    var csp:  i64 = 0;
-    var fuel: u64 = inst.fuel_remaining;
-    let fuel_on = inst.fuel_enabled;
+    exec = ExecState {
+        pc:             entry_fn.ir_start,
+        fp:             0,
+        csp:            0,
+        base_fp:        base_fp,
+        base_csp:       base_csp,
+        fuel:           inst.fuel_remaining,
+        fuel_on:        inst.fuel_enabled,
+        intercept_grow: intercept_grow,
+        active:         true,
+        ..
+    };
+    return TrapCode.None;
+}
+
+// Advances a Sans-IO execution cursor until completion, trap, host import call, fuel yield,
+// or (when `exec.intercept_grow` is enabled) a `memory.grow` request.
+fn step(inst: Instance&, mod: const Module&, exec: ExecState&) -> StepEvent {
+    guard exec.active else { return StepEvent { kind: StepKind.Done, .. }; }
+    if exec.pending_import {
+        exec.pending_import = false;
+        exec.active = false;
+        return StepEvent {
+            kind:       StepKind.HostCall,
+            import_idx: exec.pending_imp_idx,
+            args_base:  exec.base_fp,
+            ..
+        };
+    }
 
     let zero_consts = default<u64[256]>();
     let consts_slice: const u64[:] = if mod.const64.len >= 256 { mod.const64[..] } else { zero_consts[..] };
 
     while true {
+        guard exec.base_fp >= 0 && exec.base_fp <= inst.regs.len else {
+            exec.active = false;
+            return StepEvent { kind: StepKind.Trap, trap: TrapCode.ValueStackExhausted, .. };
+        }
+        guard exec.base_csp >= 0 && exec.base_csp <= inst.fast_frames.len else {
+            exec.active = false;
+            return StepEvent { kind: StepKind.Trap, trap: TrapCode.CallStackExhausted, .. };
+        }
         let trap, status = run_ir_loop(
             mod.ir[..], consts_slice, mod.funcs[..], mod.br_tables[..], mod.br_targets[..],
-            inst.regs[..], inst.fast_frames[..], inst.globals[..],
+            inst.regs[exec.base_fp..], inst.fast_frames[exec.base_csp..], inst.globals[..],
             inst.mem.bytes[..],
-            pc, fp, csp, fuel, fuel_on,
+            exec.pc, exec.fp, exec.csp, exec.fuel, exec.fuel_on,
         );
-        inst.fuel_remaining = fuel;
-        if status == RUN_DONE { return TrapCode.None; }
-        if status == RUN_TRAP { return trap; }
+        inst.fuel_remaining = exec.fuel;
+        if status == RUN_DONE {
+            exec.active = false;
+            return StepEvent { kind: StepKind.Done, .. };
+        }
+        if status == RUN_TRAP {
+            if trap == TrapCode.OutOfFuel {
+                return StepEvent { kind: StepKind.OutOfFuel, trap: TrapCode.OutOfFuel, .. };
+            }
+            exec.active = false;
+            return StepEvent { kind: StepKind.Trap, trap: trap, .. };
+        }
 
+        let abs_fp = exec.base_fp + exec.fp;
         if status == RUN_GROW_REGS {
-            guard pc >= 0 && pc < mod.ir.len else { return TrapCode.InvalidCodeBody; }
-            let call_ins = mod.ir[pc];
-            guard call_ins.imm < mod.funcs.len else { return TrapCode.InvalidFunctionIndex; }
+            guard exec.pc >= 0 && exec.pc < mod.ir.len else {
+                exec.active = false;
+                return StepEvent { kind: StepKind.Trap, trap: TrapCode.InvalidCodeBody, .. };
+            }
+            let call_ins = mod.ir[exec.pc];
+            guard call_ins.imm < mod.funcs.len else {
+                exec.active = false;
+                return StepEvent { kind: StepKind.Trap, trap: TrapCode.InvalidFunctionIndex, .. };
+            }
             let callee = mod.funcs[call_ins.imm];
             let r0_i: i64 = call_ins.r0;
-            let new_fp = fp + r0_i;
+            let new_abs_fp = abs_fp + r0_i;
             let fs_i: i64 = callee.frame_slots;
-            let tr_g = ensure_reg_capacity(inst, mod, new_fp + fs_i, new_fp);
-            guard tr_g == TrapCode.None else { return tr_g; }
+            let tr_g = ensure_reg_capacity(inst, mod, new_abs_fp + fs_i, new_abs_fp);
+            guard tr_g == TrapCode.None else {
+                exec.active = false;
+                return StepEvent { kind: StepKind.Trap, trap: tr_g, .. };
+            }
             continue;
         }
         if status == RUN_INIT_REF_LOCALS {
-            guard csp > 0 && csp <= inst.fast_frames.len else { return TrapCode.CallStackExhausted; }
-            let rpc: i64 = inst.fast_frames[csp - 1].return_pc;
-            guard rpc > 0 && rpc <= mod.ir.len else { return TrapCode.InvalidCodeBody; }
+            let abs_csp = exec.base_csp + exec.csp;
+            guard exec.csp > 0 && abs_csp <= inst.fast_frames.len else {
+                exec.active = false;
+                return StepEvent { kind: StepKind.Trap, trap: TrapCode.CallStackExhausted, .. };
+            }
+            let rpc: i64 = inst.fast_frames[abs_csp - 1].return_pc;
+            guard rpc > 0 && rpc <= mod.ir.len else {
+                exec.active = false;
+                return StepEvent { kind: StepKind.Trap, trap: TrapCode.InvalidCodeBody, .. };
+            }
             let cidx = mod.ir[rpc - 1].imm;
-            guard cidx < mod.funcs.len else { return TrapCode.InvalidFunctionIndex; }
-            let callee = mod.funcs[cidx];
-            init_ref_locals_for_fn(inst, mod, callee, fp);
+            guard cidx < mod.funcs.len else {
+                exec.active = false;
+                return StepEvent { kind: StepKind.Trap, trap: TrapCode.InvalidFunctionIndex, .. };
+            }
+            init_ref_locals_for_fn(inst, mod, mod.funcs[cidx], abs_fp);
             continue;
         }
 
-        // RUN_COLD: execute cold instruction at `pc` and advance `pc`
-        guard pc >= 0 && pc < mod.ir.len else { return TrapCode.InvalidCodeBody; }
-        let ins = mod.ir[pc];
-        pc += 1;
+        // RUN_COLD: execute cold instruction at `exec.pc` and advance `exec.pc`
+        guard exec.pc >= 0 && exec.pc < mod.ir.len else {
+            exec.active = false;
+            return StepEvent { kind: StepKind.Trap, trap: TrapCode.InvalidCodeBody, .. };
+        }
+        let ins = mod.ir[exec.pc];
+        exec.pc += 1;
         let r0_i: i64 = ins.r0;
 
         match ins.op {
             MovV128 => {
-                guard fp >= 0 && fp <= inst.regs.len - MAX_FRAME_SLOTS && fp <= inst.v128_hi.len - MAX_FRAME_SLOTS else {
-                    return TrapCode.ValueStackExhausted;
+                guard abs_fp >= 0 && abs_fp <= inst.regs.len - MAX_FRAME_SLOTS
+                    && abs_fp <= inst.v128_hi.len - MAX_FRAME_SLOTS
+                else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: TrapCode.ValueStackExhausted, .. };
                 }
-                let fregs = inst.regs[fp..fp + MAX_FRAME_SLOTS];
-                let fhi = inst.v128_hi[fp..fp + MAX_FRAME_SLOTS];
+                let fregs = inst.regs[abs_fp..abs_fp + MAX_FRAME_SLOTS];
+                let fhi = inst.v128_hi[abs_fp..abs_fp + MAX_FRAME_SLOTS];
                 fregs[ins.r0] = fregs[ins.r1];
                 fhi[ins.r0] = fhi[ins.r1];
             },
             CallImport => {
-                if !charge_fuel(fuel, ins.r1, fuel_on) {
+                if !charge_fuel(exec.fuel, ins.r1, exec.fuel_on) {
+                    exec.pc -= 1;
                     inst.fuel_remaining = 0;
-                    return TrapCode.OutOfFuel;
+                    return StepEvent { kind: StepKind.OutOfFuel, trap: TrapCode.OutOfFuel, .. };
                 }
-                inst.fuel_remaining = fuel;
-                let tr_i = dispatch_import_regs(inst, mod, ins.imm, fp + r0_i);
-                guard tr_i == TrapCode.None else { return tr_i; }
+                inst.fuel_remaining = exec.fuel;
+                return StepEvent {
+                    kind:       StepKind.HostCall,
+                    import_idx: ins.imm,
+                    args_base:  abs_fp + r0_i,
+                    ..
+                };
             },
             CallIndirect => {
-                if !charge_fuel(fuel, ins.r2, fuel_on) {
+                if !charge_fuel(exec.fuel, ins.r2, exec.fuel_on) {
+                    exec.pc -= 1;
                     inst.fuel_remaining = 0;
-                    return TrapCode.OutOfFuel;
+                    return StepEvent { kind: StepKind.OutOfFuel, trap: TrapCode.OutOfFuel, .. };
                 }
-                guard fp >= 0 && fp <= inst.regs.len - MAX_FRAME_SLOTS else { return TrapCode.ValueStackExhausted; }
-                let elem_idx = inst.regs[fp..fp + MAX_FRAME_SLOTS][ins.r1] as! u32;
-                let target_func, t_get = table_get(inst.tbl, elem_idx);
-                guard t_get == TrapCode.None else { return t_get; }
-                guard ins.imm < mod.types.len else { return TrapCode.InvalidTypeIndex; }
-                let expected_type = mod.types[ins.imm];
+                guard abs_fp >= 0 && abs_fp <= inst.regs.len - MAX_FRAME_SLOTS else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: TrapCode.ValueStackExhausted, .. };
+                }
+                let tbl_idx = ins.imm >> 24;
+                let type_idx = ins.imm & 0x00FFFFFF;
+                let elem_idx = inst.regs[abs_fp..abs_fp + MAX_FRAME_SLOTS][ins.r1] as! u32;
+                let target_func, t_get = inst_table_get(inst, tbl_idx, elem_idx);
+                guard t_get == TrapCode.None else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: t_get, .. };
+                }
+                guard type_idx < mod.types.len else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: TrapCode.InvalidTypeIndex, .. };
+                }
+                let expected_type = mod.types[type_idx];
                 let actual_tidx = if target_func < mod.import_func_count {
-                    guard target_func < mod.import_funcs.len else { return TrapCode.InvalidFunctionIndex; }
+                    guard target_func < mod.import_funcs.len else {
+                        exec.active = false;
+                        return StepEvent { kind: StepKind.Trap, trap: TrapCode.InvalidFunctionIndex, .. };
+                    }
                     mod.import_funcs[target_func].type_idx
                 } else {
                     let fidx = target_func - mod.import_func_count;
-                    guard fidx < mod.funcs.len else { return TrapCode.InvalidFunctionIndex; }
+                    guard fidx < mod.funcs.len else {
+                        exec.active = false;
+                        return StepEvent { kind: StepKind.Trap, trap: TrapCode.InvalidFunctionIndex, .. };
+                    }
                     mod.funcs[fidx].type_idx
                 };
-                guard actual_tidx < mod.types.len else { return TrapCode.InvalidTypeIndex; }
+                guard actual_tidx < mod.types.len else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: TrapCode.InvalidTypeIndex, .. };
+                }
                 let actual_type = mod.types[actual_tidx];
                 guard func_type_equals(mod.type_vals[..], expected_type, actual_type) else {
-                    return TrapCode.IndirectCallTypeMismatch;
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: TrapCode.IndirectCallTypeMismatch, .. };
                 }
-                let new_fp = fp + r0_i;
                 if target_func < mod.import_func_count {
-                    inst.fuel_remaining = fuel;
-                    let tr_i = dispatch_import_regs(inst, mod, target_func, new_fp);
-                    guard tr_i == TrapCode.None else { return tr_i; }
-                } else {
-                    guard csp >= 0 && csp < inst.fast_frames.len else { return TrapCode.CallStackExhausted; }
-                    let fidx = target_func - mod.import_func_count;
-                    guard fidx < mod.funcs.len else { return TrapCode.InvalidFunctionIndex; }
-                    let callee = mod.funcs[fidx];
-                    let fs_i: i64 = callee.frame_slots;
-                    let tr_c = ensure_reg_capacity(inst, mod, new_fp + fs_i, new_fp);
-                    guard tr_c == TrapCode.None else { return tr_c; }
-                    inst.fast_frames[csp] = FastCallFrame {
-                        return_pc: pc as! u32, prev_fp: fp as! u32, ret_slot: ins.r0,
+                    inst.fuel_remaining = exec.fuel;
+                    return StepEvent {
+                        kind:       StepKind.HostCall,
+                        import_idx: target_func,
+                        args_base:  abs_fp + r0_i,
+                        ..
                     };
-                    csp += 1;
-                    fp = new_fp;
-                    pc = callee.ir_start;
-                    if callee.non_param_locals > 0 {
-                        if callee.has_ref_locals {
-                            init_ref_locals_for_fn(inst, mod, callee, fp);
-                        } else {
-                            let l_base: i64 = callee.param_count;
-                            let l_end = l_base + callee.non_param_locals;
-                            if fp >= 0 && fp <= inst.regs.len - MAX_FRAME_SLOTS && l_base >= 0 && l_end <= MAX_FRAME_SLOTS {
-                                let cfregs = inst.regs[fp..fp + MAX_FRAME_SLOTS];
-                                for idx in l_base..l_end { cfregs[idx] = 0; }
-                            }
+                }
+                let caller_slots = find_fn_frame_slots(mod, exec.pc - 1);
+                let shift = if caller_slots > MAX_FRAME_SLOTS { caller_slots } else { r0_i };
+                let new_rel_fp = exec.fp + shift;
+                let new_abs_fp = abs_fp + shift;
+                let abs_csp = exec.base_csp + exec.csp;
+                guard abs_csp >= 0 && abs_csp < inst.fast_frames.len else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: TrapCode.CallStackExhausted, .. };
+                }
+                let fidx = target_func - mod.import_func_count;
+                guard fidx < mod.funcs.len else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: TrapCode.InvalidFunctionIndex, .. };
+                }
+                let callee = mod.funcs[fidx];
+                let fs_i: i64 = callee.frame_slots;
+                let tr_c = ensure_reg_capacity(inst, mod, new_abs_fp + fs_i, new_abs_fp);
+                guard tr_c == TrapCode.None else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: tr_c, .. };
+                }
+                if shift != r0_i {
+                    let pc_i: i64 = callee.param_count;
+                    for j in pc_i {
+                        inst.regs[new_abs_fp + j] = inst.regs[abs_fp + r0_i + j];
+                        if mod.uses_v128 && new_abs_fp + j < inst.v128_hi.len && abs_fp + r0_i + j < inst.v128_hi.len {
+                            inst.v128_hi[new_abs_fp + j] = inst.v128_hi[abs_fp + r0_i + j];
+                        }
+                    }
+                }
+                inst.fast_frames[abs_csp] = FastCallFrame {
+                    return_pc: exec.pc as! u32, prev_fp: exec.fp as! u32, ret_slot: ins.r0,
+                };
+                exec.csp += 1;
+                exec.fp = new_rel_fp;
+                exec.pc = callee.ir_start;
+                if callee.ext_locals {
+                    init_ext_frame_for_fn(inst, mod, callee, new_abs_fp);
+                } else if callee.non_param_locals > 0 {
+                    if callee.has_ref_locals {
+                        init_ref_locals_for_fn(inst, mod, callee, new_abs_fp);
+                    } else {
+                        let l_base: i64 = callee.param_count;
+                        let l_end = l_base + callee.non_param_locals;
+                        if new_abs_fp >= 0 && new_abs_fp <= inst.regs.len - MAX_FRAME_SLOTS
+                            && l_base >= 0 && l_end <= MAX_FRAME_SLOTS
+                        {
+                            let cfregs = inst.regs[new_abs_fp..new_abs_fp + MAX_FRAME_SLOTS];
+                            for idx in l_base..l_end { cfregs[idx] = 0; }
                         }
                     }
                 }
             },
+            CallExt => {
+                if !charge_fuel(exec.fuel, ins.r1, exec.fuel_on) {
+                    exec.pc -= 1;
+                    inst.fuel_remaining = 0;
+                    return StepEvent { kind: StepKind.OutOfFuel, trap: TrapCode.OutOfFuel, .. };
+                }
+                guard ins.imm < mod.funcs.len else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: TrapCode.InvalidFunctionIndex, .. };
+                }
+                let callee = mod.funcs[ins.imm];
+                let caller_slots = find_fn_frame_slots(mod, exec.pc - 1);
+                let shift = if caller_slots > MAX_FRAME_SLOTS { caller_slots } else { r0_i };
+                let new_rel_fp = exec.fp + shift;
+                let new_abs_fp = abs_fp + shift;
+                let abs_csp = exec.base_csp + exec.csp;
+                guard abs_csp >= 0 && abs_csp < inst.fast_frames.len else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: TrapCode.CallStackExhausted, .. };
+                }
+                let fs_i: i64 = callee.frame_slots;
+                let tr_c = ensure_reg_capacity(inst, mod, new_abs_fp + fs_i, new_abs_fp);
+                guard tr_c == TrapCode.None else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: tr_c, .. };
+                }
+                if shift != r0_i {
+                    let pc_i: i64 = callee.param_count;
+                    for j in pc_i {
+                        inst.regs[new_abs_fp + j] = inst.regs[abs_fp + r0_i + j];
+                        if mod.uses_v128 && new_abs_fp + j < inst.v128_hi.len && abs_fp + r0_i + j < inst.v128_hi.len {
+                            inst.v128_hi[new_abs_fp + j] = inst.v128_hi[abs_fp + r0_i + j];
+                        }
+                    }
+                }
+                inst.fast_frames[abs_csp] = FastCallFrame {
+                    return_pc: exec.pc as! u32, prev_fp: exec.fp as! u32, ret_slot: ins.r0,
+                };
+                exec.csp += 1;
+                exec.fp = new_rel_fp;
+                exec.pc = callee.ir_start;
+                if callee.ext_locals {
+                    init_ext_frame_for_fn(inst, mod, callee, new_abs_fp);
+                } else if callee.non_param_locals > 0 {
+                    if callee.has_ref_locals {
+                        init_ref_locals_for_fn(inst, mod, callee, new_abs_fp);
+                    } else {
+                        let l_base: i64 = callee.param_count;
+                        let l_end = l_base + callee.non_param_locals;
+                        if new_abs_fp >= 0 && new_abs_fp <= inst.regs.len - MAX_FRAME_SLOTS
+                            && l_base >= 0 && l_end <= MAX_FRAME_SLOTS
+                        {
+                            let cfregs = inst.regs[new_abs_fp..new_abs_fp + MAX_FRAME_SLOTS];
+                            for idx in l_base..l_end { cfregs[idx] = 0; }
+                        }
+                    }
+                }
+            },
+            LocalGetExt => {
+                let slot = abs_fp + ins.imm;
+                guard abs_fp >= 0 && abs_fp + r0_i < inst.regs.len && slot >= 0 && slot < inst.regs.len else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: TrapCode.ValueStackExhausted, .. };
+                }
+                inst.regs[abs_fp + r0_i] = inst.regs[slot];
+                if mod.uses_v128 && abs_fp + r0_i < inst.v128_hi.len && slot < inst.v128_hi.len {
+                    inst.v128_hi[abs_fp + r0_i] = inst.v128_hi[slot];
+                }
+            },
+            LocalSetExt => {
+                let r1_i: i64 = ins.r1;
+                let slot = abs_fp + ins.imm;
+                guard abs_fp >= 0 && abs_fp + r1_i < inst.regs.len && slot >= 0 && slot < inst.regs.len else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: TrapCode.ValueStackExhausted, .. };
+                }
+                inst.regs[slot] = inst.regs[abs_fp + r1_i];
+                if mod.uses_v128 && abs_fp + r1_i < inst.v128_hi.len && slot < inst.v128_hi.len {
+                    inst.v128_hi[slot] = inst.v128_hi[abs_fp + r1_i];
+                }
+            },
             MemoryGrow => {
-                guard fp >= 0 && fp <= inst.regs.len - MAX_FRAME_SLOTS else { return TrapCode.ValueStackExhausted; }
-                let fregs = inst.regs[fp..fp + MAX_FRAME_SLOTS];
+                guard abs_fp >= 0 && abs_fp <= inst.regs.len - MAX_FRAME_SLOTS else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: TrapCode.ValueStackExhausted, .. };
+                }
+                let fregs = inst.regs[abs_fp..abs_fp + MAX_FRAME_SLOTS];
                 let delta = fregs[ins.r1] as! u32;
+                if exec.intercept_grow {
+                    return StepEvent {
+                        kind:       StepKind.MemoryGrow,
+                        grow_delta: delta,
+                        grow_dst:   abs_fp + r0_i,
+                        ..
+                    };
+                }
                 let prev = memory_grow(inst.mem, delta);
                 fregs[ins.r0] = prev as! u32;
             },
             TableGet => {
-                guard fp >= 0 && fp <= inst.regs.len - MAX_FRAME_SLOTS else { return TrapCode.ValueStackExhausted; }
-                let fregs = inst.regs[fp..fp + MAX_FRAME_SLOTS];
-                let raw_ref, t_g = table_get_raw(inst.tbl, fregs[ins.r1] as! u32);
-                guard t_g == TrapCode.None else { return t_g; }
+                guard abs_fp >= 0 && abs_fp <= inst.regs.len - MAX_FRAME_SLOTS else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: TrapCode.ValueStackExhausted, .. };
+                }
+                let fregs = inst.regs[abs_fp..abs_fp + MAX_FRAME_SLOTS];
+                let raw_ref, t_g = inst_table_get_raw(inst, ins.imm, fregs[ins.r1] as! u32);
+                guard t_g == TrapCode.None else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: t_g, .. };
+                }
                 fregs[ins.r0] = raw_ref;
             },
             TableSet => {
-                guard fp >= 0 && fp <= inst.regs.len - MAX_FRAME_SLOTS else { return TrapCode.ValueStackExhausted; }
-                let fregs = inst.regs[fp..fp + MAX_FRAME_SLOTS];
-                let t_s = table_set(inst.tbl, fregs[ins.r1] as! u32, fregs[ins.r2] as! u32);
-                guard t_s == TrapCode.None else { return t_s; }
+                guard abs_fp >= 0 && abs_fp <= inst.regs.len - MAX_FRAME_SLOTS else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: TrapCode.ValueStackExhausted, .. };
+                }
+                let fregs = inst.regs[abs_fp..abs_fp + MAX_FRAME_SLOTS];
+                let t_s = inst_table_set(inst, ins.imm, fregs[ins.r1] as! u32, fregs[ins.r2] as! u32);
+                guard t_s == TrapCode.None else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: t_s, .. };
+                }
             },
             F32Unary => {
-                let tr_f = exec_cold_float(inst.regs[..], fp, ins);
-                guard tr_f == TrapCode.None else { return tr_f; }
+                let tr_f = exec_cold_float(inst.regs[..], abs_fp, ins);
+                guard tr_f == TrapCode.None else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: tr_f, .. };
+                }
             },
             F32MinMax => {
-                let tr_f = exec_cold_float(inst.regs[..], fp, ins);
-                guard tr_f == TrapCode.None else { return tr_f; }
+                let tr_f = exec_cold_float(inst.regs[..], abs_fp, ins);
+                guard tr_f == TrapCode.None else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: tr_f, .. };
+                }
             },
             F64Unary => {
-                let tr_f = exec_cold_float(inst.regs[..], fp, ins);
-                guard tr_f == TrapCode.None else { return tr_f; }
+                let tr_f = exec_cold_float(inst.regs[..], abs_fp, ins);
+                guard tr_f == TrapCode.None else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: tr_f, .. };
+                }
             },
             F64MinMax => {
-                let tr_f = exec_cold_float(inst.regs[..], fp, ins);
-                guard tr_f == TrapCode.None else { return tr_f; }
+                let tr_f = exec_cold_float(inst.regs[..], abs_fp, ins);
+                guard tr_f == TrapCode.None else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: tr_f, .. };
+                }
             },
             ConvCold => {
-                let tr_c = exec_cold_conv(inst.regs[..], fp, ins);
-                guard tr_c == TrapCode.None else { return tr_c; }
+                let tr_c = exec_cold_conv(inst.regs[..], abs_fp, ins);
+                guard tr_c == TrapCode.None else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: tr_c, .. };
+                }
             },
             BulkOp => {
-                let tr_b = exec_cold_bulk(inst, mod, fp, ins);
-                guard tr_b == TrapCode.None else { return tr_b; }
+                let tr_b = exec_cold_bulk(inst, mod, abs_fp, ins);
+                guard tr_b == TrapCode.None else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: tr_b, .. };
+                }
             },
             V128Load => {
-                let tr_s = exec_cold_simd(inst, mod, fp, ins);
-                guard tr_s == TrapCode.None else { return tr_s; }
+                let tr_s = exec_cold_simd(inst, mod, abs_fp, ins);
+                guard tr_s == TrapCode.None else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: tr_s, .. };
+                }
             },
             V128Store => {
-                let tr_s = exec_cold_simd(inst, mod, fp, ins);
-                guard tr_s == TrapCode.None else { return tr_s; }
+                let tr_s = exec_cold_simd(inst, mod, abs_fp, ins);
+                guard tr_s == TrapCode.None else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: tr_s, .. };
+                }
             },
             V128Const => {
-                let tr_s = exec_cold_simd(inst, mod, fp, ins);
-                guard tr_s == TrapCode.None else { return tr_s; }
+                let tr_s = exec_cold_simd(inst, mod, abs_fp, ins);
+                guard tr_s == TrapCode.None else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: tr_s, .. };
+                }
             },
             SimdOp => {
-                let tr_s = exec_cold_simd(inst, mod, fp, ins);
-                guard tr_s == TrapCode.None else { return tr_s; }
+                let tr_s = exec_cold_simd(inst, mod, abs_fp, ins);
+                guard tr_s == TrapCode.None else {
+                    exec.active = false;
+                    return StepEvent { kind: StepKind.Trap, trap: tr_s, .. };
+                }
             },
-            _ => { return TrapCode.UnsupportedOpcode; },
+            _ => {
+                exec.active = false;
+                return StepEvent { kind: StepKind.Trap, trap: TrapCode.UnsupportedOpcode, .. };
+            },
+        }
+    }
+    exec.active = false;
+    return StepEvent { kind: StepKind.Done, .. };
+}
+
+// Default WASI Preview 1 driver built purely on top of Sans-IO `begin_call` / `step`.
+fn execute_ir_entry(inst: Instance&, mod: const Module&, raw_func_idx: u32) -> TrapCode {
+    var exec = ExecState { .. };
+    let tr_b = begin_call(inst, mod, raw_func_idx, exec);
+    guard tr_b == TrapCode.None else { return tr_b; }
+    while true {
+        let ev = step(inst, mod, exec);
+        match ev.kind {
+            Done => { return TrapCode.None; },
+            Trap => { return ev.trap; },
+            OutOfFuel => { return TrapCode.OutOfFuel; },
+            HostCall => {
+                let tr_i = dispatch_import_regs(inst, mod, ev.import_idx, ev.args_base);
+                guard tr_i == TrapCode.None else { return tr_i; }
+            },
+            MemoryGrow => {
+                let prev = memory_grow(inst.mem, ev.grow_delta);
+                if ev.grow_dst >= 0 && ev.grow_dst < inst.regs.len {
+                    inst.regs[ev.grow_dst] = prev as! u32;
+                }
+            },
         }
     }
     return TrapCode.None;

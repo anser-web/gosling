@@ -1,36 +1,84 @@
 # Architecture
 
-`gosling` is a sandboxed WebAssembly virtual machine and WASI Preview 1 runtime
-written in Goose with a C11 math and OS entropy shim. It defines two top-level
-namespaces: `core` (`core.goose`) and `gosling` (`gosling.goose`).
+`gosling` is a sandboxed WebAssembly 1.0/2.0 virtual machine and WASI Preview 1
+runtime written in Goose with a C11 math and OS entropy shim. It defines two
+top-level namespaces: `core` (`core.goose`) and `gosling` (`gosling.goose`).
 
 ## Memory and execution model
 
-`gosling` separates immutable module blueprints from mutable sandbox state using
-two `root struct` owners:
+`gosling` separates immutable compiled module blueprints from mutable sandbox
+state using `root struct` owners:
 
 - `Module` (`wasm/module.goose`) stores the raw binary, type signatures,
-  function descriptors, local declarations, precomputed `jump_table`, imports,
-  exports, and segment metadata in resizable data-stack arrays (`T[>..]`).
-- `Instance` (`wasm/interp.goose`) owns mutable linear memory (`Memory`), the
-  reference table (`Table`), runtime globals, per-instance segment drop flags,
-  WASI state (`WasiContext`), and the four execution stacks (`ValueStack`,
-  `ControlStack`, `CallStack`, `LocalStorage`).
+  function descriptors, local declarations, compiled 8-byte register IR
+  (`IrInstr[>..<]`), deduplicated 64-bit constants (`const64`), `br_table`
+  target spans, imports, exports, and segment metadata in resizable data-stack
+  arrays.
+- `Instance` (`wasm/state.goose`) owns mutable linear memory (`Memory`), up to
+  four reference tables (`tbl`, `tbl1`, `tbl2`, `tbl3`), runtime globals, the
+  flat register file (`regs: u64[>..]`, plus lazy `v128_hi: u64[>..]` only when
+  a module uses SIMD), compact call frames (`FastCallFrame[>..]`), per-instance
+  segment drop flags, and WASI state (`WasiContext`).
+- `ExternRefTable` (`wasm/state.goose`) is an optional host-side generational
+  handle table mapping opaque `u32` Wasm `externref` handles (`(gen << 16) |
+  idx`, never colliding with `0` or `REF_NULL_BITS`) to 64-bit host tags.
 
 Every growth operation checks explicit ceilings configured in `SandboxLimits`
 (memory pages, table size, call depth, stack depth, local slots, and instruction
-fuel). Exceeding a limit returns a `WasmError` during parsing or a `TrapCode`
-during execution rather than silently truncating or panicking.
+fuel). Exceeding a limit returns a `WasmError` during parsing/validation or a
+`TrapCode` during execution rather than silently truncating or panicking.
+
+## Ingress pipeline: decode, validate, and lower to register IR
 
 Raw WebAssembly bytes pass through two ingress gates before execution:
 
-1. `decode_module` validates magic, version, monotonic section order (sections 1
-   to 12 including Wasm 2.0 `DataCount`), exact section sizes, UTF-8 names, and
-   unique export names.
-2. `validate_module` scans every function body once, rejects unknown opcodes,
-   out-of-range indices, immutable global writes, excessive load/store
-   alignments, and unbalanced control blocks, and populates `Module.jump_table`
-   in ascending `src_ip` order.
+1. `decode_module` (`wasm/module.goose`) validates `\0asm` magic, version `1`,
+   monotonic section order (sections 1 to 12 including Wasm 2.0 `DataCount`),
+   exact section sizes, UTF-8 names, and unique export names.
+2. `validate_module` (`wasm/validate.goose`, `wasm/ir_builder.goose`,
+   `wasm/compile_ops.goose`) runs a single-pass W3C Section 3 type-checking
+   validator and register-machine IR compiler over every function body:
+   - Enforces concrete `ValType` matching across all numeric, memory, control,
+     call, reference, bulk (`0xFC`), and SIMD (`0xFD`) instructions, including
+     polymorphic unreachable stacks and exact frame heights at `else` and `end`.
+   - Compiles Wasm stack bytecode into fixed 8-byte `IrInstr` instructions
+     (`imm: u32`, `op: IrOp`, `r0/r1/r2: u8`) with constant folding,
+     compare-and-branch fusion, loop counter superinstructions, and basic-block
+     fuel aggregation.
+   - Functions with `<= 192` locals keep all locals and expression temporaries
+     inside a 256-slot frame slice (`regs[fp..fp + 256]`) so Goose BCE elides
+     register bounds checks at compile time. Functions with `> 192` locals (up
+     to `SandboxLimits.max_locals_per_fn`) transparently switch to `ext_locals`
+     mode, placing temporaries in `0..255` and locals at `fp + 256 + idx` via
+     cold `LocalGetExt`, `LocalSetExt`, and `CallExt` instructions without
+     adding overhead to the hot loop.
+
+## Caller-controlled Sans-IO execution
+
+Execution is decoupled from WASI and host policies via `ExecState` and
+`gosling::step(inst, mod, exec) -> StepEvent`:
+
+- `run_ir_loop` (`wasm/interp.goose`) executes hot scalar, branch, memory, and
+  internal call IR instructions in a tight register-machine loop and exits cleanly
+  to `step()` on completion, traps, out-of-fuel, frame growth, or cold
+  instructions.
+- `step()` (`wasm/interp.goose`) handles cold instructions (`CallImport`,
+  `CallIndirect`, `CallExt`, `LocalGetExt`, `LocalSetExt`, `MemoryGrow`,
+  `TableGet`, `TableSet`, `BulkOp`, `ConvCold`, float unary/min/max, and v128
+  SIMD) and yields control back to the caller as a `StepEvent`:
+  - `StepKind.Done` / `StepKind.Trap`: execution finished or trapped.
+  - `StepKind.HostCall`: pauses on any imported function (`import_idx`,
+    `args_base`), allowing arbitrary custom host bindings (DOM, WebGPU, WASI,
+    or RPC) without modifying the VM.
+  - `StepKind.OutOfFuel`: pauses at an exact resumable `pc`; the caller can
+    refill `exec.fuel` and call `step()` again for cooperative scheduling.
+  - `StepKind.MemoryGrow`: when `intercept_grow` is enabled, lets the host
+    approve, cap, or deny linear memory growth before resuming.
+- `begin_export_call` and `finish_export_call` (`wasm/instance.goose`) accept
+  explicit `base_fp` and `base_csp` offsets so host callbacks can run re-entrant
+  `Wasm -> Host -> Wasm` calls on the same `Instance`.
+- `gosling::call` is a thin default WASI Preview 1 driver built directly on
+  `begin_export_call` + `step` + `dispatch_import_regs` + `finish_export_call`.
 
 ## Module layout
 
@@ -44,10 +92,12 @@ Raw WebAssembly bytes pass through two ingress gates before execution:
 `gosling.goose` assembles the WebAssembly runtime:
 
 - `wasm/types.goose`: value types (`ValType`), runtime values (`Val`),
-  `SandboxLimits`, `FuncType`, `JumpEntry`, `TrapCode`, `WasmError`, and C shim
-  extern declarations.
+  `SandboxLimits`, `FuncType`, `TrapCode`, `WasmError`, and C shim extern
+  declarations.
 - `wasm/opcodes.goose`: W3C WebAssembly 1.0 and 2.0 opcode constants (core,
   `0xFC`, and `0xFD` SIMD).
+- `wasm/ir.goose`: 8-byte `IrInstr`, `IrOp` enum, `FastCallFrame`, and
+  `BrTableDesc`.
 - `wasm/leb128.goose`: 32-bit and 64-bit signed and unsigned LEB128 codecs with
   canonical overflow and sign-extension checks.
 - `wasm/memory.goose`: page-bounded linear memory with 64-bit effective address
@@ -56,53 +106,46 @@ Raw WebAssembly bytes pass through two ingress gates before execution:
 - `wasm/table.goose`: function and extern reference table storage with
   `table.get`, `table.set`, `table.grow`, `table.init`, `table.copy`, and
   `table.fill`.
-- `wasm/stack.goose`: limit-bounded `ValueStack`, `ControlStack`, `CallStack`,
-  and `LocalStorage`.
+- `wasm/stack.goose`: limit-bounded `ValueStack` bridge for stack-style tests.
 - `wasm/module.goose`: binary module decoder and `root struct Module`.
-- `wasm/validate.goose`: single-pass bytecode validator, `JumpEntry` table
-  builder, binary search lookup (`find_jump_entry`), and public `parse_module`.
+- `wasm/ir_builder.goose`: `CompState`, typed virtual stack (`VSlot`), control
+  frame signatures (`CompCtrl`), polymorphic unreachable validation, and
+  unlimited jump fixups.
+- `wasm/compile_ops.goose`: strictly-typed lowering for numeric, conversion,
+  memory, `0xFC` bulk memory/table, and `0xFD` SIMD instructions.
+- `wasm/validate.goose`: single-pass control-flow validation, peephole branch
+  fusion, `validate_module`, and `parse_module`.
+- `wasm/state.goose`: `Instance`, `ExecState`, `StepEvent`, `ExternRefTable`,
+  multi-table dispatch (`inst_table_*`), and signed truncation/div helpers.
+- `wasm/interp_cold.goose`: WASI Preview 1 register dispatch, extended-frame
+  initialization, float unary/min/max, saturating/trapping conversions, bulk
+  memory/table execution, and 128-bit SIMD kernels.
+- `wasm/interp.goose`: hot `run_ir_loop`, Sans-IO `begin_call` / `step`,
+  default WASI loop `execute_ir_entry`, and `execute_function`.
+- `wasm/instance.goose`: `instantiate`, `instantiate_with_globals`, fuel
+  helpers, `begin_export_call`, `finish_export_call`, `call`, and
+  memory/global/output inspection helpers.
 - `wasm/wasi.goose`: sandboxed WASI Preview 1 host calls with strict file
   descriptor validation, atomic `defer` rollback on `fd_read`/`fd_write` faults,
-  OS CSPRNG `random_get`, real `args_get`/`environ_get` serialization, and
+  OS CSPRNG `random_get`, `args_get`/`environ_get` serialization, and
   fail-closed `NOSYS` for sockets and `poll_oneoff`.
-- `wasm/interp.goose`: stackless bytecode interpreter (`root struct Instance`),
-  fuel metering, `O(1)` structured branches via `ControlFrame` jump targets,
-  truncated-toward-zero signed `div_s` and `rem_s`, full IEEE-754 `f32`/`f64`
-  operations, reference ops, bulk ops, and 128-bit SIMD.
-- `wasm/instance.goose`: `instantiate`, fuel helpers (`set_fuel`,
-  `remaining_fuel`), typed export invocation (`call`), and memory/output
-  inspection helpers.
-- `shim/simd.c`: C11 memory copy/fill/init helpers, unaligned little-endian
-  readers/writers, exact IEEE-754 unary and min/max operations, trapping and
-  saturating float-to-int conversions, and OS CSPRNG bindings.
+- `shim/simd.c`: C11 memory copy/fill/init helpers, exact IEEE-754 unary and
+  min/max operations, trapping and saturating float-to-int conversions, and OS
+  CSPRNG bindings.
 
-## Data flow and instruction execution
+## Data flow and instantiation
 
-Instantiating a validated module via `gosling::instantiate(inst, mod, limits)`:
+Instantiating a validated module via `gosling::instantiate` or
+`gosling::instantiate_with_globals`:
 
-1. Verifies `mod.validated` and resets execution stacks, fuel counters, and
-   captured stdout/stderr while preserving host-configured stdin, args, env, and
-   RNG mode on `inst.wasi`.
-2. Allocates linear memory and table storage under `limits`, failing closed if
-   the module minimum exceeds `limits`.
-3. Resolves constant and `global.get` initializers for globals.
-4. Copies active data and element segments once with bounds checks and marks
-   active/declarative segments as dropped on `inst` without mutating `mod`.
+1. Verifies `mod.validated` and resets fuel counters and captured stdout/stderr
+   while preserving host-configured stdin, args, env, and RNG mode on
+   `inst.wasi`.
+2. Allocates linear memory and up to four tables (`0..3`) under `limits`,
+   failing closed if any module minimum exceeds `limits`.
+3. Binds host-provided values for imported globals (validating `ValType` match)
+   and resolves constant and `global.get` initializers for internal globals.
+4. Copies active data and element segments (targeting `seg.table_idx`) once with
+   bounds checks and marks active/declarative segments as dropped on `inst`
+   without mutating `mod`.
 5. Executes the module `start` function when present.
-
-Calling an exported function via `gosling::call(inst, mod, export_name, args)`:
-
-1. Resolves the export and checks argument count and `ValType` against
-   `mod.types`.
-2. Saves the initial `ValueStack` height with a `defer` rollback guard and
-   pushes arguments.
-3. Enters `execute_function`, which decrements `inst.fuel_remaining` on each
-   instruction step when fuel is enabled and traps with `TrapCode.OutOfFuel` at
-   zero.
-4. Handles structured blocks (`block`, `loop`, `if`, `else`, `br`, `br_if`,
-   `br_table`) with precomputed `else_ip` and `end_ip` offsets from
-   `mod.jump_table`.
-5. On any trap, `unwind_instance_to_depth` restores `call_stack`, `cs`, `vs`,
-   and `locals` cleanly so subsequent calls on the same `Instance` remain safe.
-6. On normal return, pops the declared result count into the caller's bounded
-   `Val[..8]` buffer.
