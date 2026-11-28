@@ -198,7 +198,7 @@ fn compile_i64_binop(ir: IrInstr[>..<]&, const64: u64[>..]&, st: CompState&, op:
     if op == OP_I64_MUL && (b.kind == VK_CONST64 || a.kind == VK_CONST64) {
         let lhs = if b.kind == VK_CONST64 { a } else { b };
         let cval = if b.kind == VK_CONST64 { b.bits } else { a.bits };
-        if lhs.kind == VK_TEMP && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1
+        if !st.for_linking && lhs.kind == VK_TEMP && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1
             && ir[lidx].op == IrOp.I64Xor && ir[lidx].r0 == lhs.reg
         {
             let cidx = add_const64(const64, cval);

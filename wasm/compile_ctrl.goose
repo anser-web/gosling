@@ -172,7 +172,7 @@ fn try_fuse_cmp_branch(
             FCMP_GE => if negate { IrOp.BrIfNotF64Ge } else { IrOp.BrIfF64Ge },
             _ => IrOp.Nop,
         };
-    } else if prev.op == IrOp.F64CmpConst && prev.imm <= 255 {
+    } else if !st.for_linking && prev.op == IrOp.F64CmpConst && prev.imm <= 255 {
         let sub_c: u32 = prev.r2;
         r2 = prev.imm as! u8;
         fused_op = match sub_c {

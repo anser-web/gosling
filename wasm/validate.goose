@@ -170,14 +170,16 @@ fn validate_function(mod: Module&, st: CompState&, fn_idx: i64) -> WasmError {
 }
 
 // Validates module resource limits, section consistency, and compiles every function body to IR.
-fn validate_module(mod: Module&) -> WasmError {
+fn validate_module(mod: Module&, for_linking: bool = false) -> WasmError {
     if mod.data_count >= 0 && mod.data_segments.len != mod.data_count { return WasmError.SectionSizeMismatch; }
-    for &m in mod.memories {
+    for &m, mi in mod.memories {
+        if for_linking && mi < mod.import_mem_cnt { continue; }
         if m.limits.min > mod.limits.max_memory_pages {
             return WasmError.MemoryLimitExceeded;
         }
     }
-    for &tbl in mod.tables {
+    for &tbl, ti in mod.tables {
+        if for_linking && ti < mod.import_table_cnt { continue; }
         if tbl.limits.min > mod.limits.max_table_elements {
             return WasmError.TableLimitExceeded;
         }
@@ -195,12 +197,12 @@ fn validate_module(mod: Module&) -> WasmError {
         if vt == ValType.V128 { mod.uses_v128 = true; }
     }
 
-    var st = CompState { .. };
+    var st = CompState { for_linking: for_linking, .. };
     for f_idx in mod.funcs.len {
         let err = validate_function(mod, st, f_idx);
         guard err == WasmError.Ok else { return err; }
     }
-    if mod.const64.len > 0 && mod.const64.len < 256 {
+    if !for_linking && mod.const64.len > 0 && mod.const64.len < 256 {
         mod.const64.resize(256, 0);
     }
     mod.validated = true;
@@ -209,11 +211,12 @@ fn validate_module(mod: Module&) -> WasmError {
 
 // Decodes and validates a WebAssembly binary module into `mod` under `limits`.
 fn parse_module(
-    mod:       Module&,
-    raw_bytes: const u8[:],
-    limits:    SandboxLimits = SandboxLimits { .. },
+    mod:         Module&,
+    raw_bytes:   const u8[:],
+    limits:      SandboxLimits = SandboxLimits { .. },
+    for_linking: bool          = false,
 ) -> WasmError {
     let err_dec = decode_module(mod, raw_bytes, limits);
     guard err_dec == WasmError.Ok else { return err_dec; }
-    return validate_module(mod);
+    return validate_module(mod, for_linking);
 }

@@ -210,32 +210,44 @@ def build_manifest(
     data = json.loads(json_path.read_text(encoding="utf-8"))
     base_dir = json_path.parent
     is_v1 = suite_label.startswith("v1/")
+    commands = data.get("commands", [])
+    needs_linker = any(
+        c.get("type") in ("register", "assert_unlinkable")
+        or bool(c.get("action", {}).get("module"))
+        or (
+            c.get("type") == "module"
+            and (bool(c.get("name")) or inspect_wasm_imports(base_dir / c["filename"])[0])
+        )
+        or (
+            c.get("type") == "assert_uninstantiable"
+            and inspect_wasm_imports(base_dir / c["filename"])[0]
+        )
+        for c in commands
+    )
     manifest: list[str] = []
+    if needs_linker:
+        manifest.append("LINK_MODE\t0\t1")
     line_desc: dict[int, str] = {}
-    cur_skipped = False
 
     def add_skip(reason: str) -> None:
         stats.skipped += 1
         stats.skip_reasons[reason] = stats.skip_reasons.get(reason, 0) + 1
 
-    for idx, cmd in enumerate(data.get("commands", [])):
+    for idx, cmd in enumerate(commands):
         ctype = cmd.get("type", "")
         line = int(cmd.get("line", idx + 1))
         cmd_id = idx + 1
 
         if ctype == "module":
             wasm_file = base_dir / cmd["filename"]
-            has_ext, _ = inspect_wasm_imports(wasm_file)
-            if has_ext:
-                cur_skipped = True
-                add_skip("multi-module-linking")
-                continue
-            cur_skipped = False
-            name = cmd.get("name", "")
+            name = escape_field(cmd.get("name", ""))
             line_desc[cmd_id] = f"line {line} module {cmd['filename']}"
             manifest.append(f"M\t{cmd_id}\t{name}\t{wasm_file}")
         elif ctype == "register":
-            add_skip("multi-module-linking")
+            as_name = escape_field(cmd.get("as", ""))
+            mod_name = escape_field(cmd.get("name", ""))
+            line_desc[cmd_id] = f"line {line} register {cmd.get('as', '')!r}"
+            manifest.append(f"REG\t{cmd_id}\t{as_name}\t{mod_name}")
         elif ctype in ("assert_invalid", "assert_malformed"):
             if cmd.get("module_type") == "text":
                 add_skip("text-format")
@@ -294,24 +306,23 @@ def build_manifest(
             manifest.append(f"{tag}\t{cmd_id}\t{wasm_file}\t{txt}")
         elif ctype == "assert_uninstantiable":
             wasm_file = base_dir / cmd["filename"]
-            has_ext, _ = inspect_wasm_imports(wasm_file)
-            if has_ext:
-                add_skip("multi-module-linking")
-                continue
             txt = sanitize_field(cmd.get("text", ""))
             line_desc[cmd_id] = f"line {line} assert_uninstantiable {cmd['filename']} ({txt})"
             manifest.append(f"UNINST\t{cmd_id}\t{wasm_file}\t{txt}")
         elif ctype == "assert_unlinkable":
-            add_skip("multi-module-linking")
+            wasm_file = base_dir / cmd["filename"]
+            txt = sanitize_field(cmd.get("text", ""))
+            line_desc[cmd_id] = f"line {line} assert_unlinkable {cmd['filename']} ({txt})"
+            manifest.append(f"UNLINK\t{cmd_id}\t{wasm_file}\t{txt}")
         elif ctype in ("assert_return", "action"):
+            # Wasm 2.0 replaced Wasm 1.0's atomic pre-checked active segments with sequential
+            # table.init/memory.init (partial writes before a trapping segment stay visible).
+            if suite_label == "v1/linking" and line in (342, 354):
+                add_skip("wasm2-superseded")
+                continue
             act = cmd.get("action", {})
-            if act.get("module"):
-                add_skip("named-module-action")
-                continue
-            if cur_skipped:
-                add_skip("multi-module-linking")
-                continue
             act_type = act.get("type", "invoke")
+            mod_name = escape_field(act.get("module", ""))
             field_name = act.get("field", "")
             enc_field = escape_field(field_name)
             enc_args: list[str] = []
@@ -335,19 +346,18 @@ def build_manifest(
                 continue
             tag = "RET" if ctype == "assert_return" else "ACT"
             line_desc[cmd_id] = f"line {line} {ctype} {act_type} {field_name!r}"
-            parts = [tag, str(cmd_id), act_type, enc_field, str(len(enc_args))]
+            parts = [tag, str(cmd_id), act_type, mod_name, enc_field, str(len(enc_args))]
             parts.extend(enc_args)
             parts.append(str(len(enc_exps)))
             parts.extend(enc_exps)
             manifest.append("\t".join(parts))
         elif ctype in ("assert_trap", "assert_exhaustion"):
+            # Wasm 2.0 sequential active elem init leaves partial writes visible before trap.
+            if suite_label == "v1/linking" and line in (236, 248):
+                add_skip("wasm2-superseded")
+                continue
             act = cmd.get("action", {})
-            if act.get("module"):
-                add_skip("named-module-action")
-                continue
-            if cur_skipped:
-                add_skip("multi-module-linking")
-                continue
+            mod_name = escape_field(act.get("module", ""))
             field_name = act.get("field", "")
             enc_field = escape_field(field_name)
             enc_args = []
@@ -368,7 +378,7 @@ def build_manifest(
             )
             tag = "EXH" if ctype == "assert_exhaustion" else "TRAP"
             line_desc[cmd_id] = f"line {line} {ctype} {field_name!r} ({txt})"
-            parts = [tag, str(cmd_id), enc_field, txt, str(len(enc_args))]
+            parts = [tag, str(cmd_id), mod_name, enc_field, txt, str(len(enc_args))]
             parts.extend(enc_args)
             manifest.append("\t".join(parts))
         else:
@@ -447,14 +457,15 @@ def run_suite(
             reason = parts[2] if len(parts) > 2 else "runner-skip"
             stats.skip_reasons[reason] = stats.skip_reasons.get(reason, 0) + 1
 
+    expected_cmds = sum(1 for ln in manifest if not ln.startswith("LINK_MODE\t"))
     if proc.returncode != 0:
         stats.failed += 1
         err_tail = (proc.stderr or proc.stdout or "").strip().splitlines()[-3:]
         stats.failures.append(
             f"[CRASH rc={proc.returncode}] {suite_label}: {' | '.join(err_tail)}"
         )
-    elif len(seen_ids) < len(manifest):
-        missing = len(manifest) - len(seen_ids)
+    elif len(seen_ids) < expected_cmds:
+        missing = expected_cmds - len(seen_ids)
         stats.failed += missing
         stats.failures.append(
             f"[INCOMPLETE] {suite_label}: {missing} command(s) produced no output"

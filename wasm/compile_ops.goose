@@ -43,13 +43,13 @@ fn compile_memory_op(
         if mem_idx > 0 {
             let r_base = ensure_in_reg(ir, const64, st, base_v, base_d);
             let r_val = ensure_in_reg(ir, const64, st, val_v, base_d + 1);
-            let tag = (((mem_idx & 0x3) << 6) | (op - OP_I32_STORE)) as! u8;
+            let tag = (((mem_idx & 0xF) << 4) | (op - OP_I32_STORE)) as! u8;
             let _ = emit_ir(ir, st, IrInstr { op: IrOp.MemStoreIdx, r0: tag, r1: r_base, r2: r_val, imm: offset });
             return WasmError.Ok;
         }
-        let can_fuse_add = offset == 0 && base_v.kind == VK_TEMP && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1
-            && ir[lidx].op == IrOp.I32AddImm && ir[lidx].r0 == base_v.reg;
-        if op == OP_I32_STORE8 && val_v.kind == VK_CONST32 {
+        let can_fuse_add = !st.for_linking && offset == 0 && base_v.kind == VK_TEMP && lidx >= 0
+            && lidx < ir.len && lidx == ir.len - 1 && ir[lidx].op == IrOp.I32AddImm && ir[lidx].r0 == base_v.reg;
+        if !st.for_linking && op == OP_I32_STORE8 && val_v.kind == VK_CONST32 {
             if can_fuse_add && lidx >= 0 && lidx < ir.len {
                 let prev = ir[lidx];
                 ir[lidx] = IrInstr {
@@ -64,7 +64,7 @@ fn compile_memory_op(
             });
             return WasmError.Ok;
         }
-        if (op == OP_I32_STORE || op == OP_F32_STORE) && can_fuse_add && lidx >= 0 && lidx < ir.len
+        if !st.for_linking && (op == OP_I32_STORE || op == OP_F32_STORE) && can_fuse_add && lidx >= 0 && lidx < ir.len
             && (val_v.kind == VK_LOCAL || val_v.kind == VK_TEMP) && val_v.reg != base_v.reg
         {
             let prev = ir[lidx];
@@ -106,10 +106,10 @@ fn compile_memory_op(
     let dst = home_slot(st, base_d);
     if mem_idx > 0 {
         let r_base = ensure_in_reg(ir, const64, st, base_v, base_d);
-        let tag = (((mem_idx & 0x3) << 6) | (op - OP_I32_LOAD)) as! u8;
+        let tag = (((mem_idx & 0xF) << 4) | (op - OP_I32_LOAD)) as! u8;
         return emit_push(ir, st, IrInstr { op: IrOp.MemLoadIdx, r0: dst, r1: r_base, r2: tag, imm: offset }, load_vt);
     }
-    if (op == OP_I32_LOAD8_U || op == OP_I32_LOAD || op == OP_F32_LOAD) && offset == 0
+    if !st.for_linking && (op == OP_I32_LOAD8_U || op == OP_I32_LOAD || op == OP_F32_LOAD) && offset == 0
         && base_v.kind == VK_TEMP && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1
         && ir[lidx].op == IrOp.I32AddImm && ir[lidx].r0 == base_v.reg
     {
@@ -463,7 +463,7 @@ fn compile_local_set_tee(
     return WasmError.Ok;
 }
 
-fn compile_const_or_ref(mod: const Module&, st: CompState&, code: const u8[:], ip: i64&, op: u8) -> WasmError {
+fn compile_const_or_ref(mod: Module&, st: CompState&, code: const u8[:], ip: i64&, op: u8) -> WasmError {
     var kind: u8 = VK_CONST32;
     var vt = ValType.I32;
     var bits: u64 = 0;
@@ -502,6 +502,10 @@ fn compile_const_or_ref(mod: const Module&, st: CompState&, code: const u8[:], i
                 && mod.func_declared[f_idx as i64]
             else {
                 return WasmError.ValidationFailed;
+            }
+            if st.for_linking {
+                let dst = if cur_dead(st) { 0 } else { home_slot(st, st.vstack.len) };
+                return emit_push(mod.ir, st, IrInstr { op: IrOp.RefFunc, r0: dst, imm: f_idx, .. }, ValType.FuncRef);
             }
             vt = ValType.FuncRef; bits = f_idx;
         },

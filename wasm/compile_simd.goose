@@ -130,15 +130,15 @@ fn compile_fc_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
         OP_FC_TABLE_INIT => {
             let elem_idx, ok_ei = decode_u32_leb(code, ip);
             let tbl_idx, ok_ti = decode_u32_leb(code, ip);
-            guard ok_ei && ok_ti && elem_idx < mod.elem_segments.len && elem_idx <= 0x000FFFFF
-                && tbl_idx < mod.tables.len
+            guard ok_ei && ok_ti && elem_idx < mod.elem_segments.len && elem_idx <= 0xFFFF
+                && tbl_idx < mod.tables.len && tbl_idx <= 0xFF
             else {
                 return WasmError.ValidationFailed;
             }
             guard mod.elem_segments[elem_idx as i64].elem_type == mod.tables[tbl_idx as i64].elem_type else {
                 return WasmError.TypeValidationFailed;
             }
-            return emit_bulk3(mod.ir, mod.const64, st, (sub_op << 24) | ((tbl_idx & 0xF) << 20) | elem_idx);
+            return emit_bulk3(mod.ir, mod.const64, st, (sub_op << 24) | ((tbl_idx & 0xFF) << 16) | (elem_idx & 0xFFFF));
         },
         OP_FC_ELEM_DROP => {
             let elem_idx, ok_ei = decode_u32_leb(code, ip);
@@ -153,13 +153,15 @@ fn compile_fc_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
             let src_t, ok_st = decode_u32_leb(code, ip);
             let dt_i: i64 = dst_t;
             let st_i: i64 = src_t;
-            guard ok_dt && ok_st && dt_i < mod.tables.len && st_i < mod.tables.len else {
+            guard ok_dt && ok_st && dt_i < mod.tables.len && st_i < mod.tables.len
+                && dst_t <= 0xFF && src_t <= 0xFF
+            else {
                 return WasmError.ValidationFailed;
             }
             guard mod.tables[dt_i].elem_type == mod.tables[st_i].elem_type else {
                 return WasmError.TypeValidationFailed;
             }
-            return emit_bulk3(mod.ir, mod.const64, st, (sub_op << 24) | (dst_t << 4) | src_t);
+            return emit_bulk3(mod.ir, mod.const64, st, (sub_op << 24) | ((dst_t & 0xFF) << 8) | (src_t & 0xFF));
         },
         OP_FC_TABLE_GROW, OP_FC_TABLE_SIZE, OP_FC_TABLE_FILL => {
             let tbl_idx, ok_ti = decode_u32_leb(code, ip);

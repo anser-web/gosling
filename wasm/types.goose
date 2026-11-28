@@ -241,6 +241,8 @@ enum TrapCode {
     UnsupportedOpcode,
     WasiExit,
     HostTrap,
+    UnknownImport,
+    IncompatibleImportType,
 }
 
 fn trap_code_name(t: TrapCode) -> const u8[:] {
@@ -270,6 +272,8 @@ fn trap_code_name(t: TrapCode) -> const u8[:] {
         UnsupportedOpcode => "unsupported opcode",
         WasiExit => "wasi proc_exit called",
         HostTrap => "host trap",
+        UnknownImport => "unknown import",
+        IncompatibleImportType => "incompatible import type",
     };
 }
 

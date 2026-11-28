@@ -51,7 +51,13 @@ fn instantiate_with_globals(
     if inst.vs.top > 0 { inst.vs.top = 0; }
     inst.vs.max_cap = max(limits.max_value_stack, 1);
 
-    for mi in 4 {
+    if inst.ext_mems.len > 0 { inst.ext_mems.clear(); }
+    if inst.ext_mem_bytes.len > 0 { inst.ext_mem_bytes.clear(); }
+    if inst.ext_tbls.len > 0 { inst.ext_tbls.clear(); }
+    if inst.ext_tbl_elems.len > 0 { inst.ext_tbl_elems.clear(); }
+
+    let mem_slots = max(mod.memories.len, 4);
+    for mi in mem_slots {
         if mi < mod.memories.len {
             let m = if mi == 0 && mod.import_mem_cnt > 0 && overrides.has_mem {
                 overrides.mem_limits
@@ -75,8 +81,7 @@ fn instantiate_with_globals(
     }
 
     if mod.tables.len > 0 {
-        for ti in mod.tables.len {
-            let t = mod.tables[ti];
+        for &t, ti in mod.tables {
             let tl = if ti == 0 && mod.import_table_cnt > 0 && overrides.has_tbl0 {
                 overrides.tbl0_limits
             } else {
@@ -160,8 +165,21 @@ fn instantiate_with_globals(
             guard start >= 0 && start <= end && end <= mod.elem_funcs.len else {
                 return TrapCode.TableOutOfBounds;
             }
-            let trap_e = inst_table_init(inst, seg.table_idx, off, mod.elem_funcs[start..end]);
-            guard trap_e == TrapCode.None else { return trap_e; }
+            let raw_elems = mod.elem_funcs[start..end];
+            guard (off as u64) + seg.elem_len <= inst_table_size(inst, seg.table_idx) else {
+                return TrapCode.TableOutOfBounds;
+            }
+            for raw, idx in raw_elems {
+                let resolved = if raw != (REF_NULL_BITS as! u32) && (raw & ELEM_GLOBAL_FLAG) != 0 {
+                    let gi: i64 = raw & 0x7FFFFFFF;
+                    guard gi >= 0 && gi < inst.globals.len else { return TrapCode.InvalidGlobalIndex; }
+                    inst.globals[gi] as! u32
+                } else {
+                    raw
+                };
+                let trap_e = inst_table_set(inst, seg.table_idx, off + (idx as! u32), resolved);
+                guard trap_e == TrapCode.None else { return trap_e; }
+            }
             inst.elem_dropped.push(true);
         } else if seg.is_declarative {
             inst.elem_dropped.push(true);

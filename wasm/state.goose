@@ -7,6 +7,7 @@ namespace gosling;
 
 import std;
 import binary;
+import core;
 import .types;
 import .opcodes;
 import .ir;
@@ -108,6 +109,26 @@ fn externref_free(t: ExternRefTable&, handle: u32) -> bool {
     return true;
 }
 
+// Descriptor for extended linear memories (indices >= 4) backed by `Instance.ext_mem_bytes`.
+struct ExtMemDesc {
+    pages:          u32  = 0,
+    max_pages:      u32  = 256,
+    has_max:        bool = false,
+    hard_max_pages: u32  = 256,
+    byte_off:       i64  = 0,
+    byte_length:    u64  = 0,
+}
+
+// Descriptor for extended tables (indices >= 4) backed by `Instance.ext_tbl_elems`.
+struct ExtTableDesc {
+    elem_type: ValType = ValType.FuncRef,
+    size:      u32     = 0,
+    max_size:  u32     = 4096,
+    has_max:   bool    = false,
+    hard_max:  u32     = 4096,
+    elem_off:  i64     = 0,
+}
+
 // Mutable sandbox execution state, decoupled from the immutable validated `Module` blueprint.
 root struct Instance {
     limits:          SandboxLimits      = SandboxLimits { .. },
@@ -119,6 +140,10 @@ root struct Instance {
     tbl1:            Table              = Table { .. },
     tbl2:            Table              = Table { .. },
     tbl3:            Table              = Table { .. },
+    ext_mems:        ExtMemDesc[>..]    = [],
+    ext_mem_bytes:   u8[>..]            = [],
+    ext_tbls:        ExtTableDesc[>..]  = [],
+    ext_tbl_elems:   u32[>..]           = [],
     globals:         u64[>..]           = [],
     globals_hi:      u64[>..]           = [],
     regs:            u64[>..]           = [],
@@ -132,6 +157,41 @@ root struct Instance {
     fuel_remaining:  u64                = 0,
     fuel_enabled:    bool               = true,
     is_instantiated: bool               = false,
+}
+
+fn inst_init_ext_table(
+    inst:      Instance&,
+    ei:        i64,
+    elem_type: ValType,
+    min_size:  u32,
+    max_size:  u32,
+    has_max:   bool,
+    hard_max:  u32,
+) -> bool {
+    guard ei >= 0 && ei < 252 && min_size <= hard_max && (!has_max || min_size <= max_size) else { return false; }
+    let eff_max = if has_max { min(max_size, hard_max) } else { hard_max };
+    while inst.ext_tbls.len <= ei {
+        inst.ext_tbls.push(ExtTableDesc { .. });
+    }
+    let off = inst.ext_tbl_elems.len;
+    let cnt: i64 = min_size;
+    if cnt > 0 {
+        inst.ext_tbl_elems.resize(off + cnt, TABLE_UNINITIALIZED);
+        let end = off + cnt;
+        if off >= 0 && off <= end && end <= inst.ext_tbl_elems.len {
+            for &slot in inst.ext_tbl_elems[off..end] { slot = TABLE_UNINITIALIZED; }
+        }
+    }
+    guard ei < inst.ext_tbls.len else { return false; }
+    inst.ext_tbls[ei] = ExtTableDesc {
+        elem_type: elem_type,
+        size:      min_size,
+        max_size:  eff_max,
+        has_max:   has_max,
+        hard_max:  hard_max,
+        elem_off:  off,
+    };
+    return true;
 }
 
 inline fn inst_init_table(
@@ -148,91 +208,203 @@ inline fn inst_init_table(
         1 => init_table(inst.tbl1, elem_type, min_size, max_size, has_max, hard_max),
         2 => init_table(inst.tbl2, elem_type, min_size, max_size, has_max, hard_max),
         3 => init_table(inst.tbl3, elem_type, min_size, max_size, has_max, hard_max),
-        _ => false,
+        _ => inst_init_ext_table(inst, (tbl_idx as i64) - 4, elem_type, min_size, max_size, has_max, hard_max),
     };
 }
 
 fn inst_table_size(inst: const Instance&, tbl_idx: u32) -> u32 {
+    if tbl_idx >= 4 {
+        let ei = (tbl_idx as i64) - 4;
+        guard ei >= 0 && ei < inst.ext_tbls.len else { return 0; }
+        return inst.ext_tbls[ei].size;
+    }
     return match tbl_idx {
         0 => table_size(inst.tbl),
         1 => table_size(inst.tbl1),
         2 => table_size(inst.tbl2),
-        3 => table_size(inst.tbl3),
-        _ => 0,
+        _ => table_size(inst.tbl3),
     };
 }
 
 fn inst_table_get(inst: const Instance&, tbl_idx: u32, elem_idx: u32) -> u32, TrapCode {
+    if tbl_idx >= 4 {
+        let ei = (tbl_idx as i64) - 4;
+        guard ei >= 0 && ei < inst.ext_tbls.len else { return 0, TrapCode.TableOutOfBounds; }
+        let desc = inst.ext_tbls[ei];
+        guard elem_idx < desc.size else { return 0, TrapCode.TableOutOfBounds; }
+        let idx = desc.elem_off + elem_idx;
+        guard idx >= 0 && idx < inst.ext_tbl_elems.len else { return 0, TrapCode.TableOutOfBounds; }
+        let ref_val = inst.ext_tbl_elems[idx];
+        if ref_val == TABLE_UNINITIALIZED { return 0, TrapCode.UninitializedElement; }
+        return ref_val, TrapCode.None;
+    }
     match tbl_idx {
         0 => { return table_get(inst.tbl, elem_idx); },
         1 => { return table_get(inst.tbl1, elem_idx); },
         2 => { return table_get(inst.tbl2, elem_idx); },
-        3 => { return table_get(inst.tbl3, elem_idx); },
-        _ => { return 0, TrapCode.TableOutOfBounds; },
+        _ => { return table_get(inst.tbl3, elem_idx); },
     }
 }
 
 fn inst_table_get_raw(inst: const Instance&, tbl_idx: u32, elem_idx: u32) -> u32, TrapCode {
+    if tbl_idx >= 4 {
+        let ei = (tbl_idx as i64) - 4;
+        guard ei >= 0 && ei < inst.ext_tbls.len else { return TABLE_UNINITIALIZED, TrapCode.TableOutOfBounds; }
+        let desc = inst.ext_tbls[ei];
+        guard elem_idx < desc.size else { return TABLE_UNINITIALIZED, TrapCode.TableOutOfBounds; }
+        let idx = desc.elem_off + elem_idx;
+        guard idx >= 0 && idx < inst.ext_tbl_elems.len else { return TABLE_UNINITIALIZED, TrapCode.TableOutOfBounds; }
+        return inst.ext_tbl_elems[idx], TrapCode.None;
+    }
     match tbl_idx {
         0 => { return table_get_raw(inst.tbl, elem_idx); },
         1 => { return table_get_raw(inst.tbl1, elem_idx); },
         2 => { return table_get_raw(inst.tbl2, elem_idx); },
-        3 => { return table_get_raw(inst.tbl3, elem_idx); },
-        _ => { return TABLE_UNINITIALIZED, TrapCode.TableOutOfBounds; },
+        _ => { return table_get_raw(inst.tbl3, elem_idx); },
     }
 }
 
 fn inst_table_set(inst: Instance&, tbl_idx: u32, elem_idx: u32, val: u32) -> TrapCode {
+    if tbl_idx >= 4 {
+        let ei = (tbl_idx as i64) - 4;
+        guard ei >= 0 && ei < inst.ext_tbls.len else { return TrapCode.TableOutOfBounds; }
+        let desc = inst.ext_tbls[ei];
+        guard elem_idx < desc.size else { return TrapCode.TableOutOfBounds; }
+        let idx = desc.elem_off + elem_idx;
+        guard idx >= 0 && idx < inst.ext_tbl_elems.len else { return TrapCode.TableOutOfBounds; }
+        inst.ext_tbl_elems[idx] = val;
+        return TrapCode.None;
+    }
     return match tbl_idx {
         0 => table_set(inst.tbl, elem_idx, val),
         1 => table_set(inst.tbl1, elem_idx, val),
         2 => table_set(inst.tbl2, elem_idx, val),
-        3 => table_set(inst.tbl3, elem_idx, val),
-        _ => TrapCode.TableOutOfBounds,
+        _ => table_set(inst.tbl3, elem_idx, val),
     };
 }
 
 fn inst_table_grow(inst: Instance&, tbl_idx: u32, delta: u32, init_val: u32) -> i32 {
+    if tbl_idx >= 4 {
+        let ei = (tbl_idx as i64) - 4;
+        guard ei >= 0 && ei < inst.ext_tbls.len else { return -1; }
+        let desc = inst.ext_tbls[ei];
+        if delta == 0 { return desc.size as! i32; }
+        let prev_size = desc.size;
+        let new_size_u64 = (prev_size as u64) + delta;
+        guard new_size_u64 <= desc.hard_max && (!desc.has_max || new_size_u64 <= desc.max_size) else { return -1; }
+        let old_off = desc.elem_off;
+        let old_len: i64 = prev_size;
+        let new_len: i64 = new_size_u64 as! i64;
+        var new_off = old_off;
+        if old_off + old_len == inst.ext_tbl_elems.len {
+            inst.ext_tbl_elems.resize(old_off + new_len, init_val);
+            let f_s = old_off + old_len;
+            let f_e = old_off + new_len;
+            if f_s >= 0 && f_s <= f_e && f_e <= inst.ext_tbl_elems.len {
+                for &slot in inst.ext_tbl_elems[f_s..f_e] { slot = init_val; }
+            }
+        } else {
+            new_off = inst.ext_tbl_elems.len;
+            inst.ext_tbl_elems.resize(new_off + new_len, init_val);
+            let s_e = old_off + old_len;
+            let d_e = new_off + old_len;
+            if old_len > 0 && old_off >= 0 && old_off <= s_e && s_e <= inst.ext_tbl_elems.len
+                && new_off >= 0 && new_off <= d_e && d_e <= inst.ext_tbl_elems.len
+            {
+                inst.ext_tbl_elems[new_off..d_e].move_from(inst.ext_tbl_elems[old_off..s_e]);
+            }
+            let f_s = new_off + old_len;
+            let f_e = new_off + new_len;
+            if f_s >= 0 && f_s <= f_e && f_e <= inst.ext_tbl_elems.len {
+                for &slot in inst.ext_tbl_elems[f_s..f_e] { slot = init_val; }
+            }
+        }
+        guard ei < inst.ext_tbls.len else { return -1; }
+        inst.ext_tbls[ei].elem_off = new_off;
+        inst.ext_tbls[ei].size = new_size_u64 as! u32;
+        return prev_size as! i32;
+    }
     return match tbl_idx {
         0 => table_grow(inst.tbl, delta, init_val),
         1 => table_grow(inst.tbl1, delta, init_val),
         2 => table_grow(inst.tbl2, delta, init_val),
-        3 => table_grow(inst.tbl3, delta, init_val),
-        _ => -1,
+        _ => table_grow(inst.tbl3, delta, init_val),
     };
 }
 
 fn inst_table_init(inst: Instance&, tbl_idx: u32, dst_offset: u32, funcs: const u32[:]) -> TrapCode {
+    if tbl_idx >= 4 {
+        let ei = (tbl_idx as i64) - 4;
+        guard ei >= 0 && ei < inst.ext_tbls.len else { return TrapCode.TableOutOfBounds; }
+        let desc = inst.ext_tbls[ei];
+        let cnt = funcs.len;
+        let end_rel = dst_offset + cnt;
+        guard end_rel >= 0 && end_rel <= desc.size else { return TrapCode.TableOutOfBounds; }
+        guard cnt > 0 else { return TrapCode.None; }
+        let base = desc.elem_off + dst_offset;
+        let end = base + cnt;
+        guard base >= 0 && base <= end && end <= inst.ext_tbl_elems.len else { return TrapCode.TableOutOfBounds; }
+        inst.ext_tbl_elems[base..end].move_from(funcs);
+        return TrapCode.None;
+    }
     return match tbl_idx {
         0 => table_init(inst.tbl, dst_offset, funcs),
         1 => table_init(inst.tbl1, dst_offset, funcs),
         2 => table_init(inst.tbl2, dst_offset, funcs),
-        3 => table_init(inst.tbl3, dst_offset, funcs),
-        _ => TrapCode.TableOutOfBounds,
+        _ => table_init(inst.tbl3, dst_offset, funcs),
     };
 }
 
 fn inst_table_fill(inst: Instance&, tbl_idx: u32, dst: u32, val: u32, cnt: u32) -> TrapCode {
+    if tbl_idx >= 4 {
+        let ei = (tbl_idx as i64) - 4;
+        guard ei >= 0 && ei < inst.ext_tbls.len else { return TrapCode.TableOutOfBounds; }
+        let desc = inst.ext_tbls[ei];
+        guard (dst as u64) + cnt <= desc.size else { return TrapCode.TableOutOfBounds; }
+        guard cnt > 0 else { return TrapCode.None; }
+        let base = desc.elem_off + dst;
+        let end = base + cnt;
+        guard base >= 0 && base <= end && end <= inst.ext_tbl_elems.len else { return TrapCode.TableOutOfBounds; }
+        for &slot in inst.ext_tbl_elems[base..end] { slot = val; }
+        return TrapCode.None;
+    }
     return match tbl_idx {
         0 => table_fill(inst.tbl, dst, val, cnt),
         1 => table_fill(inst.tbl1, dst, val, cnt),
         2 => table_fill(inst.tbl2, dst, val, cnt),
-        3 => table_fill(inst.tbl3, dst, val, cnt),
-        _ => TrapCode.TableOutOfBounds,
+        _ => table_fill(inst.tbl3, dst, val, cnt),
     };
 }
 
 fn inst_table_copy(inst: Instance&, dst_t: u32, src_t: u32, dst: u32, src: u32, cnt: u32) -> TrapCode {
     if dst_t == src_t {
+        if dst_t >= 4 {
+            let ei = (dst_t as i64) - 4;
+            guard ei >= 0 && ei < inst.ext_tbls.len else { return TrapCode.TableOutOfBounds; }
+            let desc = inst.ext_tbls[ei];
+            guard (dst as u64) + cnt <= desc.size && (src as u64) + cnt <= desc.size else {
+                return TrapCode.TableOutOfBounds;
+            }
+            guard cnt > 0 else { return TrapCode.None; }
+            let d0 = desc.elem_off + dst;
+            let d1 = d0 + cnt;
+            let s0 = desc.elem_off + src;
+            let s1 = s0 + cnt;
+            guard d0 >= 0 && d0 <= d1 && d1 <= inst.ext_tbl_elems.len
+                && s0 >= 0 && s0 <= s1 && s1 <= inst.ext_tbl_elems.len
+            else {
+                return TrapCode.TableOutOfBounds;
+            }
+            inst.ext_tbl_elems[d0..d1].move_from(inst.ext_tbl_elems[s0..s1]);
+            return TrapCode.None;
+        }
         return match dst_t {
             0 => table_copy(inst.tbl, dst, src, cnt),
             1 => table_copy(inst.tbl1, dst, src, cnt),
             2 => table_copy(inst.tbl2, dst, src, cnt),
-            3 => table_copy(inst.tbl3, dst, src, cnt),
-            _ => TrapCode.TableOutOfBounds,
+            _ => table_copy(inst.tbl3, dst, src, cnt),
         };
     }
-    guard dst_t < 4 && src_t < 4 else { return TrapCode.TableOutOfBounds; }
     let d_sz: u64 = inst_table_size(inst, dst_t);
     let s_sz: u64 = inst_table_size(inst, src_t);
     guard (dst as u64) + cnt <= d_sz && (src as u64) + cnt <= s_sz else {
@@ -245,6 +417,41 @@ fn inst_table_copy(inst: Instance&, dst_t: u32, src_t: u32, dst: u32, src: u32, 
         guard tr_s == TrapCode.None else { return tr_s; }
     }
     return TrapCode.None;
+}
+
+fn inst_init_ext_memory(
+    inst:           Instance&,
+    ei:             i64,
+    min_pages:      u32,
+    max_pages:      u32,
+    has_max:        bool,
+    hard_max_pages: u32,
+) -> bool {
+    let cap_pages = min(hard_max_pages, WASM_MAX_32BIT_PAGES);
+    guard ei >= 0 && ei < 12 && min_pages <= cap_pages && (!has_max || min_pages <= max_pages) else {
+        return false;
+    }
+    let eff_max = if has_max { min(max_pages, cap_pages) } else { cap_pages };
+    let total_bytes = min_pages * WASM_PAGE_SIZE;
+    while inst.ext_mems.len <= ei {
+        inst.ext_mems.push(ExtMemDesc { .. });
+    }
+    let off = inst.ext_mem_bytes.len;
+    let cnt = total_bytes as! i64;
+    if cnt > 0 {
+        inst.ext_mem_bytes.resize(off + cnt, 0);
+        gosling_mem_fill(inst.ext_mem_bytes[..], off, 0, cnt);
+    }
+    guard ei < inst.ext_mems.len else { return false; }
+    inst.ext_mems[ei] = ExtMemDesc {
+        pages:          min_pages,
+        max_pages:      eff_max,
+        has_max:        has_max,
+        hard_max_pages: cap_pages,
+        byte_off:       off,
+        byte_length:    total_bytes,
+    };
+    return true;
 }
 
 inline fn inst_init_memory(
@@ -260,57 +467,120 @@ inline fn inst_init_memory(
         1 => init_memory(inst.mem1, min_pages, max_pages, has_max, hard_max_pages),
         2 => init_memory(inst.mem2, min_pages, max_pages, has_max, hard_max_pages),
         3 => init_memory(inst.mem3, min_pages, max_pages, has_max, hard_max_pages),
-        _ => false,
+        _ => inst_init_ext_memory(inst, (mem_idx as i64) - 4, min_pages, max_pages, has_max, hard_max_pages),
     };
 }
 
 fn inst_memory_size(inst: const Instance&, mem_idx: u32) -> u32 {
+    if mem_idx >= 4 {
+        let ei = (mem_idx as i64) - 4;
+        guard ei >= 0 && ei < inst.ext_mems.len else { return 0; }
+        return inst.ext_mems[ei].pages;
+    }
     return match mem_idx {
         0 => memory_size(inst.mem),
         1 => memory_size(inst.mem1),
         2 => memory_size(inst.mem2),
-        3 => memory_size(inst.mem3),
-        _ => 0,
+        _ => memory_size(inst.mem3),
     };
 }
 
 fn inst_memory_grow(inst: Instance&, mem_idx: u32, delta: u32) -> i32 {
+    if mem_idx >= 4 {
+        let ei = (mem_idx as i64) - 4;
+        guard ei >= 0 && ei < inst.ext_mems.len else { return -1; }
+        let desc = inst.ext_mems[ei];
+        if delta == 0 { return desc.pages as! i32; }
+        let prev_pages = desc.pages;
+        let new_pages_u64 = (prev_pages as u64) + delta;
+        guard new_pages_u64 <= desc.hard_max_pages && (!desc.has_max || new_pages_u64 <= desc.max_pages) else {
+            return -1;
+        }
+        let old_off = desc.byte_off;
+        let old_len = desc.byte_length as! i64;
+        let new_bytes = new_pages_u64 * WASM_PAGE_SIZE;
+        let new_len = new_bytes as! i64;
+        var new_off = old_off;
+        if old_off + old_len == inst.ext_mem_bytes.len {
+            inst.ext_mem_bytes.resize(old_off + new_len, 0);
+            if new_len > old_len {
+                gosling_mem_fill(inst.ext_mem_bytes[..], old_off + old_len, 0, new_len - old_len);
+            }
+        } else {
+            new_off = inst.ext_mem_bytes.len;
+            inst.ext_mem_bytes.resize(new_off + new_len, 0);
+            gosling_mem_fill(inst.ext_mem_bytes[..], new_off, 0, new_len);
+            if old_len > 0 {
+                gosling_mem_copy(inst.ext_mem_bytes[..], new_off, old_off, old_len);
+            }
+        }
+        guard ei < inst.ext_mems.len else { return -1; }
+        inst.ext_mems[ei].byte_off = new_off;
+        inst.ext_mems[ei].pages = new_pages_u64 as! u32;
+        inst.ext_mems[ei].byte_length = new_bytes;
+        return prev_pages as! i32;
+    }
     return match mem_idx {
         0 => memory_grow(inst.mem, delta),
         1 => memory_grow(inst.mem1, delta),
         2 => memory_grow(inst.mem2, delta),
-        3 => memory_grow(inst.mem3, delta),
-        _ => -1,
+        _ => memory_grow(inst.mem3, delta),
     };
 }
 
 fn inst_memory_check_bounds(inst: const Instance&, mem_idx: u32, off: u64, size: u64) -> bool {
+    if mem_idx >= 4 {
+        let ei = (mem_idx as i64) - 4;
+        guard ei >= 0 && ei < inst.ext_mems.len else { return false; }
+        let blen = inst.ext_mems[ei].byte_length;
+        return off <= blen && size <= (blen - off);
+    }
     return match mem_idx {
         0 => check_bounds(inst.mem, off, size),
         1 => check_bounds(inst.mem1, off, size),
         2 => check_bounds(inst.mem2, off, size),
-        3 => check_bounds(inst.mem3, off, size),
-        _ => false,
+        _ => check_bounds(inst.mem3, off, size),
     };
 }
 
 fn inst_memory_fill(inst: Instance&, mem_idx: u32, dst: u32, val: u8, cnt: u32) -> TrapCode {
+    if mem_idx >= 4 {
+        let ei = (mem_idx as i64) - 4;
+        guard ei >= 0 && ei < inst.ext_mems.len else { return TrapCode.InvalidMemoryIndex; }
+        let desc = inst.ext_mems[ei];
+        guard dst <= desc.byte_length && cnt <= desc.byte_length - dst else {
+            return TrapCode.MemoryOutOfBounds;
+        }
+        guard cnt > 0 else { return TrapCode.None; }
+        gosling_mem_fill(inst.ext_mem_bytes[..], desc.byte_off + dst, val, cnt);
+        return TrapCode.None;
+    }
     return match mem_idx {
         0 => memory_fill(inst.mem, dst, val, cnt),
         1 => memory_fill(inst.mem1, dst, val, cnt),
         2 => memory_fill(inst.mem2, dst, val, cnt),
-        3 => memory_fill(inst.mem3, dst, val, cnt),
-        _ => TrapCode.InvalidMemoryIndex,
+        _ => memory_fill(inst.mem3, dst, val, cnt),
     };
 }
 
 fn inst_memory_init(inst: Instance&, mem_idx: u32, dst: u32, data_bytes: const u8[:]) -> TrapCode {
+    if mem_idx >= 4 {
+        let ei = (mem_idx as i64) - 4;
+        guard ei >= 0 && ei < inst.ext_mems.len else { return TrapCode.InvalidMemoryIndex; }
+        let desc = inst.ext_mems[ei];
+        let cnt = data_bytes.len as u64;
+        guard dst <= desc.byte_length && cnt <= desc.byte_length - dst else {
+            return TrapCode.MemoryOutOfBounds;
+        }
+        guard data_bytes.len > 0 else { return TrapCode.None; }
+        gosling_mem_init(inst.ext_mem_bytes[..], desc.byte_off + dst, data_bytes, data_bytes.len);
+        return TrapCode.None;
+    }
     return match mem_idx {
         0 => memory_init(inst.mem, dst, data_bytes),
         1 => memory_init(inst.mem1, dst, data_bytes),
         2 => memory_init(inst.mem2, dst, data_bytes),
-        3 => memory_init(inst.mem3, dst, data_bytes),
-        _ => TrapCode.InvalidMemoryIndex,
+        _ => memory_init(inst.mem3, dst, data_bytes),
     };
 }
 
@@ -318,6 +588,15 @@ fn inst_memory_slice(inst: const Instance&, mem_idx: u32, off: u32, cnt: u32) ->
     let a = off as u64;
     let c = cnt as u64;
     guard inst_memory_check_bounds(inst, mem_idx, a, c) else { return "", false; }
+    if mem_idx >= 4 {
+        let ei = (mem_idx as i64) - 4;
+        guard ei >= 0 && ei < inst.ext_mems.len else { return "", false; }
+        let base = inst.ext_mems[ei].byte_off;
+        let s = base + (a as! i64);
+        let e = s + (c as! i64);
+        guard s >= 0 && s <= e && e <= inst.ext_mem_bytes.len else { return "", false; }
+        return inst.ext_mem_bytes[s..e], true;
+    }
     let s = a as i64;
     let e = (a + c) as i64;
     guard s >= 0 && s <= e else { return "", false; }
@@ -325,19 +604,34 @@ fn inst_memory_slice(inst: const Instance&, mem_idx: u32, off: u32, cnt: u32) ->
         0 => { if e <= inst.mem.bytes.len { return inst.mem.bytes[s..e], true; } return "", false; },
         1 => { if e <= inst.mem1.bytes.len { return inst.mem1.bytes[s..e], true; } return "", false; },
         2 => { if e <= inst.mem2.bytes.len { return inst.mem2.bytes[s..e], true; } return "", false; },
-        3 => { if e <= inst.mem3.bytes.len { return inst.mem3.bytes[s..e], true; } return "", false; },
-        _ => { return "", false; },
+        _ => { if e <= inst.mem3.bytes.len { return inst.mem3.bytes[s..e], true; } return "", false; },
     }
 }
 
 fn inst_memory_copy(inst: Instance&, dst_m: u32, src_m: u32, dst: u32, src: u32, cnt: u32) -> TrapCode {
+    if dst_m >= 4 && src_m >= 4 {
+        let dei = (dst_m as i64) - 4;
+        let sei = (src_m as i64) - 4;
+        guard dei >= 0 && dei < inst.ext_mems.len && sei >= 0 && sei < inst.ext_mems.len else {
+            return TrapCode.InvalidMemoryIndex;
+        }
+        guard inst_memory_check_bounds(inst, dst_m, dst, cnt)
+            && inst_memory_check_bounds(inst, src_m, src, cnt)
+        else {
+            return TrapCode.MemoryOutOfBounds;
+        }
+        guard cnt > 0 else { return TrapCode.None; }
+        gosling_mem_copy(
+            inst.ext_mem_bytes[..], inst.ext_mems[dei].byte_off + dst, inst.ext_mems[sei].byte_off + src, cnt,
+        );
+        return TrapCode.None;
+    }
     if dst_m == src_m {
         return match dst_m {
             0 => memory_copy(inst.mem, dst, src, cnt),
             1 => memory_copy(inst.mem1, dst, src, cnt),
             2 => memory_copy(inst.mem2, dst, src, cnt),
-            3 => memory_copy(inst.mem3, dst, src, cnt),
-            _ => TrapCode.InvalidMemoryIndex,
+            _ => memory_copy(inst.mem3, dst, src, cnt),
         };
     }
     guard inst_memory_check_bounds(inst, dst_m, dst, cnt)
@@ -346,6 +640,14 @@ fn inst_memory_copy(inst: Instance&, dst_m: u32, src_m: u32, dst: u32, src: u32,
         return TrapCode.MemoryOutOfBounds;
     }
     guard cnt > 0 else { return TrapCode.None; }
+    if src_m >= 4 {
+        let sei = (src_m as i64) - 4;
+        guard sei >= 0 && sei < inst.ext_mems.len else { return TrapCode.InvalidMemoryIndex; }
+        let s = inst.ext_mems[sei].byte_off + src;
+        let e = s + cnt;
+        guard s >= 0 && s <= e && e <= inst.ext_mem_bytes.len else { return TrapCode.MemoryOutOfBounds; }
+        return inst_memory_init(inst, dst_m, dst, inst.ext_mem_bytes[s..e]);
+    }
     let s = src as i64;
     let e = ((src as u64) + cnt) as i64;
     guard s >= 0 && s <= e else { return TrapCode.MemoryOutOfBounds; }
@@ -353,48 +655,167 @@ fn inst_memory_copy(inst: Instance&, dst_m: u32, src_m: u32, dst: u32, src: u32,
         0 => if e <= inst.mem.bytes.len { inst_memory_init(inst, dst_m, dst, inst.mem.bytes[s..e]) } else { TrapCode.MemoryOutOfBounds },
         1 => if e <= inst.mem1.bytes.len { inst_memory_init(inst, dst_m, dst, inst.mem1.bytes[s..e]) } else { TrapCode.MemoryOutOfBounds },
         2 => if e <= inst.mem2.bytes.len { inst_memory_init(inst, dst_m, dst, inst.mem2.bytes[s..e]) } else { TrapCode.MemoryOutOfBounds },
-        3 => if e <= inst.mem3.bytes.len { inst_memory_init(inst, dst_m, dst, inst.mem3.bytes[s..e]) } else { TrapCode.MemoryOutOfBounds },
-        _ => TrapCode.InvalidMemoryIndex,
+        _ => if e <= inst.mem3.bytes.len { inst_memory_init(inst, dst_m, dst, inst.mem3.bytes[s..e]) } else { TrapCode.MemoryOutOfBounds },
     };
 }
 
+fn ext_mem_load_by_kind(inst: const Instance&, ei: i64, kind: u8, addr: u64) -> u64, TrapCode {
+    guard ei >= 0 && ei < inst.ext_mems.len else { return 0, TrapCode.InvalidMemoryIndex; }
+    let desc = inst.ext_mems[ei];
+    let width: u64 = match kind {
+        0, 2, 12, 13 => 4,
+        1, 3 => 8,
+        4, 5, 8, 9 => 1,
+        6, 7, 10, 11 => 2,
+        _ => { return 0, TrapCode.UnsupportedOpcode; },
+    };
+    guard addr <= desc.byte_length && width <= desc.byte_length - addr else { return 0, TrapCode.MemoryOutOfBounds; }
+    let off = desc.byte_off + (addr as! i64);
+    let bytes = inst.ext_mem_bytes[..];
+    match kind {
+        0, 2, 13 => {
+            guard off >= 0 && off <= bytes.len - 4 else { return 0, TrapCode.MemoryOutOfBounds; }
+            return core::read_le_u32(bytes, off), TrapCode.None;
+        },
+        1, 3 => {
+            guard off >= 0 && off <= bytes.len - 8 else { return 0, TrapCode.MemoryOutOfBounds; }
+            return core::read_le_u64(bytes, off), TrapCode.None;
+        },
+        4 => {
+            guard off >= 0 && off < bytes.len else { return 0, TrapCode.MemoryOutOfBounds; }
+            return (bytes[off] as! i8) as! u32, TrapCode.None;
+        },
+        5, 9 => {
+            guard off >= 0 && off < bytes.len else { return 0, TrapCode.MemoryOutOfBounds; }
+            return bytes[off], TrapCode.None;
+        },
+        6 => {
+            guard off >= 0 && off <= bytes.len - 2 else { return 0, TrapCode.MemoryOutOfBounds; }
+            return (core::read_le_u16(bytes, off) as! i16) as! u32, TrapCode.None;
+        },
+        7, 11 => {
+            guard off >= 0 && off <= bytes.len - 2 else { return 0, TrapCode.MemoryOutOfBounds; }
+            return core::read_le_u16(bytes, off), TrapCode.None;
+        },
+        8 => {
+            guard off >= 0 && off < bytes.len else { return 0, TrapCode.MemoryOutOfBounds; }
+            return (bytes[off] as! i8) as! u64, TrapCode.None;
+        },
+        10 => {
+            guard off >= 0 && off <= bytes.len - 2 else { return 0, TrapCode.MemoryOutOfBounds; }
+            return (core::read_le_u16(bytes, off) as! i16) as! u64, TrapCode.None;
+        },
+        12 => {
+            guard off >= 0 && off <= bytes.len - 4 else { return 0, TrapCode.MemoryOutOfBounds; }
+            return (core::read_le_u32(bytes, off) as! i32) as! u64, TrapCode.None;
+        },
+        _ => { return 0, TrapCode.UnsupportedOpcode; },
+    }
+}
+
+fn ext_mem_store_by_kind(inst: Instance&, ei: i64, kind: u8, addr: u64, val: u64) -> TrapCode {
+    guard ei >= 0 && ei < inst.ext_mems.len else { return TrapCode.InvalidMemoryIndex; }
+    let desc = inst.ext_mems[ei];
+    let width: u64 = match kind {
+        0, 2, 8 => 4,
+        1, 3 => 8,
+        4, 6 => 1,
+        5, 7 => 2,
+        _ => { return TrapCode.UnsupportedOpcode; },
+    };
+    guard addr <= desc.byte_length && width <= desc.byte_length - addr else { return TrapCode.MemoryOutOfBounds; }
+    let off = desc.byte_off + (addr as! i64);
+    match kind {
+        0, 2, 8 => {
+            guard off >= 0 && off <= inst.ext_mem_bytes.len - 4 else { return TrapCode.MemoryOutOfBounds; }
+            core::write_le_u32_at(inst.ext_mem_bytes[..], off, val as! u32);
+        },
+        1, 3 => {
+            guard off >= 0 && off <= inst.ext_mem_bytes.len - 8 else { return TrapCode.MemoryOutOfBounds; }
+            core::write_le_u64_at(inst.ext_mem_bytes[..], off, val);
+        },
+        4, 6 => {
+            guard off >= 0 && off < inst.ext_mem_bytes.len else { return TrapCode.MemoryOutOfBounds; }
+            inst.ext_mem_bytes[off] = (val & 0xFF) as! u8;
+        },
+        5, 7 => {
+            guard off >= 0 && off <= inst.ext_mem_bytes.len - 2 else { return TrapCode.MemoryOutOfBounds; }
+            core::write_le_u16_at(inst.ext_mem_bytes[..], off, (val & 0xFFFF) as! u16);
+        },
+        _ => { return TrapCode.UnsupportedOpcode; },
+    }
+    return TrapCode.None;
+}
+
 fn inst_memory_load(inst: const Instance&, mem_idx: u32, kind: u8, addr: u64) -> u64, TrapCode {
+    if mem_idx >= 4 {
+        return ext_mem_load_by_kind(inst, (mem_idx as i64) - 4, kind, addr);
+    }
     match mem_idx {
         0 => { return mem_load_by_kind(inst.mem, kind, addr); },
         1 => { return mem_load_by_kind(inst.mem1, kind, addr); },
         2 => { return mem_load_by_kind(inst.mem2, kind, addr); },
-        3 => { return mem_load_by_kind(inst.mem3, kind, addr); },
-        _ => { return 0, TrapCode.InvalidMemoryIndex; },
+        _ => { return mem_load_by_kind(inst.mem3, kind, addr); },
     }
 }
 
 fn inst_memory_store(inst: Instance&, mem_idx: u32, kind: u8, addr: u64, val: u64) -> TrapCode {
+    if mem_idx >= 4 {
+        return ext_mem_store_by_kind(inst, (mem_idx as i64) - 4, kind, addr, val);
+    }
     return match mem_idx {
         0 => mem_store_by_kind(inst.mem, kind, addr, val),
         1 => mem_store_by_kind(inst.mem1, kind, addr, val),
         2 => mem_store_by_kind(inst.mem2, kind, addr, val),
-        3 => mem_store_by_kind(inst.mem3, kind, addr, val),
-        _ => TrapCode.InvalidMemoryIndex,
+        _ => mem_store_by_kind(inst.mem3, kind, addr, val),
     };
 }
 
 fn inst_memory_v128_load(inst: const Instance&, mem_idx: u32, addr: u64) -> u64, u64, TrapCode {
+    if mem_idx >= 4 {
+        let ei = (mem_idx as i64) - 4;
+        guard ei >= 0 && ei < inst.ext_mems.len else { return 0, 0, TrapCode.InvalidMemoryIndex; }
+        let desc = inst.ext_mems[ei];
+        guard addr <= desc.byte_length && 16 <= desc.byte_length - addr else {
+            return 0, 0, TrapCode.MemoryOutOfBounds;
+        }
+        let off = desc.byte_off + (addr as! i64);
+        let off8 = off + 8;
+        guard off >= 0 && off <= inst.ext_mem_bytes.len - 16 && off8 >= 0 && off8 <= inst.ext_mem_bytes.len - 8 else {
+            return 0, 0, TrapCode.MemoryOutOfBounds;
+        }
+        let lo = core::read_le_u64(inst.ext_mem_bytes[..], off);
+        let hi = core::read_le_u64(inst.ext_mem_bytes[..], off8);
+        return lo, hi, TrapCode.None;
+    }
     match mem_idx {
         0 => { return load_v128(inst.mem, addr); },
         1 => { return load_v128(inst.mem1, addr); },
         2 => { return load_v128(inst.mem2, addr); },
-        3 => { return load_v128(inst.mem3, addr); },
-        _ => { return 0, 0, TrapCode.InvalidMemoryIndex; },
+        _ => { return load_v128(inst.mem3, addr); },
     }
 }
 
 fn inst_memory_v128_store(inst: Instance&, mem_idx: u32, addr: u64, lo: u64, hi: u64) -> TrapCode {
+    if mem_idx >= 4 {
+        let ei = (mem_idx as i64) - 4;
+        guard ei >= 0 && ei < inst.ext_mems.len else { return TrapCode.InvalidMemoryIndex; }
+        let desc = inst.ext_mems[ei];
+        guard addr <= desc.byte_length && 16 <= desc.byte_length - addr else { return TrapCode.MemoryOutOfBounds; }
+        let off = desc.byte_off + (addr as! i64);
+        let off8 = off + 8;
+        guard off >= 0 && off <= inst.ext_mem_bytes.len - 16 && off8 >= 0 && off8 <= inst.ext_mem_bytes.len - 8 else {
+            return TrapCode.MemoryOutOfBounds;
+        }
+        core::write_le_u64_at(inst.ext_mem_bytes[..], off, lo);
+        core::write_le_u64_at(inst.ext_mem_bytes[..], off8, hi);
+        return TrapCode.None;
+    }
     return match mem_idx {
         0 => store_v128(inst.mem, addr, lo, hi),
         1 => store_v128(inst.mem1, addr, lo, hi),
         2 => store_v128(inst.mem2, addr, lo, hi),
-        3 => store_v128(inst.mem3, addr, lo, hi),
-        _ => TrapCode.InvalidMemoryIndex,
+        _ => store_v128(inst.mem3, addr, lo, hi),
     };
 }
 

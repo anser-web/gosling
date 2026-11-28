@@ -37,7 +37,7 @@ fn parse_table_entry(mod: Module&, data: const u8[:], cursor: i64&) -> WasmError
     }
     let limits, ok_lim = parse_limits(data, cursor);
     guard ok_lim else { return WasmError.InvalidCodeBody; }
-    guard mod.tables.len < 4 else { return WasmError.TooManyTables; }
+    guard mod.tables.len < 256 else { return WasmError.TooManyTables; }
     mod.tables.push(TableType { elem_type: elem_vt, limits: limits });
     return WasmError.Ok;
 }
@@ -48,7 +48,7 @@ fn parse_memory_entry(mod: Module&, data: const u8[:], cursor: i64&) -> WasmErro
     guard limits.min <= 65536 && (!limits.has_max || limits.max <= 65536) else {
         return WasmError.MemoryLimitExceeded;
     }
-    guard mod.memories.len < 4 else { return WasmError.TooManyMemories; }
+    guard mod.memories.len < 16 else { return WasmError.TooManyMemories; }
     mod.memories.push(MemoryType { limits: limits });
     return WasmError.Ok;
 }
@@ -128,22 +128,37 @@ fn parse_import_section(mod: Module&, data: const u8[:]) -> WasmError {
                 item.kind = ExternalKind.Function;
                 item.type_idx = type_idx;
                 mod.import_funcs.push(item);
+                mod.imports.push(item);
                 mod.import_func_count += 1;
             },
             0x01 => {
                 let err_t = parse_table_entry(mod, data, cursor);
                 guard err_t == WasmError.Ok else { return err_t; }
+                let last_t = mod.tables.len - 1;
+                guard last_t >= 0 && last_t < mod.tables.len else { return WasmError.InvalidCodeBody; }
+                item.kind = ExternalKind.Table;
+                item.elem_type = mod.tables[last_t].elem_type;
+                item.limits = mod.tables[last_t].limits;
+                mod.imports.push(item);
                 mod.import_table_cnt += 1;
             },
             0x02 => {
                 let err_me = parse_memory_entry(mod, data, cursor);
                 guard err_me == WasmError.Ok else { return err_me; }
+                let last_m = mod.memories.len - 1;
+                guard last_m >= 0 && last_m < mod.memories.len else { return WasmError.InvalidCodeBody; }
+                item.kind = ExternalKind.Memory;
+                item.limits = mod.memories[last_m].limits;
+                mod.imports.push(item);
                 mod.import_mem_cnt += 1;
             },
             0x03 => {
                 let gt, err_g = parse_global_type(data, cursor);
                 guard err_g == WasmError.Ok else { return err_g; }
                 guard (mod.globals.len as u32) < mod.limits.max_globals else { return WasmError.TooManyGlobals; }
+                item.kind = ExternalKind.Global;
+                item.global_type = gt;
+                mod.imports.push(item);
                 mod.globals.push(GlobalItem {
                     global_type: gt,
                     init_val:    Val { kind: gt.val_type, bits: 0, bits_hi: 0 },
@@ -392,13 +407,13 @@ fn parse_element_section(mod: Module&, data: const u8[:]) -> WasmError {
                 guard ok_ev else { return WasmError.InvalidCodeBody; }
                 if eg >= 0 {
                     let gi: i64 = eg;
-                    guard gi < mod.globals.len && mod.globals[gi].is_import
+                    guard gi < mod.globals.len && eg <= 0x7FFFFFFE && mod.globals[gi].is_import
                         && !mod.globals[gi].global_type.is_mut
                         && mod.globals[gi].global_type.val_type == seg.elem_type
                     else {
                         return WasmError.TypeValidationFailed;
                     }
-                    mod.elem_funcs.push(REF_NULL_BITS as! u32);
+                    mod.elem_funcs.push(ELEM_GLOBAL_FLAG | (eg as! u32));
                 } else {
                     guard ev.kind == seg.elem_type else { return WasmError.TypeValidationFailed; }
                     if ev.kind == ValType.FuncRef && ev.bits != REF_NULL_BITS {

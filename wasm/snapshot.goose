@@ -13,26 +13,30 @@ import .wasi;
 import .state;
 
 // Reusable caller-owned snapshot of a sandboxed `Instance`.
-// Captures all 4 linear memories, all 4 tables, globals, segment drop flags, fuel, WASI, and VFS state.
+// Captures all linear memories, all tables, globals, segment drop flags, fuel, WASI, and VFS state.
 root struct InstanceSnapshot {
-    limits:         SandboxLimits = SandboxLimits { .. },
-    mem:            Memory        = Memory { .. },
-    mem1:           Memory        = Memory { .. },
-    mem2:           Memory        = Memory { .. },
-    mem3:           Memory        = Memory { .. },
-    tbl:            Table         = Table { .. },
-    tbl1:           Table         = Table { .. },
-    tbl2:           Table         = Table { .. },
-    tbl3:           Table         = Table { .. },
-    globals:        u64[>..]      = [],
-    globals_hi:     u64[>..]      = [],
-    data_dropped:   bool[>..]     = [],
-    elem_dropped:   bool[>..]     = [],
-    wasi:           WasiContext   = WasiContext { .. },
-    vfs:            WasiVfs       = WasiVfs { .. },
-    fuel_remaining: u64           = 0,
-    fuel_enabled:   bool          = true,
-    valid:          bool          = false,
+    limits:         SandboxLimits     = SandboxLimits { .. },
+    mem:            Memory            = Memory { .. },
+    mem1:           Memory            = Memory { .. },
+    mem2:           Memory            = Memory { .. },
+    mem3:           Memory            = Memory { .. },
+    tbl:            Table             = Table { .. },
+    tbl1:           Table             = Table { .. },
+    tbl2:           Table             = Table { .. },
+    tbl3:           Table             = Table { .. },
+    ext_mems:       ExtMemDesc[>..]   = [],
+    ext_mem_bytes:  u8[>..]           = [],
+    ext_tbls:       ExtTableDesc[>..] = [],
+    ext_tbl_elems:  u32[>..]          = [],
+    globals:        u64[>..]          = [],
+    globals_hi:     u64[>..]          = [],
+    data_dropped:   bool[>..]         = [],
+    elem_dropped:   bool[>..]         = [],
+    wasi:           WasiContext       = WasiContext { .. },
+    vfs:            WasiVfs           = WasiVfs { .. },
+    fuel_remaining: u64               = 0,
+    fuel_enabled:   bool              = true,
+    valid:          bool              = false,
 }
 
 fn copy_memory_state(dst: Memory&, src: const Memory&) {
@@ -69,6 +73,30 @@ fn copy_bool_arena(dst: bool[>..]&, src: const bool[:]) {
     if n > 0 && n <= dst.len && n <= src.len { dst[0..n].move_from(src[0..n]); }
 }
 
+fn copy_u8_arena(dst: u8[>..]&, src: const u8[:]) {
+    let n = src.len;
+    if dst.len != n { dst.resize(n, 0); }
+    if n > 0 && n <= dst.len && n <= src.len { dst[0..n].move_from(src[0..n]); }
+}
+
+fn copy_u32_arena(dst: u32[>..]&, src: const u32[:]) {
+    let n = src.len;
+    if dst.len != n { dst.resize(n, 0); }
+    if n > 0 && n <= dst.len && n <= src.len { dst[0..n].move_from(src[0..n]); }
+}
+
+fn copy_ext_mems(dst: ExtMemDesc[>..]&, src: const ExtMemDesc[:]) {
+    let n = src.len;
+    if dst.len != n { dst.resize(n, ExtMemDesc { .. }); }
+    if n > 0 && n <= dst.len && n <= src.len { dst[0..n].move_from(src[0..n]); }
+}
+
+fn copy_ext_tbls(dst: ExtTableDesc[>..]&, src: const ExtTableDesc[:]) {
+    let n = src.len;
+    if dst.len != n { dst.resize(n, ExtTableDesc { .. }); }
+    if n > 0 && n <= dst.len && n <= src.len { dst[0..n].move_from(src[0..n]); }
+}
+
 fn copy_vfs_state(dst: WasiVfs&, src: const WasiVfs&) {
     dst.max_bytes = src.max_bytes;
     dst.next_inode = src.next_inode;
@@ -97,6 +125,10 @@ fn snapshot_instance(snap: InstanceSnapshot&, inst: const Instance&) -> bool {
     copy_table_state(snap.tbl1, inst.tbl1);
     copy_table_state(snap.tbl2, inst.tbl2);
     copy_table_state(snap.tbl3, inst.tbl3);
+    copy_ext_mems(snap.ext_mems, inst.ext_mems[..]);
+    copy_u8_arena(snap.ext_mem_bytes, inst.ext_mem_bytes[..]);
+    copy_ext_tbls(snap.ext_tbls, inst.ext_tbls[..]);
+    copy_u32_arena(snap.ext_tbl_elems, inst.ext_tbl_elems[..]);
     copy_u64_arena(snap.globals, inst.globals[..]);
     copy_u64_arena(snap.globals_hi, inst.globals_hi[..]);
     copy_bool_arena(snap.data_dropped, inst.data_dropped[..]);
@@ -122,6 +154,10 @@ fn restore_instance(inst: Instance&, snap: const InstanceSnapshot&) -> bool {
     copy_table_state(inst.tbl1, snap.tbl1);
     copy_table_state(inst.tbl2, snap.tbl2);
     copy_table_state(inst.tbl3, snap.tbl3);
+    copy_ext_mems(inst.ext_mems, snap.ext_mems[..]);
+    copy_u8_arena(inst.ext_mem_bytes, snap.ext_mem_bytes[..]);
+    copy_ext_tbls(inst.ext_tbls, snap.ext_tbls[..]);
+    copy_u32_arena(inst.ext_tbl_elems, snap.ext_tbl_elems[..]);
     copy_u64_arena(inst.globals, snap.globals[..]);
     copy_u64_arena(inst.globals_hi, snap.globals_hi[..]);
     copy_bool_arena(inst.data_dropped, snap.data_dropped[..]);
@@ -170,6 +206,13 @@ fn fork_instance(
         return false;
     }
 
+    for &em in src.ext_mems {
+        guard em.pages <= cap_pages else { return false; }
+    }
+    for &et in src.ext_tbls {
+        guard et.size <= limits.max_table_elements else { return false; }
+    }
+
     dst.limits = limits;
     copy_memory_state(dst.mem, src.mem);
     copy_memory_state(dst.mem1, src.mem1);
@@ -179,6 +222,12 @@ fn fork_instance(
     clamp_memory_limit(dst.mem1, cap_pages);
     clamp_memory_limit(dst.mem2, cap_pages);
     clamp_memory_limit(dst.mem3, cap_pages);
+    copy_ext_mems(dst.ext_mems, src.ext_mems[..]);
+    copy_u8_arena(dst.ext_mem_bytes, src.ext_mem_bytes[..]);
+    for &em in dst.ext_mems {
+        em.hard_max_pages = cap_pages;
+        em.max_pages = if em.has_max { min(em.max_pages, cap_pages) } else { cap_pages };
+    }
 
     copy_table_state(dst.tbl, src.tbl);
     copy_table_state(dst.tbl1, src.tbl1);
@@ -188,6 +237,12 @@ fn fork_instance(
     clamp_table_limit(dst.tbl1, limits.max_table_elements);
     clamp_table_limit(dst.tbl2, limits.max_table_elements);
     clamp_table_limit(dst.tbl3, limits.max_table_elements);
+    copy_ext_tbls(dst.ext_tbls, src.ext_tbls[..]);
+    copy_u32_arena(dst.ext_tbl_elems, src.ext_tbl_elems[..]);
+    for &et in dst.ext_tbls {
+        et.hard_max = limits.max_table_elements;
+        et.max_size = if et.has_max { min(et.max_size, limits.max_table_elements) } else { limits.max_table_elements };
+    }
 
     copy_u64_arena(dst.globals, src.globals[..]);
     copy_u64_arena(dst.globals_hi, src.globals_hi[..]);

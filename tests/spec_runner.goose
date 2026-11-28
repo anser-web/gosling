@@ -243,6 +243,10 @@ fn trap_matches_text(trap: gosling::TrapCode, text: const u8[:]) -> bool {
     if text == "call stack exhausted" {
         return trap == gosling::TrapCode.CallStackExhausted || trap == gosling::TrapCode.ValueStackExhausted;
     }
+    if text == "unknown import" { return trap == gosling::TrapCode.UnknownImport; }
+    if text == "incompatible import type" { return trap == gosling::TrapCode.IncompatibleImportType; }
+    if text == "data segment does not fit" { return trap == gosling::TrapCode.MemoryOutOfBounds; }
+    if text == "elements segment does not fit" { return trap == gosling::TrapCode.TableOutOfBounds; }
     return true;
 }
 
@@ -552,6 +556,157 @@ fn check_negative_module(
     else { print("FAIL\t", line_s, "\t", tag, "\texpected uninstantiable (", exp_text, ") got None\n"); }
 }
 
+fn exec_store_return_or_action(
+    line_s:   const u8[:],
+    is_act:   bool,
+    act_ty:   const u8[:],
+    mod_name: const u8[:],
+    field:    const u8[:],
+    args:     const gosling::Val[:],
+    exps:     const ExpectedVal[:],
+    mode:     u8,
+    link_i:   gosling::Linker&,
+    mod_i:    const gosling::Module&,
+    inst_i:   gosling::Instance&,
+    jit_i:    gosling::JitModule&,
+    link_j:   gosling::Linker&,
+    mod_j:    const gosling::Module&,
+    inst_j:   gosling::Instance&,
+    jit_j:    gosling::JitModule&,
+    cur_si:   i64,
+    cur_sj:   i64,
+) {
+    let si = if mod_name.len > 0 { gosling::linker_find_module(link_i, mod_name) } else { cur_si };
+    let sj = if mod_name.len > 0 { gosling::linker_find_module(link_j, mod_name) } else { cur_sj };
+    var res_i: gosling::Val[..32] = [];
+    var res_j: gosling::Val[..32] = [];
+    var tr_i = gosling::TrapCode.None;
+    var tr_j = gosling::TrapCode.None;
+    if act_ty == "get" {
+        if mode != MODE_JIT {
+            let v, ok = gosling::linker_get_global(link_i, mod_i, inst_i, si, field);
+            if ok { res_i.push(v); } else { tr_i = gosling::TrapCode.InvalidGlobalIndex; }
+        }
+        if mode != MODE_INTERP {
+            let v, ok = gosling::linker_get_global(link_j, mod_j, inst_j, sj, field);
+            if ok { res_j.push(v); } else { tr_j = gosling::TrapCode.InvalidGlobalIndex; }
+        }
+    } else {
+        if mode != MODE_JIT { tr_i = gosling::linker_call(link_i, mod_i, inst_i, jit_i, si, field, args, false, res_i); }
+        if mode != MODE_INTERP { tr_j = gosling::linker_call(link_j, mod_j, inst_j, jit_j, sj, field, args, true, res_j); }
+    }
+    let ok_i = mode == MODE_JIT || (tr_i == gosling::TrapCode.None && (is_act || check_results(res_i[..], exps)));
+    let ok_j = mode == MODE_INTERP || (tr_j == gosling::TrapCode.None && (is_act || check_results(res_j[..], exps)));
+    if ok_i && ok_j {
+        if mode == MODE_BOTH && !is_act && !results_bit_equal(res_i[..], res_j[..]) {
+            var d: u8[>..] = [];
+            d.append("interp="); format_val_list(d, res_i[..]); d.append(" jit="); format_val_list(d, res_j[..]);
+            print("DIFF\t", line_s, "\t", d[..], "\n");
+            return;
+        }
+        let tag = if mode == MODE_BOTH { "both" } else if mode == MODE_JIT { "jit" } else { "interp" };
+        print("OK\t", line_s, "\t", tag, "\n");
+        return;
+    }
+    var dbg: u8[>..] = [];
+    if !ok_i {
+        dbg.append("interp ");
+        if tr_i != gosling::TrapCode.None { dbg.append("trap="); dbg.append(gosling::trap_code_name(tr_i)); }
+        else { dbg.append("got="); format_val_list(dbg, res_i[..]); }
+    }
+    if !ok_j {
+        if dbg.len > 0 { dbg.append("; "); }
+        dbg.append("jit ");
+        if tr_j != gosling::TrapCode.None { dbg.append("trap="); dbg.append(gosling::trap_code_name(tr_j)); }
+        else { dbg.append("got="); format_val_list(dbg, res_j[..]); }
+    }
+    let who = if !ok_i && !ok_j { "both" } else if !ok_i { "interp" } else { "jit" };
+    print("FAIL\t", line_s, "\t", who, "\t", dbg[..], "\n");
+}
+
+fn exec_store_trap_or_exh(
+    line_s:   const u8[:],
+    mod_name: const u8[:],
+    field:    const u8[:],
+    exp_text: const u8[:],
+    args:     const gosling::Val[:],
+    mode:     u8,
+    link_i:   gosling::Linker&,
+    mod_i:    const gosling::Module&,
+    inst_i:   gosling::Instance&,
+    jit_i:    gosling::JitModule&,
+    link_j:   gosling::Linker&,
+    mod_j:    const gosling::Module&,
+    inst_j:   gosling::Instance&,
+    jit_j:    gosling::JitModule&,
+    cur_si:   i64,
+    cur_sj:   i64,
+) {
+    let si = if mod_name.len > 0 { gosling::linker_find_module(link_i, mod_name) } else { cur_si };
+    let sj = if mod_name.len > 0 { gosling::linker_find_module(link_j, mod_name) } else { cur_sj };
+    var res_i: gosling::Val[..32] = [];
+    var res_j: gosling::Val[..32] = [];
+    let tr_i = if mode != MODE_JIT { gosling::linker_call(link_i, mod_i, inst_i, jit_i, si, field, args, false, res_i) } else { gosling::TrapCode.None };
+    let tr_j = if mode != MODE_INTERP { gosling::linker_call(link_j, mod_j, inst_j, jit_j, sj, field, args, true, res_j) } else { gosling::TrapCode.None };
+    let ok_i = mode == MODE_JIT || trap_matches_text(tr_i, exp_text);
+    let ok_j = mode == MODE_INTERP || trap_matches_text(tr_j, exp_text);
+    if ok_i && ok_j {
+        if mode == MODE_BOTH && tr_i != tr_j {
+            print("DIFF\t", line_s, "\ttrap interp=", gosling::trap_code_name(tr_i), " jit=", gosling::trap_code_name(tr_j), "\n");
+            return;
+        }
+        let tag = if mode == MODE_BOTH { "both" } else if mode == MODE_JIT { "jit" } else { "interp" };
+        print("OK\t", line_s, "\t", tag, "\n");
+        return;
+    }
+    let who = if !ok_i && !ok_j { "both" } else if !ok_i { "interp" } else { "jit" };
+    print("FAIL\t", line_s, "\t", who, "\twant=", exp_text, " interp=", gosling::trap_code_name(tr_i), " jit=", gosling::trap_code_name(tr_j), "\n");
+}
+
+fn check_store_negative_module(
+    cmd:      const u8[:],
+    line_s:   const u8[:],
+    path:     const u8[:],
+    exp_text: const u8[:],
+    mode:     u8,
+    limits:   gosling::SandboxLimits,
+    wasm_buf: u8[>..]&,
+    test_mod: gosling::Module&,
+    link_i:   gosling::Linker&,
+    mod_i:    gosling::Module&,
+    inst_i:   gosling::Instance&,
+    jit_i:    gosling::JitModule&,
+    link_j:   gosling::Linker&,
+    mod_j:    gosling::Module&,
+    inst_j:   gosling::Instance&,
+    jit_j:    gosling::JitModule&,
+) {
+    let tag = if mode == MODE_BOTH { "both" } else if mode == MODE_JIT { "jit" } else { "interp" };
+    wasm_buf.clear();
+    guard read_file(path, wasm_buf) else { print("FAIL\t", line_s, "\t", tag, "\tfailed to read wasm\n"); return; }
+    let err = gosling::parse_module(test_mod, wasm_buf[..], limits, true);
+    if err != gosling::WasmError.Ok {
+        print("FAIL\t", line_s, "\t", tag, "\t", cmd, " parse err: ", gosling::wasm_error_name(err), "\n");
+        return;
+    }
+    var tr_i = gosling::TrapCode.None;
+    var tr_j = gosling::TrapCode.None;
+    if mode != MODE_JIT { let _, t = gosling::linker_instantiate(link_i, mod_i, inst_i, jit_i, test_mod, "", false); tr_i = t; }
+    if mode != MODE_INTERP { let _, t = gosling::linker_instantiate(link_j, mod_j, inst_j, jit_j, test_mod, "", true); tr_j = t; }
+    let ok_i = mode == MODE_JIT || trap_matches_text(tr_i, exp_text);
+    let ok_j = mode == MODE_INTERP || trap_matches_text(tr_j, exp_text);
+    if ok_i && ok_j {
+        if mode == MODE_BOTH && tr_i != tr_j {
+            print("DIFF\t", line_s, "\ttrap interp=", gosling::trap_code_name(tr_i), " jit=", gosling::trap_code_name(tr_j), "\n");
+            return;
+        }
+        print("OK\t", line_s, "\t", tag, "\n");
+        return;
+    }
+    let who = if !ok_i && !ok_j { "both" } else if !ok_i { "interp" } else { "jit" };
+    print("FAIL\t", line_s, "\t", who, "\twant=", exp_text, " interp=", gosling::trap_code_name(tr_i), " jit=", gosling::trap_code_name(tr_j), "\n");
+}
+
 fn run_batch(manifest_path: const u8[:], mode: u8) -> bool {
     var manifest: u8[>..] = [];
     guard read_file(manifest_path, manifest) else { print("ERROR\t0\tfailed to read manifest\n"); return false; }
@@ -562,9 +717,21 @@ fn run_batch(manifest_path: const u8[:], mode: u8) -> bool {
     var cur_jit = gosling::JitModule { .. };
     defer gosling::jit_free(cur_jit);
     var cur_loaded = false;
+
+    var use_linker = false;
+    var link_i = gosling::Linker { .. };
+    var link_j = gosling::Linker { .. };
+    var lmod_i = gosling::Module { .. };
+    var lmod_j = gosling::Module { .. };
+    var ljit_i = gosling::JitModule { .. };
+    defer gosling::jit_free(ljit_i);
+    var cur_si: i64 = -1;
+    var cur_sj: i64 = -1;
+
     var test_mod = gosling::Module { .. };
     var test_inst = gosling::Instance { .. };
     var wasm_buf:  u8[>..]            = [];
+    var mod_buf:   u8[>..]            = [];
     var field_buf: u8[>..]            = [];
     var args_buf:  gosling::Val[..64] = [];
     var exps_buf:  ExpectedVal[..32]  = [];
@@ -577,56 +744,130 @@ fn run_batch(manifest_path: const u8[:], mode: u8) -> bool {
         guard parts.len >= 3 else { continue; }
         let cmd = parts[0];
         let line_s = parts[1];
+        if cmd == "LINK_MODE" {
+            use_linker = true;
+            if mode != MODE_JIT { gosling::linker_init(link_i, lmod_i, cur_inst_i, ljit_i, limits, true); }
+            if mode != MODE_INTERP { gosling::linker_init(link_j, lmod_j, cur_inst_j, cur_jit, limits, true); }
+            cur_si = -1;
+            cur_sj = -1;
+            continue;
+        }
         if cmd == "M" && parts.len >= 4 {
+            if use_linker {
+                unescape_field(parts[2], mod_buf);
+                wasm_buf.clear();
+                guard read_file(parts[3], wasm_buf) else { print("FAIL\t", line_s, "\t", tag, "\tfailed to read wasm\n"); continue; }
+                let err = gosling::parse_module(test_mod, wasm_buf[..], limits, true);
+                if err != gosling::WasmError.Ok {
+                    print("FAIL\t", line_s, "\t", tag, "\tparse_module error: ", gosling::wasm_error_name(err), "\n");
+                    continue;
+                }
+                var tr_i = gosling::TrapCode.None;
+                var tr_j = gosling::TrapCode.None;
+                if mode != MODE_JIT {
+                    let s, t = gosling::linker_instantiate(link_i, lmod_i, cur_inst_i, ljit_i, test_mod, mod_buf[..], false);
+                    tr_i = t;
+                    if t == gosling::TrapCode.None { cur_si = s; }
+                }
+                if mode != MODE_INTERP {
+                    let s, t = gosling::linker_instantiate(link_j, lmod_j, cur_inst_j, cur_jit, test_mod, mod_buf[..], true);
+                    tr_j = t;
+                    if t == gosling::TrapCode.None { cur_sj = s; }
+                }
+                if tr_i == gosling::TrapCode.None && tr_j == gosling::TrapCode.None {
+                    print("OK\t", line_s, "\t", tag, "\n");
+                } else {
+                    print("FAIL\t", line_s, "\t", tag, "\tinstantiate interp=", gosling::trap_code_name(tr_i), " jit=", gosling::trap_code_name(tr_j), "\n");
+                }
+                continue;
+            }
             let ok, msg = load_module_slot(cur_mod, cur_inst_i, cur_inst_j, cur_jit, wasm_buf, parts[3], mode, limits);
             cur_loaded = ok;
             if ok { print("OK\t", line_s, "\t", tag, "\n"); }
             else { print("FAIL\t", line_s, "\t", tag, "\t", msg[..], "\n"); }
-        } else if cmd == "INV" || cmd == "MAL" || cmd == "UNINST" {
+        } else if cmd == "REG" && parts.len >= 4 {
+            unescape_field(parts[2], field_buf);
+            unescape_field(parts[3], mod_buf);
+            var ok_i = true;
+            var ok_j = true;
+            if mode != MODE_JIT {
+                let si = if mod_buf.len > 0 { gosling::linker_find_module(link_i, mod_buf[..]) } else { cur_si };
+                ok_i = gosling::linker_register(link_i, si, field_buf[..]);
+            }
+            if mode != MODE_INTERP {
+                let sj = if mod_buf.len > 0 { gosling::linker_find_module(link_j, mod_buf[..]) } else { cur_sj };
+                ok_j = gosling::linker_register(link_j, sj, field_buf[..]);
+            }
+            if ok_i && ok_j { print("OK\t", line_s, "\t", tag, "\n"); }
+            else { print("FAIL\t", line_s, "\t", tag, "\tregister failed\n"); }
+        } else if cmd == "INV" || cmd == "MAL" || cmd == "UNINST" || cmd == "UNLINK" {
             let txt: const u8[:] = if parts.len >= 4 { parts[3] } else { "" };
-            check_negative_module(cmd, line_s, parts[2], txt, mode, limits, wasm_buf, test_mod, test_inst);
-        } else if (cmd == "RET" || cmd == "ACT") && parts.len >= 6 {
-            guard cur_loaded else { print("FAIL\t", line_s, "\t", tag, "\tno loaded module\n"); continue; }
-            unescape_field(parts[3], field_buf);
-            let nargs, ok_na = parse_int(parts[4], 10);
-            guard ok_na && nargs >= 0 && 5 + nargs < parts.len else { continue; }
+            if use_linker && (cmd == "UNINST" || cmd == "UNLINK") {
+                check_store_negative_module(
+                    cmd, line_s, parts[2], txt, mode, limits, wasm_buf, test_mod,
+                    link_i, lmod_i, cur_inst_i, ljit_i, link_j, lmod_j, cur_inst_j, cur_jit,
+                );
+            } else {
+                check_negative_module(cmd, line_s, parts[2], txt, mode, limits, wasm_buf, test_mod, test_inst);
+            }
+        } else if (cmd == "RET" || cmd == "ACT") && parts.len >= 7 {
+            unescape_field(parts[3], mod_buf);
+            unescape_field(parts[4], field_buf);
+            let nargs, ok_na = parse_int(parts[5], 10);
+            guard ok_na && nargs >= 0 && 6 + nargs < parts.len else { continue; }
             args_buf.clear();
             var pok = true;
             for i in nargs {
-                let v, ov = parse_val_arg(parts[5 + i]);
+                let v, ov = parse_val_arg(parts[6 + i]);
                 if !ov || args_buf.len >= args_buf.cap { pok = false; break; }
                 args_buf.push(v);
             }
-            let nexps, ok_ne = parse_int(parts[5 + nargs], 10);
-            guard pok && ok_ne && nexps >= 0 && 6 + nargs + nexps <= parts.len else {
+            let nexps, ok_ne = parse_int(parts[6 + nargs], 10);
+            guard pok && ok_ne && nexps >= 0 && 7 + nargs + nexps <= parts.len else {
                 print("FAIL\t", line_s, "\t", tag, "\tmanifest parse error\n");
                 continue;
             }
             exps_buf.clear();
             for i in nexps {
-                let ev, oe = parse_expected_val(parts[6 + nargs + i]);
+                let ev, oe = parse_expected_val(parts[7 + nargs + i]);
                 if !oe || exps_buf.len >= exps_buf.cap { pok = false; break; }
                 exps_buf.push(ev);
             }
             guard pok else { print("FAIL\t", line_s, "\t", tag, "\texpected parse error\n"); continue; }
-            exec_return_or_action(
-                line_s, cmd == "ACT", parts[2], field_buf[..], args_buf[..], exps_buf[..],
-                mode, cur_mod, cur_inst_i, cur_inst_j, cur_jit,
-            );
-        } else if (cmd == "TRAP" || cmd == "EXH") && parts.len >= 5 {
-            guard cur_loaded else { print("FAIL\t", line_s, "\t", tag, "\tno loaded module\n"); continue; }
-            unescape_field(parts[2], field_buf);
-            let nargs, ok_na = parse_int(parts[4], 10);
-            guard ok_na && nargs >= 0 && 5 + nargs <= parts.len else { continue; }
+            if use_linker {
+                exec_store_return_or_action(
+                    line_s, cmd == "ACT", parts[2], mod_buf[..], field_buf[..], args_buf[..], exps_buf[..],
+                    mode, link_i, lmod_i, cur_inst_i, ljit_i, link_j, lmod_j, cur_inst_j, cur_jit, cur_si, cur_sj,
+                );
+            } else {
+                guard cur_loaded else { print("FAIL\t", line_s, "\t", tag, "\tno loaded module\n"); continue; }
+                exec_return_or_action(
+                    line_s, cmd == "ACT", parts[2], field_buf[..], args_buf[..], exps_buf[..],
+                    mode, cur_mod, cur_inst_i, cur_inst_j, cur_jit,
+                );
+            }
+        } else if (cmd == "TRAP" || cmd == "EXH") && parts.len >= 6 {
+            unescape_field(parts[2], mod_buf);
+            unescape_field(parts[3], field_buf);
+            let nargs, ok_na = parse_int(parts[5], 10);
+            guard ok_na && nargs >= 0 && 6 + nargs <= parts.len else { continue; }
             args_buf.clear();
             var pok = true;
             for i in nargs {
-                let v, ov = parse_val_arg(parts[5 + i]);
+                let v, ov = parse_val_arg(parts[6 + i]);
                 if !ov || args_buf.len >= args_buf.cap { pok = false; break; }
                 args_buf.push(v);
             }
             guard pok else { print("FAIL\t", line_s, "\t", tag, "\ttrap arg parse error\n"); continue; }
-            exec_trap_or_exh(line_s, field_buf[..], parts[3], args_buf[..], mode, cur_mod, cur_inst_i, cur_inst_j, cur_jit);
+            if use_linker {
+                exec_store_trap_or_exh(
+                    line_s, mod_buf[..], field_buf[..], parts[4], args_buf[..], mode,
+                    link_i, lmod_i, cur_inst_i, ljit_i, link_j, lmod_j, cur_inst_j, cur_jit, cur_si, cur_sj,
+                );
+            } else {
+                guard cur_loaded else { print("FAIL\t", line_s, "\t", tag, "\tno loaded module\n"); continue; }
+                exec_trap_or_exh(line_s, field_buf[..], parts[4], args_buf[..], mode, cur_mod, cur_inst_i, cur_inst_j, cur_jit);
+            }
         }
     }
     return true;

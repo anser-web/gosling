@@ -65,6 +65,7 @@ struct CompState {
     block_ops:         u32            = 0,
     slot_overflow:     bool           = false,
     ext_locals:        bool           = false,
+    for_linking:       bool           = false,
     local_fast:        ValType[64]    = default<ValType[64]>(),
     vstack:            VSlot[..256]   = [],
     ctrl:              CompCtrl[>..<] = [],

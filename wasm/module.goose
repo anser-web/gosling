@@ -11,8 +11,9 @@ import .types;
 import .leb128;
 import .ir;
 
-const WASM_MAGIC:   u32 = 0x6D736100; // \0asm in little-endian
-const WASM_VERSION: u32 = 0x00000001;
+const WASM_MAGIC:       u32 = 0x6D736100; // \0asm in little-endian
+const WASM_VERSION:     u32 = 0x00000001;
+const ELEM_GLOBAL_FLAG: u32 = 0x80000000; // Marks `global.get g` element expressions in `elem_funcs`
 
 enum ExternalKind {
     Function,
@@ -34,6 +35,7 @@ struct ImportItem {
     field_name:  u8[..128]    = [],
     kind:        ExternalKind = ExternalKind.Function,
     type_idx:    u32          = 0,
+    elem_type:   ValType      = ValType.FuncRef,
     limits:      Limits       = Limits { .. },
     global_type: GlobalType   = GlobalType { .. },
 }
@@ -98,11 +100,12 @@ root struct Module {
     data_count:        i64                 = -1,
     validated:         bool                = false,
     uses_v128:         bool                = false,
-    tables:            TableType[..4]      = [],
-    memories:          MemoryType[..4]     = [],
+    tables:            TableType[>..]      = [],
+    memories:          MemoryType[>..]     = [],
     raw_wasm:          u8[>..]             = [],
     types:             FuncType[>..]       = [],
     type_vals:         ValType[>..]        = [],
+    imports:           ImportItem[>..]     = [],
     import_funcs:      ImportItem[>..]     = [],
     funcs:             FunctionBody[>..]   = [],
     func_declared:     bool[>..]           = [],
@@ -126,11 +129,12 @@ fn reset_module(mod: Module&) {
     mod.data_count = -1;
     mod.validated = false;
     mod.uses_v128 = false;
-    mod.tables.clear();
-    mod.memories.clear();
+    if mod.tables.len > 0 { mod.tables.clear(); }
+    if mod.memories.len > 0 { mod.memories.clear(); }
     if mod.raw_wasm.len > 0 { mod.raw_wasm.clear(); }
     if mod.types.len > 0 { mod.types.clear(); }
     if mod.type_vals.len > 0 { mod.type_vals.clear(); }
+    if mod.imports.len > 0 { mod.imports.clear(); }
     if mod.import_funcs.len > 0 { mod.import_funcs.clear(); }
     if mod.funcs.len > 0 { mod.funcs.clear(); }
     if mod.func_declared.len > 0 { mod.func_declared.clear(); }

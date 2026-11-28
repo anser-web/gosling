@@ -345,8 +345,8 @@ fn exec_cold_bulk(inst: Instance&, mod: const Module&, exec: ExecState&, fp: i64
             let dst = fregs[ins.r0] as! u32;
             let src_offset = fregs[ins.r1] as! u32;
             let count = fregs[ins.r2] as! u32;
-            let tbl_idx = (ins.imm >> 20) & 0xF;
-            let elem_idx = ins.imm & 0x000FFFFF;
+            let tbl_idx = (ins.imm >> 16) & 0xFF;
+            let elem_idx = ins.imm & 0xFFFF;
             guard elem_idx < mod.elem_segments.len && elem_idx < inst.elem_dropped.len else {
                 return TrapCode.TableOutOfBounds;
             }
@@ -379,8 +379,8 @@ fn exec_cold_bulk(inst: Instance&, mod: const Module&, exec: ExecState&, fp: i64
             return TrapCode.None;
         },
         OP_FC_TABLE_COPY => {
-            let dst_t = (ins.imm >> 4) & 0xF;
-            let src_t = ins.imm & 0xF;
+            let dst_t = (ins.imm >> 8) & 0xFF;
+            let src_t = ins.imm & 0xFF;
             return inst_table_copy(
                 inst, dst_t, src_t, fregs[ins.r0] as! u32, fregs[ins.r1] as! u32, fregs[ins.r2] as! u32,
             );
@@ -563,7 +563,7 @@ fn enter_tail_callee(
     return false, StepEvent { .. };
 }
 
-// Executes cold multi-memory load/store (`mem_idx` 1..3) for scalar and v128 memory ops.
+// Executes cold multi-memory load/store (`mem_idx` 0..15) for scalar and v128 memory ops.
 fn exec_cold_mem_idx(inst: Instance&, fp: i64, ins: IrInstr) -> TrapCode {
     let f_end = fp + MAX_FRAME_SLOTS;
     guard fp >= 0 && fp <= f_end && f_end <= inst.regs.len else { return TrapCode.ValueStackExhausted; }
@@ -571,8 +571,8 @@ fn exec_cold_mem_idx(inst: Instance&, fp: i64, ins: IrInstr) -> TrapCode {
     guard fregs.len == MAX_FRAME_SLOTS else { return TrapCode.ValueStackExhausted; }
     let eff = (fregs[ins.r1] as! u32) as u64 + ins.imm;
     if ins.op == IrOp.MemLoadIdx {
-        let mem_idx: u32 = ins.r2 >> 6;
-        let kind:    u8  = ins.r2 & 0x3F;
+        let mem_idx: u32 = ins.r2 >> 4;
+        let kind:    u8  = ins.r2 & 0x0F;
         if kind == MEM_KIND_V128_LOAD {
             guard f_end <= inst.v128_hi.len else { return TrapCode.ValueStackExhausted; }
             let fhi = inst.v128_hi[fp..f_end];
@@ -588,8 +588,8 @@ fn exec_cold_mem_idx(inst: Instance&, fp: i64, ins: IrInstr) -> TrapCode {
         fregs[ins.r0] = v;
         return TrapCode.None;
     }
-    let mem_idx: u32 = ins.r0 >> 6;
-    let kind:    u8  = ins.r0 & 0x3F;
+    let mem_idx: u32 = ins.r0 >> 4;
+    let kind:    u8  = ins.r0 & 0x0F;
     if kind == MEM_KIND_V128_STORE {
         guard f_end <= inst.v128_hi.len else { return TrapCode.ValueStackExhausted; }
         let fhi = inst.v128_hi[fp..f_end];
