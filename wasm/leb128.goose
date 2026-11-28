@@ -7,275 +7,135 @@ namespace gosling;
 
 import std;
 
-// Decodes an unsigned 32-bit integer in LEB128 format from data starting at cursor.
-// Advances cursor by the number of bytes consumed.
-// Rejects overlong encodings exceeding 5 bytes or overflow beyond 32 bits.
-fn decode_u32_leb(data: const u8[:], cursor: i64&) -> u32, bool {
-    guard cursor < data.len else { return 0, false; }
-
-    // Fast-path: 1-byte unsigned LEB128 (0..127 accounts for majority of Wasm immediates)
-    let first_byte = data[cursor];
-    if (first_byte & 0x80) == 0 {
-        cursor += 1;
-        return first_byte, true;
-    }
-
-    var result:     u32 = first_byte & 0x7F;
-    var shift:      u32 = 7;
-    var bytes_read: i64 = 1;
+fn decode_uleb(data: const u8[:], cursor: i64&, max_bytes: i64, last_forbid: u8) -> u64, bool {
+    guard cursor >= 0 && cursor < data.len else { return 0, false; }
+    let first = data[cursor];
     cursor += 1;
-
-    while cursor < data.len {
-        let byte_val = data[cursor];
-        cursor += 1;
-        bytes_read += 1;
-
-        let payload = (byte_val & 0x7F) as u32;
-
-        if bytes_read == 5 {
-            // In a 5-byte u32 LEB128, shift is 28; bits above bit 31 (i.e. payload & 0xF0) must be 0,
-            // and continuation bit cannot be set on byte 5.
-            if (payload & 0xF0) != 0 || (byte_val & 0x80) != 0 {
-                return 0, false;
-            }
-        } else if bytes_read > 5 {
+    if (first & 0x80) == 0 {
+        return first, true;
+    }
+    var result: u64 = first & 0x7F;
+    var shift:  u32 = 7;
+    let rem = min(max_bytes - 1, data.len - cursor);
+    let base = cursor;
+    for i in rem {
+        let b = data[base + i];
+        cursor = base + i + 1;
+        let payload = b & 0x7F;
+        if i + 2 == max_bytes && ((payload & last_forbid) != 0 || (b & 0x80) != 0) {
             return 0, false;
         }
-
-        result |= payload << shift;
+        result |= (payload as u64) << shift;
         shift += 7;
-
-        if (byte_val & 0x80) == 0 {
+        if (b & 0x80) == 0 {
             return result, true;
         }
     }
-
     return 0, false;
 }
 
-// Decodes a signed 32-bit integer in LEB128 format from data starting at cursor.
-// Advances cursor by the number of bytes consumed.
-fn decode_i32_leb(data: const u8[:], cursor: i64&) -> i32, bool {
-    guard cursor < data.len else { return 0, false; }
-
-    // Fast-path: 1-byte signed LEB128 (-64..63)
-    let first_byte = data[cursor];
-    if (first_byte & 0x80) == 0 {
-        cursor += 1;
-        let s = if (first_byte & 0x40) != 0 {
-            ((first_byte as u32) | 0xFFFFFF80) as! i32
+fn decode_sleb(
+    data:      const u8[:],
+    cursor:    i64&,
+    max_bytes: i64,
+    bits:      u32,
+    sign_mask: u8,
+    ext_mask:  u8,
+) -> i64, bool {
+    guard cursor >= 0 && cursor < data.len else { return 0, false; }
+    let first = data[cursor];
+    cursor += 1;
+    if (first & 0x80) == 0 {
+        let v = if (first & 0x40) != 0 {
+            ((first as u64) | 0xFFFFFFFFFFFFFF80) as! i64
         } else {
-            first_byte as! i32
+            first as! i64
         };
-        return s, true;
+        return v, true;
     }
-
-    var result:     u32 = first_byte & 0x7F;
-    var shift:      u32 = 7;
-    var bytes_read: i64 = 1;
-    cursor += 1;
-
-    while cursor < data.len {
-        let byte_val = data[cursor];
-        cursor += 1;
-        bytes_read += 1;
-
-        let payload = (byte_val & 0x7F) as u32;
-
-        if bytes_read == 5 {
-            if (byte_val & 0x80) != 0 {
-                return 0, false;
-            }
-            let sign_extend_check = payload & 0x70;
-            // In a 5-byte signed i32 LEB128, bit 3 (0x08) of byte 5 corresponds to bit 31 (sign bit).
-            let sign_bit = (byte_val & 0x08) != 0;
-            if sign_bit {
-                if sign_extend_check != 0x70 { return 0, false; }
-            } else {
-                if sign_extend_check != 0 { return 0, false; }
-            }
-        } else if bytes_read > 5 {
-            return 0, false;
+    var result: u64 = first & 0x7F;
+    var shift:  u32 = 7;
+    let rem = min(max_bytes - 1, data.len - cursor);
+    let base = cursor;
+    for i in rem {
+        let b = data[base + i];
+        cursor = base + i + 1;
+        let payload = b & 0x7F;
+        if i + 2 == max_bytes {
+            guard (b & 0x80) == 0 else { return 0, false; }
+            let want: u8 = if (b & sign_mask) != 0 { ext_mask } else { 0 };
+            guard (payload & ext_mask) == want else { return 0, false; }
         }
-
-        result |= payload << shift;
+        result |= (payload as u64) << shift;
         shift += 7;
-
-        if (byte_val & 0x80) == 0 {
-            if shift < 32 && (byte_val & 0x40) != 0 {
-                result |= (~0 as u32) << shift;
-            }
-            return result as! i32, true;
-        }
-    }
-
-    return 0, false;
-}
-
-// Decodes an unsigned 64-bit integer in LEB128 format from data starting at cursor.
-fn decode_u64_leb(data: const u8[:], cursor: i64&) -> u64, bool {
-    guard cursor < data.len else { return 0, false; }
-
-    // Fast-path: 1-byte unsigned LEB128 (0..127)
-    let first_byte = data[cursor];
-    if (first_byte & 0x80) == 0 {
-        cursor += 1;
-        return first_byte, true;
-    }
-
-    var result:     u64 = first_byte & 0x7F;
-    var shift:      u32 = 7;
-    var bytes_read: i64 = 1;
-    cursor += 1;
-
-    while cursor < data.len {
-        let byte_val = data[cursor];
-        cursor += 1;
-        bytes_read += 1;
-
-        let payload = (byte_val & 0x7F) as u64;
-
-        if bytes_read == 10 {
-            // In a 10-byte u64 LEB128, shift is 63; only bit 0 of payload can be set,
-            // and continuation bit cannot be set on byte 10.
-            if (payload & 0xFE) != 0 || (byte_val & 0x80) != 0 {
-                return 0, false;
-            }
-        } else if bytes_read > 10 {
-            return 0, false;
-        }
-
-        result |= payload << shift;
-        shift += 7;
-
-        if (byte_val & 0x80) == 0 {
-            return result, true;
-        }
-    }
-
-    return 0, false;
-}
-
-// Decodes a signed 64-bit integer in LEB128 format from data starting at cursor.
-fn decode_i64_leb(data: const u8[:], cursor: i64&) -> i64, bool {
-    guard cursor < data.len else { return 0, false; }
-
-    // Fast-path: 1-byte signed LEB128 (-64..63)
-    let first_byte = data[cursor];
-    if (first_byte & 0x80) == 0 {
-        cursor += 1;
-        let s = if (first_byte & 0x40) != 0 {
-            ((first_byte as u64) | 0xFFFFFFFFFFFFFF80) as! i64
-        } else {
-            first_byte as! i64
-        };
-        return s, true;
-    }
-
-    var result:     u64 = first_byte & 0x7F;
-    var shift:      u32 = 7;
-    var bytes_read: i64 = 1;
-    cursor += 1;
-
-    while cursor < data.len {
-        let byte_val = data[cursor];
-        cursor += 1;
-        bytes_read += 1;
-
-        let payload = (byte_val & 0x7F) as u64;
-
-        if bytes_read == 10 {
-            if (byte_val & 0x80) != 0 {
-                return 0, false;
-            }
-            // In a 10-byte signed i64 LEB128, bit 0 (0x01) of byte 10 is bit 63 (the sign bit).
-            let sign_bit = (byte_val & 0x01) != 0;
-            let check_bits = payload & 0x7E;
-            if sign_bit {
-                if check_bits != 0x7E { return 0, false; }
-            } else {
-                if check_bits != 0 { return 0, false; }
-            }
-        } else if bytes_read > 10 {
-            return 0, false;
-        }
-
-        result |= payload << shift;
-        shift += 7;
-
-        if (byte_val & 0x80) == 0 {
-            if shift < 64 && (byte_val & 0x40) != 0 {
+        if (b & 0x80) == 0 {
+            if shift < bits && (b & 0x40) != 0 {
                 result |= (~0 as u64) << shift;
             }
             return result as! i64, true;
         }
     }
-
     return 0, false;
 }
 
-// Encodes an unsigned 32-bit integer in LEB128 into an appendable buffer.
-fn encode_u32_leb<B>(val: u32, out: B&) {
-    var v = val;
-    while true {
-        var byte_val = (v & 0x7F) as u8;
-        v >>= 7;
-        if v != 0 {
-            byte_val |= 0x80;
-            out.push(byte_val);
-        } else {
-            out.push(byte_val);
-            break;
-        }
-    }
+// Decodes an unsigned 32-bit LEB128 integer, advancing `cursor`.
+fn decode_u32_leb(data: const u8[:], cursor: i64&) -> u32, bool {
+    let v, ok = decode_uleb(data, cursor, 5, 0xF0);
+    return v as! u32, ok;
 }
 
-// Encodes a signed 32-bit integer in LEB128 into an appendable buffer.
-fn encode_i32_leb<B>(val: i32, out: B&) {
-    var v = val;
-    var more = true;
-    while more {
-        var byte_val = (v & 0x7F) as u8;
-        v >>= 7;
-        let sign_bit = (byte_val & 0x40) != 0;
-        if (v == 0 && !sign_bit) || (v == -1 && sign_bit) {
-            more = false;
-        } else {
-            byte_val |= 0x80;
-        }
-        out.push(byte_val);
-    }
+// Decodes a signed 32-bit LEB128 integer, advancing `cursor`.
+fn decode_i32_leb(data: const u8[:], cursor: i64&) -> i32, bool {
+    let v, ok = decode_sleb(data, cursor, 5, 32, 0x08, 0x70);
+    return v as! i32, ok;
+}
+
+// Decodes an unsigned 64-bit LEB128 integer, advancing `cursor`.
+fn decode_u64_leb(data: const u8[:], cursor: i64&) -> u64, bool {
+    return decode_uleb(data, cursor, 10, 0xFE);
+}
+
+// Decodes a signed 64-bit LEB128 integer, advancing `cursor`.
+fn decode_i64_leb(data: const u8[:], cursor: i64&) -> i64, bool {
+    return decode_sleb(data, cursor, 10, 64, 0x01, 0x7E);
 }
 
 // Encodes an unsigned 64-bit integer in LEB128 into an appendable buffer.
 fn encode_u64_leb<B>(val: u64, out: B&) {
     var v = val;
-    while true {
-        var byte_val = (v & 0x7F) as u8;
+    for _ in 10 {
+        var b = (v & 0x7F) as u8;
         v >>= 7;
         if v != 0 {
-            byte_val |= 0x80;
-            out.push(byte_val);
+            out.push(b | 0x80);
         } else {
-            out.push(byte_val);
+            out.push(b);
             break;
         }
     }
 }
 
+// Encodes an unsigned 32-bit integer in LEB128 into an appendable buffer.
+fn encode_u32_leb<B>(val: u32, out: B&) {
+    encode_u64_leb(val, out);
+}
+
 // Encodes a signed 64-bit integer in LEB128 into an appendable buffer.
 fn encode_i64_leb<B>(val: i64, out: B&) {
     var v = val;
-    var more = true;
-    while more {
-        var byte_val = (v & 0x7F) as u8;
+    for _ in 10 {
+        var b = (v & 0x7F) as u8;
         v >>= 7;
-        let sign_bit = (byte_val & 0x40) != 0;
-        if (v == 0 && !sign_bit) || (v == -1 && sign_bit) {
-            more = false;
-        } else {
-            byte_val |= 0x80;
+        let sign = (b & 0x40) != 0;
+        if (v == 0 && !sign) || (v == -1 && sign) {
+            out.push(b);
+            break;
         }
-        out.push(byte_val);
+        out.push(b | 0x80);
     }
+}
+
+// Encodes a signed 32-bit integer in LEB128 into an appendable buffer.
+fn encode_i32_leb<B>(val: i32, out: B&) {
+    encode_i64_leb(val, out);
 }

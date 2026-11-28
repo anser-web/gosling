@@ -243,6 +243,66 @@ fn evaluate_constant_expr(data: const u8[:], cursor: i64&) -> Val, i32, bool {
     return result, glob_idx, true;
 }
 
+fn read_wasm_name(data: const u8[:], cursor: i64&) -> const u8[:], WasmError {
+    let nlen, ok_l = decode_u32_leb(data, cursor);
+    guard ok_l && nlen <= data.len - cursor else { return "", WasmError.UnexpectedEof; }
+    let s = data[cursor..cursor + nlen];
+    cursor += nlen;
+    guard core::validate_utf8(s) else { return "", WasmError.InvalidUtf8; }
+    return s, WasmError.Ok;
+}
+
+fn parse_val_type_vec(mod: Module&, data: const u8[:], cursor: i64&) -> u32, u16, WasmError {
+    let count, ok_c = decode_u32_leb(data, cursor);
+    guard ok_c else { return 0, 0, WasmError.InvalidLeb128; }
+    guard count <= 1024 else { return 0, 0, WasmError.TooManyTypes; }
+    let start = mod.type_vals.len as! u32;
+    for _ in count as i64 {
+        guard cursor < data.len else { return 0, 0, WasmError.UnexpectedEof; }
+        let vt, ok_vt = parse_val_type(data[cursor]);
+        cursor += 1;
+        guard ok_vt && vt != ValType.EmptyBlock else { return 0, 0, WasmError.InvalidValType; }
+        mod.type_vals.push(vt);
+    }
+    return start, count as! u16, WasmError.Ok;
+}
+
+fn parse_table_entry(mod: Module&, data: const u8[:], cursor: i64&) -> WasmError {
+    guard cursor < data.len else { return WasmError.UnexpectedEof; }
+    let elem_vt, ok_vt = parse_val_type(data[cursor]);
+    cursor += 1;
+    guard ok_vt && (elem_vt == ValType.FuncRef || elem_vt == ValType.ExternRef) else {
+        return WasmError.InvalidValType;
+    }
+    let limits, ok_lim = parse_limits(data, cursor);
+    guard ok_lim else { return WasmError.InvalidCodeBody; }
+    guard mod.tables.len < 4 else { return WasmError.TooManyTables; }
+    mod.tables.push(TableType { elem_type: elem_vt, limits: limits });
+    return WasmError.Ok;
+}
+
+fn parse_memory_entry(mod: Module&, data: const u8[:], cursor: i64&) -> WasmError {
+    let limits, ok_lim = parse_limits(data, cursor);
+    guard ok_lim else { return WasmError.InvalidCodeBody; }
+    guard limits.min <= 65536 && (!limits.has_max || limits.max <= 65536) else {
+        return WasmError.MemoryLimitExceeded;
+    }
+    guard mod.memories.len < 1 else { return WasmError.TooManyMemories; }
+    mod.memories.push(MemoryType { limits: limits });
+    return WasmError.Ok;
+}
+
+fn parse_global_type(data: const u8[:], cursor: i64&) -> GlobalType, WasmError {
+    guard cursor + 1 < data.len else { return GlobalType { .. }, WasmError.UnexpectedEof; }
+    let vt, ok_vt = parse_val_type(data[cursor]);
+    cursor += 1;
+    guard ok_vt && vt != ValType.EmptyBlock else { return GlobalType { .. }, WasmError.InvalidValType; }
+    let mut_b = data[cursor];
+    cursor += 1;
+    guard mut_b == 0x00 || mut_b == 0x01 else { return GlobalType { .. }, WasmError.InvalidCodeBody; }
+    return GlobalType { val_type: vt, is_mut: mut_b == 0x01 }, WasmError.Ok;
+}
+
 fn parse_type_section(mod: Module&, data: const u8[:]) -> WasmError {
     var cursor: i64 = 0;
     let count, ok_cnt = decode_u32_leb(data, cursor);
@@ -251,39 +311,17 @@ fn parse_type_section(mod: Module&, data: const u8[:]) -> WasmError {
 
     for _ in count as i64 {
         guard cursor < data.len else { return WasmError.UnexpectedEof; }
-        let form = data[cursor];
+        guard data[cursor] == 0x60 else { return WasmError.TypeValidationFailed; }
         cursor += 1;
-        guard form == 0x60 else { return WasmError.TypeValidationFailed; }
-
-        let param_count, ok_p = decode_u32_leb(data, cursor);
-        guard ok_p else { return WasmError.InvalidLeb128; }
-        guard param_count <= 1024 else { return WasmError.TooManyTypes; }
-        let p_start = mod.type_vals.len as! u32;
-        for _ in param_count as i64 {
-            guard cursor < data.len else { return WasmError.UnexpectedEof; }
-            let vt, ok_vt = parse_val_type(data[cursor]);
-            cursor += 1;
-            guard ok_vt && vt != ValType.EmptyBlock else { return WasmError.InvalidValType; }
-            mod.type_vals.push(vt);
-        }
-
-        let result_count, ok_r = decode_u32_leb(data, cursor);
-        guard ok_r else { return WasmError.InvalidLeb128; }
-        guard result_count <= 1024 else { return WasmError.TooManyTypes; }
-        let r_start = mod.type_vals.len as! u32;
-        for _ in result_count as i64 {
-            guard cursor < data.len else { return WasmError.UnexpectedEof; }
-            let vt, ok_vt = parse_val_type(data[cursor]);
-            cursor += 1;
-            guard ok_vt && vt != ValType.EmptyBlock else { return WasmError.InvalidValType; }
-            mod.type_vals.push(vt);
-        }
-
+        let p_start, p_len, err_p = parse_val_type_vec(mod, data, cursor);
+        guard err_p == WasmError.Ok else { return err_p; }
+        let r_start, r_len, err_r = parse_val_type_vec(mod, data, cursor);
+        guard err_r == WasmError.Ok else { return err_r; }
         mod.types.push(FuncType {
             param_start:  p_start,
-            param_len:    param_count as! u16,
+            param_len:    p_len,
             result_start: r_start,
-            result_len:   result_count as! u16,
+            result_len:   r_len,
         });
     }
     guard cursor == data.len else { return WasmError.SectionSizeMismatch; }
@@ -297,17 +335,10 @@ fn parse_import_section(mod: Module&, data: const u8[:]) -> WasmError {
     guard count <= mod.limits.max_imports else { return WasmError.TooManyImports; }
 
     for _ in count as i64 {
-        let mod_len, ok_ml = decode_u32_leb(data, cursor);
-        guard ok_ml && mod_len <= data.len - cursor else { return WasmError.UnexpectedEof; }
-        let mod_name = data[cursor..cursor + mod_len];
-        cursor += mod_len;
-        guard core::validate_utf8(mod_name) else { return WasmError.InvalidUtf8; }
-
-        let field_len, ok_fl = decode_u32_leb(data, cursor);
-        guard ok_fl && field_len <= data.len - cursor else { return WasmError.UnexpectedEof; }
-        let field_name = data[cursor..cursor + field_len];
-        cursor += field_len;
-        guard core::validate_utf8(field_name) else { return WasmError.InvalidUtf8; }
+        let mod_name, err_m = read_wasm_name(data, cursor);
+        guard err_m == WasmError.Ok else { return err_m; }
+        let field_name, err_f = read_wasm_name(data, cursor);
+        guard err_f == WasmError.Ok else { return err_f; }
 
         guard cursor < data.len else { return WasmError.UnexpectedEof; }
         let kind_byte = data[cursor];
@@ -329,36 +360,18 @@ fn parse_import_section(mod: Module&, data: const u8[:]) -> WasmError {
             mod.import_funcs.push(item);
             mod.import_func_count += 1;
         } else if kind_byte == 0x01 {
-            guard cursor < data.len else { return WasmError.UnexpectedEof; }
-            let elem_vt, ok_vt = parse_val_type(data[cursor]);
-            cursor += 1;
-            guard ok_vt && (elem_vt == ValType.FuncRef || elem_vt == ValType.ExternRef) else {
-                return WasmError.InvalidValType;
-            }
-            let limits, ok_lim = parse_limits(data, cursor);
-            guard ok_lim else { return WasmError.InvalidCodeBody; }
-            guard mod.tables.len < 4 else { return WasmError.TooManyTables; }
-            mod.tables.push(TableType { elem_type: elem_vt, limits: limits });
+            let err_t = parse_table_entry(mod, data, cursor);
+            guard err_t == WasmError.Ok else { return err_t; }
         } else if kind_byte == 0x02 {
-            let limits, ok_lim = parse_limits(data, cursor);
-            guard ok_lim else { return WasmError.InvalidCodeBody; }
-            guard limits.min <= 65536 && (!limits.has_max || limits.max <= 65536) else {
-                return WasmError.MemoryLimitExceeded;
-            }
-            guard mod.memories.len < 1 else { return WasmError.TooManyMemories; }
-            mod.memories.push(MemoryType { limits: limits });
+            let err_me = parse_memory_entry(mod, data, cursor);
+            guard err_me == WasmError.Ok else { return err_me; }
         } else if kind_byte == 0x03 {
-            guard cursor + 1 < data.len else { return WasmError.UnexpectedEof; }
-            let vt, ok_vt = parse_val_type(data[cursor]);
-            cursor += 1;
-            guard ok_vt && vt != ValType.EmptyBlock else { return WasmError.InvalidValType; }
-            let mut_b = data[cursor];
-            cursor += 1;
-            guard mut_b == 0x00 || mut_b == 0x01 else { return WasmError.InvalidCodeBody; }
+            let gt, err_g = parse_global_type(data, cursor);
+            guard err_g == WasmError.Ok else { return err_g; }
             guard (mod.globals.len as u32) < mod.limits.max_globals else { return WasmError.TooManyGlobals; }
             mod.globals.push(GlobalItem {
-                global_type: GlobalType { val_type: vt, is_mut: mut_b == 0x01 },
-                init_val:    Val { kind: vt, bits: 0, bits_hi: 0 },
+                global_type: gt,
+                init_val:    Val { kind: gt.val_type, bits: 0, bits_hi: 0 },
                 is_import:   true,
                 ..
             });
@@ -390,18 +403,9 @@ fn parse_table_section(mod: Module&, data: const u8[:]) -> WasmError {
     var cursor: i64 = 0;
     let count, ok_cnt = decode_u32_leb(data, cursor);
     guard ok_cnt else { return WasmError.InvalidLeb128; }
-
     for _ in count as i64 {
-        guard cursor < data.len else { return WasmError.UnexpectedEof; }
-        let elem_vt, ok_vt = parse_val_type(data[cursor]);
-        cursor += 1;
-        guard ok_vt && (elem_vt == ValType.FuncRef || elem_vt == ValType.ExternRef) else {
-            return WasmError.InvalidValType;
-        }
-        let limits, ok_lim = parse_limits(data, cursor);
-        guard ok_lim else { return WasmError.InvalidCodeBody; }
-        guard mod.tables.len < 4 else { return WasmError.TooManyTables; }
-        mod.tables.push(TableType { elem_type: elem_vt, limits: limits });
+        let err = parse_table_entry(mod, data, cursor);
+        guard err == WasmError.Ok else { return err; }
     }
     guard cursor == data.len else { return WasmError.SectionSizeMismatch; }
     return WasmError.Ok;
@@ -411,15 +415,9 @@ fn parse_memory_section(mod: Module&, data: const u8[:]) -> WasmError {
     var cursor: i64 = 0;
     let count, ok_cnt = decode_u32_leb(data, cursor);
     guard ok_cnt else { return WasmError.InvalidLeb128; }
-
     for _ in count as i64 {
-        let limits, ok_lim = parse_limits(data, cursor);
-        guard ok_lim else { return WasmError.InvalidCodeBody; }
-        guard limits.min <= 65536 && (!limits.has_max || limits.max <= 65536) else {
-            return WasmError.MemoryLimitExceeded;
-        }
-        guard mod.memories.len < 1 else { return WasmError.TooManyMemories; }
-        mod.memories.push(MemoryType { limits: limits });
+        let err = parse_memory_entry(mod, data, cursor);
+        guard err == WasmError.Ok else { return err; }
     }
     guard cursor == data.len else { return WasmError.SectionSizeMismatch; }
     return WasmError.Ok;
@@ -431,30 +429,22 @@ fn parse_global_section(mod: Module&, data: const u8[:]) -> WasmError {
     guard ok_cnt else { return WasmError.InvalidLeb128; }
 
     for _ in count as i64 {
-        guard cursor + 1 < data.len else { return WasmError.UnexpectedEof; }
-        let vt, ok_vt = parse_val_type(data[cursor]);
-        cursor += 1;
-        guard ok_vt && vt != ValType.EmptyBlock else { return WasmError.InvalidValType; }
-        let mut_b = data[cursor];
-        cursor += 1;
-        guard mut_b == 0x00 || mut_b == 0x01 else { return WasmError.InvalidCodeBody; }
-
+        let gt, err_g = parse_global_type(data, cursor);
+        guard err_g == WasmError.Ok else { return err_g; }
         let init_val, glob_idx, ok_expr = evaluate_constant_expr(data, cursor);
         guard ok_expr else { return WasmError.InvalidCodeBody; }
         if glob_idx >= 0 {
-            guard glob_idx < mod.globals.len && !mod.globals[glob_idx as i64].global_type.is_mut else {
-                return WasmError.TypeValidationFailed;
-            }
-            guard mod.globals[glob_idx as i64].global_type.val_type == vt else {
+            guard glob_idx < mod.globals.len && !mod.globals[glob_idx as i64].global_type.is_mut
+                && mod.globals[glob_idx as i64].global_type.val_type == gt.val_type
+            else {
                 return WasmError.TypeValidationFailed;
             }
         } else {
-            guard init_val.kind == vt else { return WasmError.TypeValidationFailed; }
+            guard init_val.kind == gt.val_type else { return WasmError.TypeValidationFailed; }
         }
-
         guard (mod.globals.len as u32) < mod.limits.max_globals else { return WasmError.TooManyGlobals; }
         mod.globals.push(GlobalItem {
-            global_type:     GlobalType { val_type: vt, is_mut: mut_b == 0x01 },
+            global_type:     gt,
             init_val:        init_val,
             init_global_idx: glob_idx,
             is_import:       false,
@@ -472,11 +462,8 @@ fn parse_export_section(mod: Module&, data: const u8[:]) -> WasmError {
 
     let total_funcs = mod.import_func_count + (mod.funcs.len as! u32);
     for _ in count as i64 {
-        let name_len, ok_nl = decode_u32_leb(data, cursor);
-        guard ok_nl && name_len <= data.len - cursor else { return WasmError.UnexpectedEof; }
-        let name = data[cursor..cursor + name_len];
-        cursor += name_len;
-        guard core::validate_utf8(name) else { return WasmError.InvalidUtf8; }
+        let name, err_n = read_wasm_name(data, cursor);
+        guard err_n == WasmError.Ok else { return err_n; }
 
         guard cursor < data.len else { return WasmError.UnexpectedEof; }
         let kind_byte = data[cursor];
@@ -600,7 +587,7 @@ fn parse_code_section(mod: Module&, data: const u8[:], sec_abs_off: i64) -> Wasm
         guard ok_lvc else { return WasmError.InvalidLeb128; }
 
         let l_start = mod.local_decls.len as! u32;
-        var total_l: u64 = 0;
+        var total_l: i64 = 0;
         for _ in local_vec_count as i64 {
             let l_count, ok_lc = decode_u32_leb(data, cursor);
             guard ok_lc && cursor < body_end else { return WasmError.UnexpectedEof; }

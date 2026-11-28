@@ -21,42 +21,18 @@ enum ValType {
     EmptyBlock,
 }
 
-fn val_type_name(vt: ValType) -> const u8[:] {
-    return match vt {
-        I32 => "i32",
-        I64 => "i64",
-        F32 => "f32",
-        F64 => "f64",
-        V128 => "v128",
-        FuncRef => "funcref",
-        ExternRef => "externref",
-        EmptyBlock => "empty",
-    };
-}
-
-fn val_type_to_byte(vt: ValType) -> u8 {
-    return match vt {
-        I32 => 0x7F,
-        I64 => 0x7E,
-        F32 => 0x7D,
-        F64 => 0x7C,
-        V128 => 0x7B,
-        FuncRef => 0x70,
-        ExternRef => 0x6F,
-        EmptyBlock => 0x40,
-    };
-}
-
 fn parse_val_type(byte_val: u8) -> ValType, bool {
-    if byte_val == 0x7F { return ValType.I32, true; }
-    if byte_val == 0x7E { return ValType.I64, true; }
-    if byte_val == 0x7D { return ValType.F32, true; }
-    if byte_val == 0x7C { return ValType.F64, true; }
-    if byte_val == 0x7B { return ValType.V128, true; }
-    if byte_val == 0x70 { return ValType.FuncRef, true; }
-    if byte_val == 0x6F { return ValType.ExternRef, true; }
-    if byte_val == 0x40 { return ValType.EmptyBlock, true; }
-    return ValType.EmptyBlock, false;
+    match byte_val {
+        0x7F => { return ValType.I32, true; },
+        0x7E => { return ValType.I64, true; },
+        0x7D => { return ValType.F32, true; },
+        0x7C => { return ValType.F64, true; },
+        0x7B => { return ValType.V128, true; },
+        0x70 => { return ValType.FuncRef, true; },
+        0x6F => { return ValType.ExternRef, true; },
+        0x40 => { return ValType.EmptyBlock, true; },
+        _ => { return ValType.EmptyBlock, false; },
+    }
 }
 
 // Configurable resource ceilings enforced at module parse and sandbox execution time.
@@ -112,16 +88,20 @@ fn func_type_equals(type_vals: const ValType[:], a: const FuncType&, b: const Fu
     let ap_s = a.param_start as i64;
     let bp_s = b.param_start as i64;
     let p_len = a.param_len as i64;
-    guard ap_s + p_len <= type_vals.len && bp_s + p_len <= type_vals.len else { return false; }
+    guard ap_s <= type_vals.len - p_len && bp_s <= type_vals.len - p_len else { return false; }
+    let ap = type_vals[ap_s..ap_s + p_len];
+    let bp = type_vals[bp_s..bp_s + p_len];
     for i in p_len {
-        if type_vals[ap_s + i] != type_vals[bp_s + i] { return false; }
+        if ap[i] != bp[i] { return false; }
     }
     let ar_s = a.result_start as i64;
     let br_s = b.result_start as i64;
     let r_len = a.result_len as i64;
-    guard ar_s + r_len <= type_vals.len && br_s + r_len <= type_vals.len else { return false; }
+    guard ar_s <= type_vals.len - r_len && br_s <= type_vals.len - r_len else { return false; }
+    let ar = type_vals[ar_s..ar_s + r_len];
+    let br = type_vals[br_s..br_s + r_len];
     for i in r_len {
-        if type_vals[ar_s + i] != type_vals[br_s + i] { return false; }
+        if ar[i] != br[i] { return false; }
     }
     return true;
 }
@@ -132,14 +112,6 @@ struct Val {
     kind:    ValType = ValType.I32,
     bits:    u64     = 0,
     bits_hi: u64     = 0,
-}
-
-inline fn val_v128(lo: u64, hi: u64) -> Val {
-    return Val { kind: ValType.V128, bits: lo, bits_hi: hi };
-}
-
-inline fn as_v128(v: const Val&) -> u64, u64 {
-    return v.bits, v.bits_hi;
 }
 
 inline fn val_i32(v: i32) -> Val {

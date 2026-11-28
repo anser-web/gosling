@@ -115,11 +115,11 @@ fn wasi_fd_read(
     defer if !committed { ctx.stdin_cursor = saved_cursor; };
 
     var total_read: u32 = 0;
-    var cur_iov = iov_base;
+    var cur_iov:    i64 = iov_base as i64;
     for _ in iovs_len as i64 {
-        let base_ptr, err_b = load_u32_le(mem, cur_iov);
+        let base_ptr, err_b = load_u32_le(mem, cur_iov as u64);
         guard err_b == TrapCode.None else { return WASI_ERRNO_FAULT; }
-        let len_bytes, err_l = load_u32_le(mem, cur_iov + 4);
+        let len_bytes, err_l = load_u32_le(mem, (cur_iov + 4) as u64);
         guard err_l == TrapCode.None else { return WASI_ERRNO_FAULT; }
         cur_iov += 8;
 
@@ -173,11 +173,11 @@ fn wasi_fd_write(
     };
 
     var total_written: u32 = 0;
-    var cur_iov = iov_base;
+    var cur_iov:       i64 = iov_base as i64;
     for _ in iovs_len as i64 {
-        let base_ptr, err_b = load_u32_le(mem, cur_iov);
+        let base_ptr, err_b = load_u32_le(mem, cur_iov as u64);
         guard err_b == TrapCode.None else { return WASI_ERRNO_FAULT; }
-        let len_bytes, err_l = load_u32_le(mem, cur_iov + 4);
+        let len_bytes, err_l = load_u32_le(mem, (cur_iov + 4) as u64);
         guard err_l == TrapCode.None else { return WASI_ERRNO_FAULT; }
         cur_iov += 8;
 
@@ -185,7 +185,10 @@ fn wasi_fd_write(
         let cnt = len_bytes as u64;
         guard check_bounds(mem, src_addr, cnt) else { return WASI_ERRNO_FAULT; }
 
-        let slice = mem.bytes[(src_addr as i64)..((src_addr + cnt) as i64)];
+        let src_i = src_addr as i64;
+        let cnt_i = cnt as i64;
+        guard src_i >= 0 && cnt_i >= 0 && src_i <= mem.bytes.len - cnt_i else { return WASI_ERRNO_FAULT; }
+        let slice = mem.bytes[src_i..src_i + cnt_i];
         if ctx.capture_output {
             if fd == 1 {
                 let space = ctx.captured_stdout.cap - ctx.captured_stdout.len;

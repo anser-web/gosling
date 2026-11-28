@@ -13,6 +13,7 @@ import .table;
 import .stack;
 import .module;
 import .wasi;
+import .state;
 import .interp;
 
 // Instantiates a validated `Module` into `inst` under `limits`.

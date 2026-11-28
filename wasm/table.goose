@@ -114,22 +114,22 @@ fn table_init(t: Table&, dst_offset: u32, func_indices: const u32[:]) -> TrapCod
 fn table_copy(t: Table&, dst: u32, src: u32, count: u32) -> TrapCode {
     let dst_end = (dst as u64) + count;
     let src_end = (src as u64) + count;
-    guard dst_end <= t.size && src_end <= t.size else {
-        return TrapCode.TableOutOfBounds;
-    }
+    guard dst_end <= t.size && src_end <= t.size else { return TrapCode.TableOutOfBounds; }
     guard count > 0 else { return TrapCode.None; }
     let d_base = dst as i64;
     let s_base = src as i64;
     let cnt = count as i64;
+    guard d_base <= t.elements.len - cnt && s_base <= t.elements.len - cnt else {
+        return TrapCode.TableOutOfBounds;
+    }
     if dst <= src {
         for i in cnt {
             t.elements[d_base + i] = t.elements[s_base + i];
         }
     } else {
-        var i = cnt - 1;
-        while i >= 0 {
+        for k in cnt {
+            let i = cnt - 1 - k;
             t.elements[d_base + i] = t.elements[s_base + i];
-            i -= 1;
         }
     }
     return TrapCode.None;
