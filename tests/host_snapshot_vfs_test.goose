@@ -113,7 +113,7 @@ fn dispatch_custom_host(inst: gosling::Instance&, table: const gosling::HostBind
             let x, ok0 = gosling::host_arg_i64(inst, ev.args_base, 0);
             let y, ok1 = gosling::host_arg_i32(inst, ev.args_base, 1);
             guard ok0 && ok1 else { return false; }
-            return gosling::host_ret_i64(inst, ev.args_base, x * 100 + (y as i64));
+            return gosling::host_ret_i64(inst, ev.args_base, x * 100 + y);
         },
         HID_ECHO_UPPER => {
             let src_ptr, ok0 = gosling::host_arg_i32(inst, ev.args_base, 0);

@@ -117,17 +117,23 @@ inline fn jit_emit_i32_cmp_imm(c: u8[>..]&, rc: RegCache&, cc: u8, ins: IrInstr)
     x64_movzx_r_r8(c, rd, rd);
 }
 
-inline fn jit_emit_xmm_bin(c: u8[>..]&, rc: RegCache&, is_f64: bool, op: u8, ins: IrInstr) {
+inline fn jit_emit_xmm_bin(c: u8[>..]&, rc: RegCache&, is_f64: bool, op: u8, ins: IrInstr, has_avx: bool) {
     let x1 = rc_get_xmm(c, rc, ins.r1, is_f64);
     if ins.r1 == ins.r2 {
         let xd = rc_alloc_xmm_dst(c, rc, ins.r0, is_f64, x1);
-        if xd != x1 { x64_xmm_mov_rr(c, xd, x1); }
-        x64_xmm_alu(c, is_f64, op, xd, xd);
+        if has_avx {
+            x64_vex_xmm_rr(c, is_f64, op, xd, x1, x1);
+        } else {
+            if xd != x1 { x64_xmm_mov_rr(c, xd, x1); }
+            x64_xmm_alu(c, is_f64, op, xd, xd);
+        }
         return;
     }
     let x2 = rc_get_xmm(c, rc, ins.r2, is_f64, x1);
     let xd = rc_alloc_xmm_dst(c, rc, ins.r0, is_f64, x1, x2);
-    if xd == x1 {
+    if has_avx {
+        x64_vex_xmm_rr(c, is_f64, op, xd, x1, x2);
+    } else if xd == x1 {
         x64_xmm_alu(c, is_f64, op, xd, x2);
     } else if xd == x2 && (op == 0x58 || op == 0x59) {
         x64_xmm_alu(c, is_f64, op, xd, x1);
@@ -141,17 +147,66 @@ inline fn jit_emit_xmm_bin(c: u8[>..]&, rc: RegCache&, is_f64: bool, op: u8, ins
     }
 }
 
-inline fn jit_emit_f64_const_bin(c: u8[>..]&, rc: RegCache&, op: u8, ins: IrInstr) {
+inline fn jit_emit_f64_const_bin(c: u8[>..]&, rc: RegCache&, op: u8, ins: IrInstr, has_avx: bool) {
     let x1 = rc_get_xmm(c, rc, ins.r1, true);
     let xd = rc_alloc_xmm_dst(c, rc, ins.r0, true, x1);
-    if xd != x1 { x64_xmm_mov_rr(c, xd, x1); }
     let base = if rc.consts_gpr != RC_NO_PROTECT {
         rc.consts_gpr
     } else {
         x64_load_disp(c, true, RDX, RBX, CTX_CONSTS);
         RDX
     };
-    x64_xmm_alu_mem(c, true, op, xd, base, (ins.imm as! i32) * 8);
+    let disp = (ins.imm as! i32) * 8;
+    if has_avx {
+        x64_vex_xmm_rm(c, true, op, xd, x1, base, disp);
+    } else {
+        if xd != x1 { x64_xmm_mov_rr(c, xd, x1); }
+        x64_xmm_alu_mem(c, true, op, xd, base, disp);
+    }
+}
+
+inline fn jit_emit_fp_unary(
+    c:         u8[>..]&,
+    rc:        RegCache&,
+    is_f64:    bool,
+    ins:       IrInstr,
+    has_avx:   bool,
+    has_sse41: bool,
+) -> bool {
+    let kind = ins.imm;
+    if kind >= FOP_CEIL && kind <= FOP_NEAREST && !has_sse41 {
+        return false;
+    }
+    let x1 = rc_get_xmm(c, rc, ins.r1, is_f64);
+    let xd = rc_alloc_xmm_dst(c, rc, ins.r0, is_f64, x1);
+    if kind == FOP_ABS {
+        x64_xmm_pcmpeqd(c, 0, 0);
+        x64_xmm_pshift_imm(c, is_f64, false, 0, 1);
+        if xd != x1 { x64_xmm_mov_rr(c, xd, x1); }
+        x64_xmm_bitwise(c, is_f64, 0x54, xd, 0);
+    } else if kind == FOP_NEG {
+        x64_xmm_pcmpeqd(c, 0, 0);
+        x64_xmm_pshift_imm(c, is_f64, true, 0, if is_f64 { 63 } else { 31 });
+        if xd != x1 { x64_xmm_mov_rr(c, xd, x1); }
+        x64_xmm_bitwise(c, is_f64, 0x57, xd, 0);
+    } else if kind == FOP_SQRT {
+        if has_avx {
+            x64_vex_xmm_rr(c, is_f64, 0x51, xd, x1, x1);
+        } else {
+            x64_xmm_alu(c, is_f64, 0x51, xd, x1);
+        }
+    } else if kind == FOP_CEIL {
+        x64_xmm_round(c, is_f64, xd, x1, 0x0A);
+    } else if kind == FOP_FLOOR {
+        x64_xmm_round(c, is_f64, xd, x1, 0x09);
+    } else if kind == FOP_TRUNC {
+        x64_xmm_round(c, is_f64, xd, x1, 0x0B);
+    } else if kind == FOP_NEAREST {
+        x64_xmm_round(c, is_f64, xd, x1, 0x08);
+    } else {
+        return false;
+    }
+    return true;
 }
 
 // Computes effective address in `rax` and verifies `rax + width <= r14` (unsigned).
@@ -373,6 +428,12 @@ fn jit_emit_i32_op(b: JitBuilder&, rc: RegCache&, cur_pc: u32, ins: IrInstr) -> 
         },
         I32Clz => { jit_emit_bit_scan(c, rc, ins, false, true); },
         I32Ctz => { jit_emit_bit_scan(c, rc, ins, false, false); },
+        I32Popcnt => {
+            if (b.cpu_feats & CPU_FEAT_POPCNT) == 0 { return false; }
+            let p1 = rc_get_gpr(c, rc, ins.r1);
+            let rd = rc_alloc_gpr_dst(c, rc, ins.r0, p1);
+            x64_popcnt(c, false, rd, p1);
+        },
         I32Eq => { jit_emit_int_cmp(c, rc, false, CC_E, ins); },
         I32Ne => { jit_emit_int_cmp(c, rc, false, CC_NE, ins); },
         I32LtS => { jit_emit_int_cmp(c, rc, false, CC_L, ins); },
@@ -455,6 +516,12 @@ fn jit_emit_i64_op(b: JitBuilder&, rc: RegCache&, const64: const u64[:], cur_pc:
         },
         I64Clz => { jit_emit_bit_scan(c, rc, ins, true, true); },
         I64Ctz => { jit_emit_bit_scan(c, rc, ins, true, false); },
+        I64Popcnt => {
+            if (b.cpu_feats & CPU_FEAT_POPCNT) == 0 { return false; }
+            let p1 = rc_get_gpr(c, rc, ins.r1);
+            let rd = rc_alloc_gpr_dst(c, rc, ins.r0, p1);
+            x64_popcnt(c, true, rd, p1);
+        },
         I64Eq => { jit_emit_int_cmp(c, rc, true, CC_E, ins); },
         I64Ne => { jit_emit_int_cmp(c, rc, true, CC_NE, ins); },
         I64LtS => { jit_emit_int_cmp(c, rc, true, CC_L, ins); },
@@ -471,31 +538,57 @@ fn jit_emit_i64_op(b: JitBuilder&, rc: RegCache&, const64: const u64[:], cur_pc:
 }
 
 // Emits all `f32`/`f64` arithmetic, comparisons, and fast conversions. Returns true if handled.
-fn jit_emit_float_and_conv(c: u8[>..]&, rc: RegCache&, ins: IrInstr) -> bool {
+fn jit_emit_float_and_conv(c: u8[>..]&, rc: RegCache&, ins: IrInstr, cpu_feats: i32) -> bool {
+    let has_avx = (cpu_feats & CPU_FEAT_AVX) != 0;
+    let has_sse41 = (cpu_feats & CPU_FEAT_SSE41) != 0;
     match ins.op {
-        F32Add => { jit_emit_xmm_bin(c, rc, false, 0x58, ins); },
-        F32Sub => { jit_emit_xmm_bin(c, rc, false, 0x5C, ins); },
-        F32Mul => { jit_emit_xmm_bin(c, rc, false, 0x59, ins); },
-        F32Div => { jit_emit_xmm_bin(c, rc, false, 0x5E, ins); },
+        F32Add => { jit_emit_xmm_bin(c, rc, false, 0x58, ins, has_avx); },
+        F32Sub => { jit_emit_xmm_bin(c, rc, false, 0x5C, ins, has_avx); },
+        F32Mul => { jit_emit_xmm_bin(c, rc, false, 0x59, ins, has_avx); },
+        F32Div => { jit_emit_xmm_bin(c, rc, false, 0x5E, ins, has_avx); },
+        F32Unary => { return jit_emit_fp_unary(c, rc, false, ins, has_avx, has_sse41); },
+        F64Unary => { return jit_emit_fp_unary(c, rc, true, ins, has_avx, has_sse41); },
+        F32MinMax, F64MinMax => {
+            if ins.imm != FMM_COPYSIGN { return false; }
+            let is_f64 = ins.op == IrOp.F64MinMax;
+            let x1 = rc_get_xmm(c, rc, ins.r1, is_f64);
+            let x2 = rc_get_xmm(c, rc, ins.r2, is_f64, x1);
+            let xd = rc_alloc_xmm_dst(c, rc, ins.r0, is_f64, x1, x2);
+            x64_xmm_pcmpeqd(c, 0, 0);
+            x64_xmm_pshift_imm(c, is_f64, true, 0, if is_f64 { 63 } else { 31 });
+            x64_xmm_mov_rr(c, 1, x2);
+            x64_xmm_bitwise(c, is_f64, 0x54, 1, 0);
+            x64_xmm_bitwise(c, is_f64, 0x55, 0, x1);
+            x64_xmm_bitwise(c, is_f64, 0x56, 0, 1);
+            x64_xmm_mov_rr(c, xd, 0);
+        },
         F32Cmp => {
             let x1 = rc_get_xmm(c, rc, ins.r1, false);
             let x2 = rc_get_xmm(c, rc, ins.r2, false, x1);
             jit_emit_fp_cmp(c, rc, false, ins.imm, ins.r0, x1, x2);
         },
-        F64Add => { jit_emit_xmm_bin(c, rc, true, 0x58, ins); },
-        F64Sub => { jit_emit_xmm_bin(c, rc, true, 0x5C, ins); },
-        F64Mul => { jit_emit_xmm_bin(c, rc, true, 0x59, ins); },
-        F64Div => { jit_emit_xmm_bin(c, rc, true, 0x5E, ins); },
-        F64AddConst => { jit_emit_f64_const_bin(c, rc, 0x58, ins); },
-        F64SubConst => { jit_emit_f64_const_bin(c, rc, 0x5C, ins); },
-        F64MulConst => { jit_emit_f64_const_bin(c, rc, 0x59, ins); },
+        F64Add => { jit_emit_xmm_bin(c, rc, true, 0x58, ins, has_avx); },
+        F64Sub => { jit_emit_xmm_bin(c, rc, true, 0x5C, ins, has_avx); },
+        F64Mul => { jit_emit_xmm_bin(c, rc, true, 0x59, ins, has_avx); },
+        F64Div => { jit_emit_xmm_bin(c, rc, true, 0x5E, ins, has_avx); },
+        F64AddConst => { jit_emit_f64_const_bin(c, rc, 0x58, ins, has_avx); },
+        F64SubConst => { jit_emit_f64_const_bin(c, rc, 0x5C, ins, has_avx); },
+        F64MulConst => { jit_emit_f64_const_bin(c, rc, 0x59, ins, has_avx); },
         F64MulAdd, F64SubAdd => {
             let x1 = rc_get_xmm(c, rc, ins.r1, true);
             let x2 = rc_get_xmm(c, rc, ins.r2, true, x1);
             let x3 = rc_get_xmm(c, rc, ins.imm as! u8, true, x1, x2);
             let xd = rc_alloc_xmm_dst(c, rc, ins.r0, true, x2, x3);
             let op1: u8 = if ins.op == IrOp.F64MulAdd { 0x59 } else { 0x5C };
-            if xd != x2 && xd != x3 {
+            if has_avx {
+                if xd != x3 {
+                    x64_vex_xmm_rr(c, true, op1, xd, x1, x2);
+                    x64_vex_xmm_rr(c, true, 0x58, xd, xd, x3);
+                } else {
+                    x64_vex_xmm_rr(c, true, op1, 0, x1, x2);
+                    x64_vex_xmm_rr(c, true, 0x58, xd, 0, x3);
+                }
+            } else if xd != x2 && xd != x3 {
                 if xd != x1 { x64_xmm_mov_rr(c, xd, x1); }
                 x64_xmm_alu(c, true, op1, xd, x2);
                 x64_xmm_alu(c, true, 0x58, xd, x3);

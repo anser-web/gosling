@@ -24,6 +24,7 @@ import .jit_branch;
 
 extern fn native_jit_is_supported() -> i32 = "gosling_jit_is_supported";
 extern fn native_jit_abi() -> i32 = "gosling_jit_abi";
+extern fn native_jit_cpu_features() -> i32 = "gosling_jit_cpu_features";
 extern fn native_jit_alloc_rx(code: const u8[:]) -> u64 = "gosling_jit_alloc_rx";
 extern fn native_jit_free_rx(addr: u64, len: i64) = "gosling_jit_free_rx";
 
@@ -59,14 +60,16 @@ inline fn jit_is_leader(bits: const u64[:], pc: i64) -> bool {
     return (bits[w] & ((1 as u64) << ((pc & 63) as! u64))) != 0;
 }
 
-inline fn jit_is_cold_op(op: IrOp) -> bool {
-    return match op {
+inline fn jit_is_cold_op(ins: IrInstr, cpu_feats: i32) -> bool {
+    return match ins.op {
         CallImport, CallIndirect, ReturnCall, ReturnCallIndirect, CallExt,
         MovV128, MemoryGrow, MemoryGrowIdx, MemorySizeIdx, MemLoadIdx, MemStoreIdx,
-        I32Popcnt, I64Popcnt, F32Unary, F32MinMax, F64Unary, F64MinMax, ConvCold,
-        TableGet, TableSet, BulkOp, WideArith,
+        ConvCold, TableGet, TableSet, BulkOp, WideArith,
         V128Load, V128Store, V128Const, SimdOp, SimdShuffle, SimdBitselect,
         LocalGetExt, LocalSetExt => true,
+        I32Popcnt, I64Popcnt => (cpu_feats & CPU_FEAT_POPCNT) == 0,
+        F32Unary, F64Unary => ins.imm > FOP_SQRT || ((cpu_feats & CPU_FEAT_SSE41) == 0 && ins.imm > FOP_NEG && ins.imm < FOP_SQRT),
+        F32MinMax, F64MinMax => ins.imm != FMM_COPYSIGN,
         _ => false,
     };
 }
@@ -79,7 +82,7 @@ inline fn jit_is_loop_head(bits: const u64[:], pc: i64) -> bool {
 
 // Single O(N) pass marking every basic-block leader and every backward-branch loop header
 // into stack-resident bitsets (zero data stacks; PCs >= 8,192 conservatively default to leader=true).
-fn jit_build_leader_bits(ir: const IrInstr[:], mv: const JitModView&, bs: u64[:], lheads: u64[:]) {
+fn jit_build_leader_bits(ir: const IrInstr[:], mv: const JitModView&, bs: u64[:], lheads: u64[:], cpu_feats: i32) {
     let n = ir.len;
     jit_mark_leader(bs, 0, n);
     jit_mark_leader(bs, n, n);
@@ -98,7 +101,7 @@ fn jit_build_leader_bits(ir: const IrInstr[:], mv: const JitModView&, bs: u64[:]
         }
         if ins.op == IrOp.Br || ins.op == IrOp.BrTable || ins.op == IrOp.TrapUnreach
             || ins.op == IrOp.CallInternal || ins.op == IrOp.Ret0 || ins.op == IrOp.Ret1
-            || ins.op == IrOp.RetI32Add || ins.op == IrOp.RetN || jit_is_cold_op(ins.op)
+            || ins.op == IrOp.RetI32Add || ins.op == IrOp.RetN || jit_is_cold_op(ins, cpu_feats)
         {
             jit_mark_leader(bs, pc + 1, n);
         }
@@ -139,18 +142,18 @@ inline fn jit_op_category(op: IrOp) -> u8 {
         I32AddImm, I32SubImm, I32MulImm, I32AndImm, I32OrImm, I32XorImm,
         I32ShlImm, I32ShrSImm, I32ShrUImm, I32RotlImm, I32RotrImm,
         I32XorRotlImm, I32AddRotlImm, I32XorShrUImm,
-        I32Eqz, I32Clz, I32Ctz,
+        I32Eqz, I32Clz, I32Ctz, I32Popcnt,
         I32Eq, I32Ne, I32LtS, I32LtU, I32GtS, I32GtU, I32LeS, I32LeU, I32GeS, I32GeU,
         I32EqImm, I32NeImm, I32LtSImm, I32LtUImm, I32GtSImm, I32GtUImm,
         I32LeSImm, I32LeUImm, I32GeSImm, I32GeUImm => JIT_CAT_I32,
         I64Add, I64Sub, I64Mul, I64MulConst, I64XorMulConst,
         I64DivS, I64DivU, I64RemS, I64RemU,
         I64And, I64Or, I64Xor, I64Shl, I64ShrS, I64ShrU, I64ShrUImm, I64Rotl, I64Rotr,
-        I64Eqz, I64Clz, I64Ctz,
+        I64Eqz, I64Clz, I64Ctz, I64Popcnt,
         I64Eq, I64Ne, I64LtS, I64LtU, I64GtS, I64GtU, I64LeS, I64LeU, I64GeS, I64GeU => JIT_CAT_I64,
-        F32Add, F32Sub, F32Mul, F32Div, F32Cmp,
+        F32Add, F32Sub, F32Mul, F32Div, F32Cmp, F32Unary, F32MinMax,
         F64Add, F64Sub, F64Mul, F64Div, F64AddConst, F64SubConst, F64MulConst,
-        F64MulAdd, F64SubAdd, F64Cmp, F64CmpConst,
+        F64MulAdd, F64SubAdd, F64Cmp, F64CmpConst, F64Unary, F64MinMax,
         I32WrapI64, I64ExtendI32S, I64ExtendI32U,
         F64ConvertI32S, F64ConvertI32U, F32ConvertI32S, F32ConvertI32U,
         F64PromoteF32, F32DemoteF64,
@@ -212,7 +215,7 @@ fn jit_emit_ir_instr(
         JIT_CAT_MEM => jit_emit_mem_op(b, rc, cur_pc, ins),
         JIT_CAT_I32 => jit_emit_i32_op(b, rc, cur_pc, ins),
         JIT_CAT_I64 => jit_emit_i64_op(b, rc, mv.const64, cur_pc, ins),
-        JIT_CAT_FP => jit_emit_float_and_conv(b.code, rc, ins),
+        JIT_CAT_FP => jit_emit_float_and_conv(b.code, rc, ins, b.cpu_feats),
         _ => false,
     };
     if !handled {
@@ -277,6 +280,7 @@ fn jit_compile_module(jit: JitModule&, mod: const Module&) -> bool {
     guard mod.validated && native_jit_is_supported() != 0 && mod.ir.len < 0x00FFFFFF else { return false; }
 
     let is_sysv = native_jit_abi() != 0;
+    let cpu_feats = native_jit_cpu_features();
     let ir = mod.ir[..];
     let mv = JitModView {
         const64:    mod.const64[..],
@@ -288,9 +292,9 @@ fn jit_compile_module(jit: JitModule&, mod: const Module&) -> bool {
     var loop_head_bits = default<u64[128]>();
     let lbits = leader_bits[..];
     let lheads = loop_head_bits[..];
-    jit_build_leader_bits(ir, mv, lbits, lheads);
+    jit_build_leader_bits(ir, mv, lbits, lheads, cpu_feats);
 
-    var b = JitBuilder { .. };
+    var b = JitBuilder { cpu_feats: cpu_feats, .. };
     jit_emit_prologue(b, is_sysv);
 
     var rc = RegCache { .. };
@@ -306,7 +310,7 @@ fn jit_compile_module(jit: JitModule&, mod: const Module&) -> bool {
         if cur_is_leader {
             rc_flush_all_and_clear(b.code, rc);
             if jit_is_loop_head(lheads, pc) && b.loop_bails.len + 2 <= b.loop_bails.cap {
-                lp = jit_try_plan_inner_loop(ir, lbits, pc);
+                lp = jit_try_plan_inner_loop(ir, lbits, pc, cpu_feats);
             } else {
                 lp.active = false;
             }
@@ -354,7 +358,7 @@ fn jit_compile_module(jit: JitModule&, mod: const Module&) -> bool {
 
     // Emit shared runtime stubs and exit epilogue, then patch all fixups
     let flush_off = jit_emit_flush_native_stub(b);
-    let slow_r0_off, slow_r1_off, slow_r1_r0_off = jit_emit_slow_ret_stubs(b);
+    let slow_r0_off, slow_r1_off = jit_emit_slow_ret_stubs(b);
     let exit_off = jit_emit_epilogue(b, is_sysv);
 
     for &pf in b.pc_fixups {
@@ -366,8 +370,6 @@ fn jit_compile_module(jit: JitModule&, mod: const Module&) -> bool {
             patch_rel32(b.code, pf.disp_off, slow_r0_off);
         } else if pf.target_pc == JIT_FIXUP_SLOW_RET1 {
             patch_rel32(b.code, pf.disp_off, slow_r1_off);
-        } else if pf.target_pc == JIT_FIXUP_SLOW_RET1_R0 {
-            patch_rel32(b.code, pf.disp_off, slow_r1_r0_off);
         } else {
             let tpc: i64 = pf.target_pc;
             guard tpc >= 0 && tpc < jit.pc_offsets.len else {

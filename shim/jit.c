@@ -78,6 +78,44 @@ int32_t gosling_jit_abi(void) {
 #endif
 }
 
+// Returns bitmask of verified host x86-64 ISA extensions:
+//   bit 0 (1): SSE4.1 (`roundsd`/`roundss`)
+//   bit 1 (2): POPCNT (`popcnt`)
+//   bit 2 (4): AVX    (3-operand VEX scalar FP, verified via OSXSAVE + XGETBV)
+int32_t gosling_jit_cpu_features(void) {
+#if defined(__x86_64__) || defined(_M_AMD64)
+    uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
+#if defined(_MSC_VER)
+    int info[4] = {0, 0, 0, 0};
+    __cpuid(info, 1);
+    ecx = (uint32_t)info[2];
+#else
+    __asm__ volatile("cpuid" : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx) : "a"(1), "c"(0));
+    (void)eax; (void)ebx; (void)edx;
+#endif
+    int32_t feats = 0;
+    if (ecx & (1U << 19)) { feats |= 1; } // SSE4.1
+    if (ecx & (1U << 23)) { feats |= 2; } // POPCNT
+    if ((ecx & (1U << 27)) && (ecx & (1U << 28))) {
+        uint32_t xcr0_lo = 0, xcr0_hi = 0;
+#if defined(_MSC_VER)
+        unsigned long long xcr0 = _xgetbv(0);
+        xcr0_lo = (uint32_t)xcr0;
+        (void)xcr0_hi;
+#else
+        __asm__ volatile("xgetbv" : "=a"(xcr0_lo), "=d"(xcr0_hi) : "c"(0));
+        (void)xcr0_hi;
+#endif
+        if ((xcr0_lo & 0x6U) == 0x6U) {
+            feats |= 4; // OS-enabled AVX
+        }
+    }
+    return feats;
+#else
+    return 0;
+#endif
+}
+
 // Allocates page-aligned RW memory, copies `code`, and transitions it to RX (strict W^X).
 uint64_t gosling_jit_alloc_rx(gosling_jit_bytes_ro code) {
 #if defined(__x86_64__) || defined(_M_AMD64)

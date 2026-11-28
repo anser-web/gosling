@@ -293,15 +293,20 @@ fn jit_emit_branch_op(
         F64AddBrIfGtConst => {
             let x0 = rc_get_xmm(c, rc, ins.r0, true);
             let x1 = rc_get_xmm(c, rc, ins.r1, true, x0);
-            x64_xmm_mov_rr(c, 0, x0);
-            x64_xmm_alu(c, true, 0x58, 0, x1);
             let base = if rc.consts_gpr != RC_NO_PROTECT {
                 rc.consts_gpr
             } else {
                 x64_load_disp(c, true, RDX, RBX, CTX_CONSTS);
                 RDX
             };
-            x64_ucomi_mem(c, true, 0, base, (ins.r2 as i32) * 8);
+            if (b.cpu_feats & CPU_FEAT_AVX) != 0 {
+                x64_vex_xmm_rr(c, true, 0x58, 0, x0, x1);
+                x64_vex_ucomi_mem(c, true, 0, base, (ins.r2 as i32) * 8);
+            } else {
+                x64_xmm_mov_rr(c, 0, x0);
+                x64_xmm_alu(c, true, 0x58, 0, x1);
+                x64_ucomi_mem(c, true, 0, base, (ins.r2 as i32) * 8);
+            }
             jit_emit_cond_branch_rc(b, rc, pc_offsets, lp, cur_pc, CC_BE, 2, ins.imm, cur_is_leader, next_is_leader);
         },
         BrTable => {

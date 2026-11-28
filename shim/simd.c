@@ -320,13 +320,57 @@ static inline double gosling_canon_nan_f64(void) {
     return d;
 }
 
+static inline float gosling_quiet_nan_f32(float x) {
+    uint32_t u;
+    memcpy(&u, &x, sizeof(u));
+    u |= 0x00400000u;
+    float f;
+    memcpy(&f, &u, sizeof(f));
+    return f;
+}
+
+static inline double gosling_quiet_nan_f64(double x) {
+    uint64_t u;
+    memcpy(&u, &x, sizeof(u));
+    u |= 0x0008000000000000ULL;
+    double d;
+    memcpy(&d, &u, sizeof(d));
+    return d;
+}
+
+static inline float gosling_sqrt_neg_nan_f32(void) {
+#if defined(__x86_64__) || defined(_M_AMD64)
+    uint32_t q = 0xFFC00000u;
+#else
+    uint32_t q = 0x7FC00000u;
+#endif
+    float f;
+    memcpy(&f, &q, sizeof(f));
+    return f;
+}
+
+static inline double gosling_sqrt_neg_nan_f64(void) {
+#if defined(__x86_64__) || defined(_M_AMD64)
+    uint64_t q = 0xFFF8000000000000ULL;
+#else
+    uint64_t q = 0x7FF8000000000000ULL;
+#endif
+    double d;
+    memcpy(&d, &q, sizeof(d));
+    return d;
+}
+
 float gosling_f32_abs(float x) { return fabsf(x); }
 float gosling_f32_neg(float x) { return -x; }
-float gosling_f32_ceil(float x) { return isnan(x) ? gosling_canon_nan_f32() : ceilf(x); }
-float gosling_f32_floor(float x) { return isnan(x) ? gosling_canon_nan_f32() : floorf(x); }
-float gosling_f32_trunc(float x) { return isnan(x) ? gosling_canon_nan_f32() : truncf(x); }
-float gosling_f32_nearest(float x) { return isnan(x) ? gosling_canon_nan_f32() : nearbyintf(x); }
-float gosling_f32_sqrt(float x) { float r = sqrtf(x); return isnan(r) ? gosling_canon_nan_f32() : r; }
+float gosling_f32_ceil(float x) { return isnan(x) ? gosling_quiet_nan_f32(x) : ceilf(x); }
+float gosling_f32_floor(float x) { return isnan(x) ? gosling_quiet_nan_f32(x) : floorf(x); }
+float gosling_f32_trunc(float x) { return isnan(x) ? gosling_quiet_nan_f32(x) : truncf(x); }
+float gosling_f32_nearest(float x) { return isnan(x) ? gosling_quiet_nan_f32(x) : nearbyintf(x); }
+float gosling_f32_sqrt(float x) {
+    if (isnan(x)) return gosling_quiet_nan_f32(x);
+    if (x < 0.0f) return gosling_sqrt_neg_nan_f32();
+    return sqrtf(x);
+}
 float gosling_f32_copysign(float x, float y) { return copysignf(x, y); }
 
 float gosling_f32_min(float a, float b) {
@@ -343,11 +387,15 @@ float gosling_f32_max(float a, float b) {
 
 double gosling_f64_abs(double x) { return fabs(x); }
 double gosling_f64_neg(double x) { return -x; }
-double gosling_f64_ceil(double x) { return isnan(x) ? gosling_canon_nan_f64() : ceil(x); }
-double gosling_f64_floor(double x) { return isnan(x) ? gosling_canon_nan_f64() : floor(x); }
-double gosling_f64_trunc(double x) { return isnan(x) ? gosling_canon_nan_f64() : trunc(x); }
-double gosling_f64_nearest(double x) { return isnan(x) ? gosling_canon_nan_f64() : nearbyint(x); }
-double gosling_f64_sqrt(double x) { double r = sqrt(x); return isnan(r) ? gosling_canon_nan_f64() : r; }
+double gosling_f64_ceil(double x) { return isnan(x) ? gosling_quiet_nan_f64(x) : ceil(x); }
+double gosling_f64_floor(double x) { return isnan(x) ? gosling_quiet_nan_f64(x) : floor(x); }
+double gosling_f64_trunc(double x) { return isnan(x) ? gosling_quiet_nan_f64(x) : trunc(x); }
+double gosling_f64_nearest(double x) { return isnan(x) ? gosling_quiet_nan_f64(x) : nearbyint(x); }
+double gosling_f64_sqrt(double x) {
+    if (isnan(x)) return gosling_quiet_nan_f64(x);
+    if (x < 0.0) return gosling_sqrt_neg_nan_f64();
+    return sqrt(x);
+}
 double gosling_f64_copysign(double x, double y) { return copysign(x, y); }
 
 double gosling_f64_min(double a, double b) {

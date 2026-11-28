@@ -390,6 +390,24 @@ inline fn x64_bsf(c: u8[>..]&, w: bool, dst: u8, src: u8) {
     emit_modrm_reg(c, dst, src);
 }
 
+inline fn x64_popcnt(c: u8[>..]&, w: bool, dst: u8, src: u8) {
+    if dst != src { x64_mov_ri32(c, dst, 0); }
+    c.push(0xF3);
+    emit_rex(c, w, dst, 0, src);
+    c.push(0x0F); c.push(0xB8);
+    emit_modrm_reg(c, dst, src);
+}
+
+// `lea dst, [rip + rel32]`; returns offset of 4-byte displacement to patch via `patch_rel32`.
+inline fn x64_lea_rip_rel32(c: u8[>..]&, dst: u8) -> i64 {
+    emit_rex(c, true, dst, 0, 0);
+    c.push(0x8D);
+    c.push(((dst & 7) << 3) | 0x05);
+    let disp_off = c.len;
+    emit_u32_le(c, 0);
+    return disp_off;
+}
+
 inline fn x64_setcc(c: u8[>..]&, cc: u8, dst: u8) {
     if (dst & 8) != 0 || dst >= 4 {
         c.push(if (dst & 8) != 0 { 0x41 } else { 0x40 });
@@ -555,4 +573,86 @@ inline fn x64_cvtfp2fp(c: u8[>..]&, f32_to_f64: bool, dst: u8, src: u8) {
     emit_rex(c, false, dst, 0, src);
     c.push(0x0F); c.push(0x5A);
     emit_modrm_reg(c, dst, src);
+}
+
+// `pcmpeqd dst, src` (sets all 128 bits to 1 when `dst == src`)
+inline fn x64_xmm_pcmpeqd(c: u8[>..]&, dst: u8, src: u8) {
+    c.push(0x66);
+    emit_rex(c, false, dst, 0, src);
+    c.push(0x0F); c.push(0x76);
+    emit_modrm_reg(c, dst, src);
+}
+
+// `psrlq`/`psllq` (`is_q=true`) or `psrld`/`pslld` (`is_q=false`) by `imm8`
+inline fn x64_xmm_pshift_imm(c: u8[>..]&, is_q: bool, is_left: bool, xmm: u8, imm: u8) {
+    c.push(0x66);
+    emit_rex(c, false, 0, 0, xmm);
+    c.push(0x0F);
+    c.push(if is_q { 0x73 } else { 0x72 });
+    emit_modrm_reg(c, if is_left { 6 } else { 2 }, xmm);
+    c.push(imm);
+}
+
+// `andpd`/`andnpd`/`orpd`/`xorpd` (`op` = 0x54 and, 0x55 andn, 0x56 or, 0x57 xor)
+inline fn x64_xmm_bitwise(c: u8[>..]&, is_f64: bool, op: u8, dst: u8, src: u8) {
+    if is_f64 { c.push(0x66); }
+    emit_rex(c, false, dst, 0, src);
+    c.push(0x0F); c.push(op);
+    emit_modrm_reg(c, dst, src);
+}
+
+// SSE4.1 `roundsd`/`roundss dst, src, mode` (`0x08` nearest, `0x09` floor, `0x0A` ceil, `0x0B` trunc)
+inline fn x64_xmm_round(c: u8[>..]&, is_f64: bool, dst: u8, src: u8, mode: u8) {
+    c.push(0x66);
+    emit_rex(c, false, dst, 0, src);
+    c.push(0x0F); c.push(0x3A);
+    c.push(if is_f64 { 0x0B } else { 0x0A });
+    emit_modrm_reg(c, dst, src);
+    c.push(mode);
+}
+
+// ---- AVX VEX-128 3-operand scalar FP (gated by CPUID AVX + OSXSAVE) --------
+
+inline fn x64_vzeroupper(c: u8[>..]&) {
+    c.push(0xC5); c.push(0xF8); c.push(0x77);
+}
+
+// `v{add,sub,mul,div,sqrt}{sd,ss} dst, src1, src2` (non-destructive 3-operand)
+inline fn x64_vex_xmm_rr(c: u8[>..]&, is_f64: bool, op: u8, dst: u8, src1: u8, src2: u8) {
+    c.push(0xC4);
+    var b1: u8 = 0x41;
+    if (dst & 8) == 0 { b1 |= 0x80; }
+    if (src2 & 8) == 0 { b1 |= 0x20; }
+    c.push(b1);
+    let vvvv = (~src1) & 0x0F;
+    let pp: u8 = if is_f64 { 0x03 } else { 0x02 };
+    c.push((vvvv << 3) | pp);
+    c.push(op);
+    emit_modrm_reg(c, dst, src2);
+}
+
+// `v{add,sub,mul,div}{sd,ss} dst, src1, [base + disp]`
+inline fn x64_vex_xmm_rm(c: u8[>..]&, is_f64: bool, op: u8, dst: u8, src1: u8, base: u8, disp: i32) {
+    c.push(0xC4);
+    var b1: u8 = 0x41;
+    if (dst & 8) == 0 { b1 |= 0x80; }
+    if (base & 8) == 0 { b1 |= 0x20; }
+    c.push(b1);
+    let vvvv = (~src1) & 0x0F;
+    let pp: u8 = if is_f64 { 0x03 } else { 0x02 };
+    c.push((vvvv << 3) | pp);
+    c.push(op);
+    emit_modrm_disp(c, dst, base, disp);
+}
+
+// `vucomisd`/`vucomiss xmm_a, [base + disp]`
+inline fn x64_vex_ucomi_mem(c: u8[>..]&, is_f64: bool, a: u8, base: u8, disp: i32) {
+    c.push(0xC4);
+    var b1: u8 = 0x41;
+    if (a & 8) == 0 { b1 |= 0x80; }
+    if (base & 8) == 0 { b1 |= 0x20; }
+    c.push(b1);
+    c.push(if is_f64 { 0x79 } else { 0x78 });
+    c.push(0x2E);
+    emit_modrm_disp(c, a, base, disp);
 }

@@ -94,11 +94,12 @@ inline fn loop_mark_use(
 
 // Classifies operands of `ins` into GPR / F64 / F32 / MIXED. Returns false if op disallows promotion.
 fn loop_classify_instr(
-    ins:     IrInstr,
-    kind:    u8[:],
-    freq:    u8[:],
-    written: bool[:],
-    used:    u8[..128]&,
+    ins:       IrInstr,
+    kind:      u8[:],
+    freq:      u8[:],
+    written:   bool[:],
+    used:      u8[..128]&,
+    cpu_feats: i32 = 0,
 ) -> bool {
     match ins.op {
         Nop => {},
@@ -230,6 +231,37 @@ fn loop_classify_instr(
             loop_mark_use(kind, freq, written, used, ins.r0, LOOP_KIND_F32, true);
             loop_mark_use(kind, freq, written, used, ins.r1, LOOP_KIND_F64, false);
         },
+        I32Popcnt, I64Popcnt => {
+            if (cpu_feats & CPU_FEAT_POPCNT) == 0 { return false; }
+            loop_mark_use(kind, freq, written, used, ins.r0, LOOP_KIND_GPR, true);
+            loop_mark_use(kind, freq, written, used, ins.r1, LOOP_KIND_GPR, false);
+        },
+        F64Unary => {
+            let ok_u = ins.imm <= FOP_NEG || ins.imm == FOP_SQRT
+                || ((cpu_feats & CPU_FEAT_SSE41) != 0 && ins.imm <= FOP_SQRT);
+            if !ok_u { return false; }
+            loop_mark_use(kind, freq, written, used, ins.r0, LOOP_KIND_F64, true);
+            loop_mark_use(kind, freq, written, used, ins.r1, LOOP_KIND_F64, false);
+        },
+        F32Unary => {
+            let ok_u = ins.imm <= FOP_NEG || ins.imm == FOP_SQRT
+                || ((cpu_feats & CPU_FEAT_SSE41) != 0 && ins.imm <= FOP_SQRT);
+            if !ok_u { return false; }
+            loop_mark_use(kind, freq, written, used, ins.r0, LOOP_KIND_F32, true);
+            loop_mark_use(kind, freq, written, used, ins.r1, LOOP_KIND_F32, false);
+        },
+        F64MinMax => {
+            if ins.imm != FMM_COPYSIGN { return false; }
+            loop_mark_use(kind, freq, written, used, ins.r0, LOOP_KIND_F64, true);
+            loop_mark_use(kind, freq, written, used, ins.r1, LOOP_KIND_F64, false);
+            loop_mark_use(kind, freq, written, used, ins.r2, LOOP_KIND_F64, false);
+        },
+        F32MinMax => {
+            if ins.imm != FMM_COPYSIGN { return false; }
+            loop_mark_use(kind, freq, written, used, ins.r0, LOOP_KIND_F32, true);
+            loop_mark_use(kind, freq, written, used, ins.r1, LOOP_KIND_F32, false);
+            loop_mark_use(kind, freq, written, used, ins.r2, LOOP_KIND_F32, false);
+        },
         _ => { return false; },
     }
     return true;
@@ -237,7 +269,7 @@ fn loop_classify_instr(
 
 // O(B - L) analyzer for a single-entry inner loop starting at `head_pc` (with no internal leaders).
 // Scans forward up to `MAX_PROMOTE_LOOP_LEN` ops to find a single back-edge to `head_pc`.
-fn jit_try_plan_inner_loop(ir: const IrInstr[:], lbits: const u64[:], head_pc: i64) -> JitLoopPlan {
+fn jit_try_plan_inner_loop(ir: const IrInstr[:], lbits: const u64[:], head_pc: i64, cpu_feats: i32 = 0) -> JitLoopPlan {
     var plan = JitLoopPlan { .. };
     let n = ir.len;
     guard head_pc >= 0 && head_pc < n else { return plan; }
@@ -295,6 +327,8 @@ fn jit_try_plan_inner_loop(ir: const IrInstr[:], lbits: const u64[:], head_pc: i
             || ins.op == IrOp.BrIfF64LeConst || ins.op == IrOp.BrIfF64GeConst
             || ins.op == IrOp.BrIfNotF64LtConst || ins.op == IrOp.BrIfNotF64GtConst
             || ins.op == IrOp.BrIfNotF64LeConst || ins.op == IrOp.BrIfNotF64GeConst
+            || ins.op == IrOp.F32Unary || ins.op == IrOp.F64Unary
+            || ins.op == IrOp.F32MinMax || ins.op == IrOp.F64MinMax
         {
             has_xmm_op = true;
         }
@@ -308,7 +342,7 @@ fn jit_try_plan_inner_loop(ir: const IrInstr[:], lbits: const u64[:], head_pc: i
         {
             uses_consts = true;
         }
-        if !loop_classify_instr(ins, kind[..], freq[..], written[..], used) {
+        if !loop_classify_instr(ins, kind[..], freq[..], written[..], used, cpu_feats) {
             return plan;
         }
     }
@@ -418,7 +452,7 @@ fn jit_try_plan_inner_loop(ir: const IrInstr[:], lbits: const u64[:], head_pc: i
     plan.pin_consts = pin_consts;
     plan.head_pc = head_pc;
     plan.tail_pc = tail_pc;
-    jit_try_plan_mem_hoist(ir, plan);
+    jit_try_plan_mem_hoist(ir, plan, cpu_feats);
     return plan;
 }
 
@@ -444,7 +478,7 @@ inline fn jit_plan_has_pinned_gpr(plan: const JitLoopPlan&, vreg: u8) -> bool {
 
 // Checks whether a small promoted counted loop can hoist all linear-memory bounds checks on its
 // induction variable into a dynamic preheader guard (`slow_loop` fallback preserves exact W3C semantics).
-fn jit_try_plan_mem_hoist(ir: const IrInstr[:], plan: JitLoopPlan&) {
+fn jit_try_plan_mem_hoist(ir: const IrInstr[:], plan: JitLoopPlan&, cpu_feats: i32 = 0) {
     let head = plan.head_pc;
     let tail_pc = plan.tail_pc;
     guard tail_pc > head && (tail_pc - head) <= MAX_HOIST_LOOP_LEN else { return; }
@@ -538,7 +572,7 @@ fn jit_try_plan_mem_hoist(ir: const IrInstr[:], plan: JitLoopPlan&) {
         {
             return;
         }
-        if !loop_classify_instr(ins, body_kind[..], body_freq[..], body_wr[..], body_used) {
+        if !loop_classify_instr(ins, body_kind[..], body_freq[..], body_wr[..], body_used, cpu_feats) {
             return;
         }
         if hk == HOIST_DEC_PTR && ins.op == IrOp.I32AddImm && ins.r0 == h_idx && ins.r1 == h_idx

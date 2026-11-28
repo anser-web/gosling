@@ -56,13 +56,17 @@ const JIT_TRAP_VAL_STK:  u32 = 6;
 const JIT_TRAP_FUEL:     u32 = 7;
 const JIT_TRAP_GLOB:     u32 = 8;
 
+// Host x86-64 ISA feature bits returned by `gosling_jit_cpu_features()`.
+const CPU_FEAT_SSE41:  i32 = 1;
+const CPU_FEAT_POPCNT: i32 = 2;
+const CPU_FEAT_AVX:    i32 = 4;
+
 // Sentinel fixup targets patched to shared out-of-line runtime stubs.
-const JIT_FIXUP_EXIT:         u32 = 0xFFFFFFFF;
-const JIT_FIXUP_FLUSH:        u32 = 0xFFFFFFFE;
-const JIT_FIXUP_SLOW_RET0:    u32 = 0xFFFFFFFD;
-const JIT_FIXUP_SLOW_RET1:    u32 = 0xFFFFFFFC;
-const JIT_FIXUP_SLOW_RET1_R0: u32 = 0xFFFFFFFB;
-const JIT_BAIL_CSP_CHECK:     u8  = 0xFF; // out-of-line CallInternal csp-limit/flush check
+const JIT_FIXUP_EXIT:      u32 = 0xFFFFFFFF;
+const JIT_FIXUP_FLUSH:     u32 = 0xFFFFFFFE;
+const JIT_FIXUP_SLOW_RET0: u32 = 0xFFFFFFFD;
+const JIT_FIXUP_SLOW_RET1: u32 = 0xFFFFFFFC;
+const JIT_BAIL_CSP_CHECK:  u8  = 0xFF; // out-of-line CallInternal csp-limit/flush check
 
 struct JitPcFixup {
     disp_off:  u32 = 0,
@@ -104,6 +108,7 @@ struct JitModView {
 }
 
 root struct JitBuilder {
+    cpu_feats:   i32               = 0,
     code:        u8[>..]           = [],
     pc_fixups:   JitPcFixup[>..]   = [],
     bail_fixups: JitBailFixup[>..] = [],
@@ -171,7 +176,7 @@ inline fn jit_emit_update_fast_csp_limit(c: u8[>..]&) {
     x64_store_disp(c, true, RBX, CTX_CSP_LIMIT, RAX);
 }
 
-// Emits ABI-compliant entry prologue at offset 0 (saves Win64 RSI/RDI/XMM6/XMM7, records saved_rsp).
+// Emits ABI-compliant entry prologue at offset 0 (saves Win64 RSI/RDI/XMM6..XMM9, pushes sentinel ret1).
 fn jit_emit_prologue(b: JitBuilder&, is_sysv: bool) {
     let c .= b.code;
     x64_push(c, RBX);
@@ -185,14 +190,20 @@ fn jit_emit_prologue(b: JitBuilder&, is_sysv: bool) {
     x64_push(c, R14);
     x64_push(c, R15);
     if !is_sysv {
-        x64_alu_ri(c, true, 5, RSP, 72);
+        x64_alu_ri(c, true, 5, RSP, 64);
         x64_movdqu_store_disp(c, RSP, 0, 6);
         x64_movdqu_store_disp(c, RSP, 16, 7);
         x64_movdqu_store_disp(c, RSP, 32, 8);
         x64_movdqu_store_disp(c, RSP, 48, 9);
-    } else {
-        x64_alu_ri(c, true, 5, RSP, 8);
     }
+    if (b.cpu_feats & CPU_FEAT_AVX) != 0 {
+        x64_vzeroupper(c);
+    }
+
+    // Push sentinel return address for branch-free `Ret1`/`RetI32Add` fast path (`rsp % 16 == 0`).
+    let sent_d = x64_lea_rip_rel32(c, RAX);
+    jit_add_pc_fixup(b, sent_d, JIT_FIXUP_SLOW_RET1);
+    x64_push(c, RAX);
 
     x64_mov_rr(c, true, RBX, if is_sysv { RDI } else { RCX });
     x64_store_disp(c, true, RBX, CTX_SAVED_RSP, RSP);
@@ -291,14 +302,16 @@ fn jit_emit_epilogue(b: JitBuilder&, is_sysv: bool) -> i64 {
     jit_add_pc_fixup(b, fl_call, JIT_FIXUP_FLUSH);
     patch_rel8(c, skip_fl, c.len);
 
+    if (b.cpu_feats & CPU_FEAT_AVX) != 0 {
+        x64_vzeroupper(c);
+    }
+    x64_alu_ri(c, true, 0, RSP, 8); // pop sentinel return address
     if !is_sysv {
         x64_movdqu_load_disp(c, 6, RSP, 0);
         x64_movdqu_load_disp(c, 7, RSP, 16);
         x64_movdqu_load_disp(c, 8, RSP, 32);
         x64_movdqu_load_disp(c, 9, RSP, 48);
-        x64_alu_ri(c, true, 0, RSP, 72);
-    } else {
-        x64_alu_ri(c, true, 0, RSP, 8);
+        x64_alu_ri(c, true, 0, RSP, 64);
     }
     x64_pop(c, R15);
     x64_pop(c, R14);
@@ -329,8 +342,8 @@ inline fn jit_emit_jmp_pc_eax(c: u8[>..]&) {
     x64_jmp_reg(c, RAX);
 }
 
-// Emits shared slow/root return stubs for `Ret0`, `Ret1`/`RetI32Add`, and `Ret1(r1==0)`.
-fn jit_emit_slow_ret_stubs(b: JitBuilder&) -> i64, i64, i64 {
+// Emits shared slow/root return stubs for `Ret0` and sentinel-landed `Ret1`/`RetI32Add`.
+fn jit_emit_slow_ret_stubs(b: JitBuilder&) -> i64, i64 {
     let c .= b.code;
 
     let slow_ret0 = c.len;
@@ -347,16 +360,18 @@ fn jit_emit_slow_ret_stubs(b: JitBuilder&) -> i64, i64, i64 {
     x64_load_disp(c, false, RAX, R9, 0);
     jit_emit_jmp_pc_eax(c);
 
-    let slow_ret1_r0 = c.len;
-    x64_load_disp(c, true, RAX, R12, 0);
-
+    // Sentinel landing for branch-free `Ret1`/`RetI32Add`: `ret` already popped sentinel, `rbp` already decremented,
+    // and `[r12 + 0]` already holds the 64-bit return value.
     let slow_ret1 = c.len;
+    let re_d = x64_lea_rip_rel32(c, RDX);
+    patch_rel32(c, re_d, slow_ret1);
+    x64_push(c, RDX);
     x64_test_rr(c, true, RBP, RBP);
-    let r1_nr = x64_jcc_rel32(c, CC_G);
-    x64_store_disp(c, true, R12, 0, RAX);
+    let r1_nr = x64_jcc_rel32(c, CC_GE);
+    x64_mov_ri32(c, RBP, 0);
     jit_emit_exit_now(b, 0, JIT_TRAP_NONE, RUN_DONE);
     patch_rel32(c, r1_nr, c.len);
-    x64_alu_ri(c, true, 5, RBP, 1);
+    x64_load_disp(c, true, RAX, R12, 0);
     jit_emit_frame_ptr(c, R9);
     x64_load_disp(c, false, RCX, R9, 4);
     x64_load_disp(c, true, R12, RBX, CTX_REGS);
@@ -367,7 +382,7 @@ fn jit_emit_slow_ret_stubs(b: JitBuilder&) -> i64, i64, i64 {
     x64_load_disp(c, false, RAX, R9, 0);
     jit_emit_jmp_pc_eax(c);
 
-    return slow_ret0, slow_ret1, slow_ret1_r0;
+    return slow_ret0, slow_ret1;
 }
 
 fn jit_emit_copy_qwords(c: u8[>..]&) {
@@ -417,7 +432,8 @@ fn jit_callee_zero_mask(ir: const IrInstr[:], callee: FunctionBody, lbits: const
         match ins.op {
             Nop => {},
             ConstU32, Const64, RefFunc, RefNull, GlobalGet, MemorySize => { pure_wr_r0 = true; },
-            Mov, I32Eqz, I32Clz, I32Ctz, I64Eqz, I64Clz, I64Ctz, RefIsNull,
+            Mov, I32Eqz, I32Clz, I32Ctz, I32Popcnt, I64Eqz, I64Clz, I64Ctz, I64Popcnt, RefIsNull,
+            F32Unary, F64Unary,
             I32AddImm, I32SubImm, I32MulImm, I32AndImm, I32OrImm, I32XorImm,
             I32ShlImm, I32ShrSImm, I32ShrUImm, I32RotlImm, I32RotrImm,
             I32EqImm, I32NeImm, I32LtSImm, I32LtUImm, I32GtSImm, I32GtUImm,
@@ -436,7 +452,7 @@ fn jit_callee_zero_mask(ir: const IrInstr[:], callee: FunctionBody, lbits: const
             I64Add, I64Sub, I64Mul, I64XorMulConst, I64DivS, I64DivU, I64RemS, I64RemU,
             I64And, I64Or, I64Xor, I64Shl, I64ShrS, I64ShrU, I64Rotl, I64Rotr,
             I64Eq, I64Ne, I64LtS, I64LtU, I64GtS, I64GtU, I64LeS, I64LeU, I64GeS, I64GeU,
-            F32Add, F32Sub, F32Mul, F32Div, F32Cmp, F64Add, F64Sub, F64Mul, F64Div, F64Cmp => {
+            F32Add, F32Sub, F32Mul, F32Div, F32Cmp, F32MinMax, F64Add, F64Sub, F64Mul, F64Div, F64Cmp, F64MinMax => {
                 pure_wr_r0 = true; rd_r1 = true; rd_r2 = true;
             },
             Select, F64MulAdd, F64SubAdd => {
@@ -622,23 +638,14 @@ fn jit_emit_return(b: JitBuilder&, cur_pc: u32, ins: IrInstr, ret_gpr: u8 = RC_N
     }
 
     if ins.op == IrOp.Ret1 {
-        if ins.r1 == 0 {
-            x64_cmp_rm_disp(c, true, RSP, RBX, CTX_SAVED_RSP);
-            let slow = x64_jcc_rel32(c, CC_E);
-            jit_add_pc_fixup(b, slow, JIT_FIXUP_SLOW_RET1_R0);
-            x64_alu_ri(c, true, 5, RBP, 1);
-            x64_ret(c);
-            return;
+        if ins.r1 != 0 {
+            if ret_gpr != RC_NO_PROTECT {
+                x64_store_disp(c, true, R12, 0, ret_gpr);
+            } else {
+                x64_load_disp(c, true, RAX, R12, jit_reg_off(ins.r1));
+                x64_store_disp(c, true, R12, 0, RAX);
+            }
         }
-        if ret_gpr != RC_NO_PROTECT {
-            x64_mov_rr(c, true, RAX, ret_gpr);
-        } else {
-            x64_load_disp(c, true, RAX, R12, jit_reg_off(ins.r1));
-        }
-        x64_cmp_rm_disp(c, true, RSP, RBX, CTX_SAVED_RSP);
-        let slow = x64_jcc_rel32(c, CC_E);
-        jit_add_pc_fixup(b, slow, JIT_FIXUP_SLOW_RET1);
-        x64_store_disp(c, true, R12, 0, RAX);
         x64_alu_ri(c, true, 5, RBP, 1);
         x64_ret(c);
         return;
@@ -647,9 +654,6 @@ fn jit_emit_return(b: JitBuilder&, cur_pc: u32, ins: IrInstr, ret_gpr: u8 = RC_N
     if ins.op == IrOp.RetI32Add {
         x64_load_disp(c, false, RAX, R12, jit_reg_off(ins.r0));
         x64_alu_rm_disp(c, false, 0x03, RAX, R12, jit_reg_off(ins.r1));
-        x64_cmp_rm_disp(c, true, RSP, RBX, CTX_SAVED_RSP);
-        let slow = x64_jcc_rel32(c, CC_E);
-        jit_add_pc_fixup(b, slow, JIT_FIXUP_SLOW_RET1);
         x64_store_disp(c, true, R12, 0, RAX);
         x64_alu_ri(c, true, 5, RBP, 1);
         x64_ret(c);
