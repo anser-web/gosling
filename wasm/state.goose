@@ -7,7 +7,7 @@ namespace gosling;
 
 import std;
 import binary;
-import core;
+import core.math;
 import .types;
 import .opcodes;
 import .ir;
@@ -710,11 +710,11 @@ fn ext_mem_load_by_kind(inst: const Instance&, ei: i64, kind: u8, addr: u64) -> 
     match kind {
         0, 2, 13 => {
             guard off >= 0 && off <= bytes.len - 4 else { return 0, TrapCode.MemoryOutOfBounds; }
-            return core::read_le_u32(bytes, off), TrapCode.None;
+            return read_le_u32(bytes, off), TrapCode.None;
         },
         1, 3 => {
             guard off >= 0 && off <= bytes.len - 8 else { return 0, TrapCode.MemoryOutOfBounds; }
-            return core::read_le_u64(bytes, off), TrapCode.None;
+            return read_le_u64(bytes, off), TrapCode.None;
         },
         4 => {
             guard off >= 0 && off < bytes.len else { return 0, TrapCode.MemoryOutOfBounds; }
@@ -726,11 +726,11 @@ fn ext_mem_load_by_kind(inst: const Instance&, ei: i64, kind: u8, addr: u64) -> 
         },
         6 => {
             guard off >= 0 && off <= bytes.len - 2 else { return 0, TrapCode.MemoryOutOfBounds; }
-            return (core::read_le_u16(bytes, off) as! i16) as! u32, TrapCode.None;
+            return (read_le_u16(bytes, off) as! i16) as! u32, TrapCode.None;
         },
         7, 11 => {
             guard off >= 0 && off <= bytes.len - 2 else { return 0, TrapCode.MemoryOutOfBounds; }
-            return core::read_le_u16(bytes, off), TrapCode.None;
+            return read_le_u16(bytes, off), TrapCode.None;
         },
         8 => {
             guard off >= 0 && off < bytes.len else { return 0, TrapCode.MemoryOutOfBounds; }
@@ -738,11 +738,11 @@ fn ext_mem_load_by_kind(inst: const Instance&, ei: i64, kind: u8, addr: u64) -> 
         },
         10 => {
             guard off >= 0 && off <= bytes.len - 2 else { return 0, TrapCode.MemoryOutOfBounds; }
-            return (core::read_le_u16(bytes, off) as! i16) as! u64, TrapCode.None;
+            return (read_le_u16(bytes, off) as! i16) as! u64, TrapCode.None;
         },
         12 => {
             guard off >= 0 && off <= bytes.len - 4 else { return 0, TrapCode.MemoryOutOfBounds; }
-            return (core::read_le_u32(bytes, off) as! i32) as! u64, TrapCode.None;
+            return (read_le_u32(bytes, off) as! i32) as! u64, TrapCode.None;
         },
         _ => { return 0, TrapCode.UnsupportedOpcode; },
     }
@@ -763,11 +763,11 @@ fn ext_mem_store_by_kind(inst: Instance&, ei: i64, kind: u8, addr: u64, val: u64
     match kind {
         0, 2, 8 => {
             guard off >= 0 && off <= inst.ext_mem_bytes.len - 4 else { return TrapCode.MemoryOutOfBounds; }
-            core::write_le_u32_at(inst.ext_mem_bytes[..], off, val as! u32);
+            write_le_u32_at(inst.ext_mem_bytes[..], off, val as! u32);
         },
         1, 3 => {
             guard off >= 0 && off <= inst.ext_mem_bytes.len - 8 else { return TrapCode.MemoryOutOfBounds; }
-            core::write_le_u64_at(inst.ext_mem_bytes[..], off, val);
+            write_le_u64_at(inst.ext_mem_bytes[..], off, val);
         },
         4, 6 => {
             guard off >= 0 && off < inst.ext_mem_bytes.len else { return TrapCode.MemoryOutOfBounds; }
@@ -775,7 +775,7 @@ fn ext_mem_store_by_kind(inst: Instance&, ei: i64, kind: u8, addr: u64, val: u64
         },
         5, 7 => {
             guard off >= 0 && off <= inst.ext_mem_bytes.len - 2 else { return TrapCode.MemoryOutOfBounds; }
-            core::write_le_u16_at(inst.ext_mem_bytes[..], off, (val & 0xFFFF) as! u16);
+            write_le_u16_at(inst.ext_mem_bytes[..], off, (val & 0xFFFF) as! u16);
         },
         _ => { return TrapCode.UnsupportedOpcode; },
     }
@@ -819,8 +819,8 @@ fn inst_memory_v128_load(inst: const Instance&, mem_idx: u32, addr: u64) -> u64,
         guard off >= 0 && off <= inst.ext_mem_bytes.len - 16 && off8 >= 0 && off8 <= inst.ext_mem_bytes.len - 8 else {
             return 0, 0, TrapCode.MemoryOutOfBounds;
         }
-        let lo = core::read_le_u64(inst.ext_mem_bytes[..], off);
-        let hi = core::read_le_u64(inst.ext_mem_bytes[..], off8);
+        let lo = read_le_u64(inst.ext_mem_bytes[..], off);
+        let hi = read_le_u64(inst.ext_mem_bytes[..], off8);
         return lo, hi, TrapCode.None;
     }
     match mem_idx {
@@ -842,8 +842,8 @@ fn inst_memory_v128_store(inst: Instance&, mem_idx: u32, addr: u64, lo: u64, hi:
         guard off >= 0 && off <= inst.ext_mem_bytes.len - 16 && off8 >= 0 && off8 <= inst.ext_mem_bytes.len - 8 else {
             return TrapCode.MemoryOutOfBounds;
         }
-        core::write_le_u64_at(inst.ext_mem_bytes[..], off, lo);
-        core::write_le_u64_at(inst.ext_mem_bytes[..], off8, hi);
+        write_le_u64_at(inst.ext_mem_bytes[..], off, lo);
+        write_le_u64_at(inst.ext_mem_bytes[..], off8, hi);
         return TrapCode.None;
     }
     return match mem_idx {

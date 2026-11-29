@@ -8,7 +8,7 @@ namespace gosling;
 
 import std;
 import binary;
-import core;
+import core.math;
 import .types;
 import .ir;
 import .module;
@@ -1033,8 +1033,8 @@ fn run_ir_loop(
                 I32Shl => { fregs[ins.r0] = (fregs[ins.r1] as! u32) << ((fregs[ins.r2] as! u32) & 31); },
                 I32ShrS => { fregs[ins.r0] = (((fregs[ins.r1] as! u32) as! i32) >> ((fregs[ins.r2] as! u32) & 31)) as! u32; },
                 I32ShrU => { fregs[ins.r0] = (fregs[ins.r1] as! u32) >> ((fregs[ins.r2] as! u32) & 31); },
-                I32Rotl => { fregs[ins.r0] = core::rotl32(fregs[ins.r1] as! u32, fregs[ins.r2] as! u32); },
-                I32Rotr => { fregs[ins.r0] = core::rotr32(fregs[ins.r1] as! u32, fregs[ins.r2] as! u32); },
+                I32Rotl => { fregs[ins.r0] = rotl32(fregs[ins.r1] as! u32, fregs[ins.r2] as! u32); },
+                I32Rotr => { fregs[ins.r0] = rotr32(fregs[ins.r1] as! u32, fregs[ins.r2] as! u32); },
                 I32AddImm => { fregs[ins.r0] = (fregs[ins.r1] as! u32) + ins.imm; },
                 I32SubImm => { fregs[ins.r0] = (fregs[ins.r1] as! u32) - ins.imm; },
                 I32MulImm => { fregs[ins.r0] = (fregs[ins.r1] as! u32) * ins.imm; },
@@ -1044,10 +1044,10 @@ fn run_ir_loop(
                 I32ShlImm => { fregs[ins.r0] = (fregs[ins.r1] as! u32) << (ins.imm & 31); },
                 I32ShrSImm => { fregs[ins.r0] = (((fregs[ins.r1] as! u32) as! i32) >> (ins.imm & 31)) as! u32; },
                 I32ShrUImm => { fregs[ins.r0] = (fregs[ins.r1] as! u32) >> (ins.imm & 31); },
-                I32RotlImm => { fregs[ins.r0] = core::rotl32(fregs[ins.r1] as! u32, ins.imm); },
-                I32RotrImm => { fregs[ins.r0] = core::rotr32(fregs[ins.r1] as! u32, ins.imm); },
-                I32XorRotlImm => { fregs[ins.r0] = core::rotl32((fregs[ins.r1] as! u32) ^ (fregs[ins.r2] as! u32), ins.imm); },
-                I32AddRotlImm => { fregs[ins.r0] = core::rotl32((fregs[ins.r1] as! u32) + (fregs[ins.r2] as! u32), ins.imm); },
+                I32RotlImm => { fregs[ins.r0] = rotl32(fregs[ins.r1] as! u32, ins.imm); },
+                I32RotrImm => { fregs[ins.r0] = rotr32(fregs[ins.r1] as! u32, ins.imm); },
+                I32XorRotlImm => { fregs[ins.r0] = rotl32((fregs[ins.r1] as! u32) ^ (fregs[ins.r2] as! u32), ins.imm); },
+                I32AddRotlImm => { fregs[ins.r0] = rotl32((fregs[ins.r1] as! u32) + (fregs[ins.r2] as! u32), ins.imm); },
                 I32XorShrUImm => { fregs[ins.r0] = (fregs[ins.r1] as! u32) ^ ((fregs[ins.r2] as! u32) >> (ins.imm & 31)); },
                 I32Eqz => { fregs[ins.r0] = if (fregs[ins.r1] as! u32) == 0 { 1 } else { 0 }; },
                 I32Clz => {
@@ -1127,8 +1127,8 @@ fn run_ir_loop(
                 I64ShrS => { fregs[ins.r0] = ((fregs[ins.r1] as! i64) >> ((fregs[ins.r2] & 63) as! u32)) as! u64; },
                 I64ShrU => { fregs[ins.r0] = fregs[ins.r1] >> ((fregs[ins.r2] & 63) as! u32); },
                 I64ShrUImm => { fregs[ins.r0] = fregs[ins.r1] >> ins.imm; },
-                I64Rotl => { fregs[ins.r0] = core::rotl64(fregs[ins.r1], (fregs[ins.r2] & 63) as! u32); },
-                I64Rotr => { fregs[ins.r0] = core::rotr64(fregs[ins.r1], (fregs[ins.r2] & 63) as! u32); },
+                I64Rotl => { fregs[ins.r0] = rotl64(fregs[ins.r1], (fregs[ins.r2] & 63) as! u32); },
+                I64Rotr => { fregs[ins.r0] = rotr64(fregs[ins.r1], (fregs[ins.r2] & 63) as! u32); },
                 I64Eqz => { fregs[ins.r0] = if fregs[ins.r1] == 0 { 1 } else { 0 }; },
                 I64Clz => { fregs[ins.r0] = clz(fregs[ins.r1]) as! u64; },
                 I64Ctz => { fregs[ins.r0] = ctz(fregs[ins.r1]) as! u64; },

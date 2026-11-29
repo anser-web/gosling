@@ -7,7 +7,8 @@
 namespace gosling;
 
 import std;
-import core;
+import core.bytes;
+import core.math;
 import .types;
 import .memory;
 import .wasi;
@@ -40,7 +41,7 @@ fn vfs_reset(vfs: WasiVfs&) {
 fn vfs_validate_rel_path(path: const u8[:]) -> bool {
     guard path.len > 0 && path.len <= 96 else { return false; }
     guard path[0] != '/' && path[0] != '\\' else { return false; }
-    guard core::validate_utf8(path) else { return false; }
+    guard validate_utf8(path) else { return false; }
 
     var seg_start: i64 = 0;
     for i in path.len {
@@ -91,7 +92,7 @@ fn vfs_alloc_region(vfs: WasiVfs&, need_cap: i64) -> u32, bool {
 // Registers a preopened virtual directory on `inst.vfs` and returns its assigned fd (>= 3).
 fn vfs_add_preopen_dir(inst: Instance&, guest_path: const u8[:]) -> i32, bool {
     guard guest_path.len > 0 && guest_path.len <= 64 else { return -1, false; }
-    guard core::validate_utf8(guest_path) else { return -1, false; }
+    guard validate_utf8(guest_path) else { return -1, false; }
     for b in guest_path {
         guard b != 0 else { return -1, false; }
     }
@@ -208,9 +209,9 @@ fn vfs_write_filestat(mem: Memory&, buf_addr: u64, ino: u64, ftype: u8, size: u6
 
 fn vfs_format_dirent(next_idx: i64, ino: u64, name_len: i64) -> u8[24] {
     var hdr = default<u8[24]>();
-    core::write_le_u64_at(hdr[..], 0, (next_idx + 1) as u64);
-    core::write_le_u64_at(hdr[..], 8, ino);
-    core::write_le_u32_at(hdr[..], 16, name_len as! u32);
+    write_le_u64_at(hdr[..], 0, (next_idx + 1) as u64);
+    write_le_u64_at(hdr[..], 8, ino);
+    write_le_u32_at(hdr[..], 16, name_len as! u32);
     hdr[20] = WASI_FILETYPE_REGULAR_FILE;
     return hdr;
 }
@@ -384,8 +385,8 @@ fn wasi_vfs_fd_read(vfs: WasiVfs&, mem: Memory&, fd: i32, iovs_ptr: i32, iovs_le
         guard iov_off >= 0 && iov_off <= mem.bytes.len - 8 && iov_len_off >= 0 && iov_len_off <= mem.bytes.len - 4 else {
             return WASI_ERRNO_FAULT;
         }
-        let dst_s: i64 = core::read_le_u32(mem.bytes[..], iov_off);
-        let req_n: i64 = core::read_le_u32(mem.bytes[..], iov_len_off);
+        let dst_s: i64 = read_le_u32(mem.bytes[..], iov_off);
+        let req_n: i64 = read_le_u32(mem.bytes[..], iov_len_off);
         guard dst_s >= 0 && req_n >= 0 && dst_s <= mem.bytes.len - req_n else { return WASI_ERRNO_FAULT; }
     }
 
@@ -400,8 +401,8 @@ fn wasi_vfs_fd_read(vfs: WasiVfs&, mem: Memory&, fd: i32, iovs_ptr: i32, iovs_le
         guard iov_off >= 0 && iov_off <= mem.bytes.len - 8 && iov_len_off >= 0 && iov_len_off <= mem.bytes.len - 4 else {
             return WASI_ERRNO_FAULT;
         }
-        let dst_s: i64 = core::read_le_u32(mem.bytes[..], iov_off);
-        let req_n: i64 = core::read_le_u32(mem.bytes[..], iov_len_off);
+        let dst_s: i64 = read_le_u32(mem.bytes[..], iov_off);
+        let req_n: i64 = read_le_u32(mem.bytes[..], iov_len_off);
         guard dst_s >= 0 && req_n >= 0 && dst_s <= mem.bytes.len - req_n else { return WASI_ERRNO_FAULT; }
 
         let avail = if f_len > cur_pos { f_len - cur_pos } else { 0 };
@@ -465,8 +466,8 @@ fn wasi_vfs_fd_write(vfs: WasiVfs&, mem: Memory&, fd: i32, iovs_ptr: i32, iovs_l
         guard iov_off >= 0 && iov_off <= mem.bytes.len - 8 && iov_len_off >= 0 && iov_len_off <= mem.bytes.len - 4 else {
             return WASI_ERRNO_FAULT;
         }
-        let src_s: i64 = core::read_le_u32(mem.bytes[..], iov_off);
-        let req_n: i64 = core::read_le_u32(mem.bytes[..], iov_len_off);
+        let src_s: i64 = read_le_u32(mem.bytes[..], iov_off);
+        let req_n: i64 = read_le_u32(mem.bytes[..], iov_len_off);
         guard src_s >= 0 && req_n >= 0 && src_s <= mem.bytes.len - req_n else { return WASI_ERRNO_FAULT; }
         guard req_n <= vfs.max_bytes - total_n else { return WASI_ERRNO_FBIG; }
         total_n += req_n;
@@ -496,8 +497,8 @@ fn wasi_vfs_fd_write(vfs: WasiVfs&, mem: Memory&, fd: i32, iovs_ptr: i32, iovs_l
         guard iov_off >= 0 && iov_off <= mem.bytes.len - 8 && iov_len_off >= 0 && iov_len_off <= mem.bytes.len - 4 else {
             return WASI_ERRNO_FAULT;
         }
-        let src_s: i64 = core::read_le_u32(mem.bytes[..], iov_off);
-        let n:     i64 = core::read_le_u32(mem.bytes[..], iov_len_off);
+        let src_s: i64 = read_le_u32(mem.bytes[..], iov_off);
+        let n:     i64 = read_le_u32(mem.bytes[..], iov_len_off);
         if n > 0 {
             let dst_s = f_off + write_pos;
             let dst_e = dst_s + n;

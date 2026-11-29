@@ -48,11 +48,11 @@ audit *args="":
 
 # Format all Goose source files
 fmt:
-    goose format core.goose gosling.goose core wasm tests examples bench tools/blackbox/harness.goose
+    goose format gosling.goose core wasm tests examples bench tools/blackbox/harness.goose
 
 # Verify Goose source formatting without modifying files
 fmt-check:
-    goose format --check core.goose gosling.goose core wasm tests examples bench tools/blackbox/harness.goose
+    goose format --check gosling.goose core wasm tests examples bench tools/blackbox/harness.goose
 
 # Check SPDX Apache-2.0 license headers
 license-check:

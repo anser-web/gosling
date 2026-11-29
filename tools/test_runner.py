@@ -112,7 +112,6 @@ def main() -> int:
     root_dir = Path(__file__).resolve().parent.parent
     tests_dir = root_dir / "tests"
     examples_dir = root_dir / "examples"
-    core_file = root_dir / "core.goose"
     gosling_file = root_dir / "gosling.goose"
 
     goose = find_goose_binary()
@@ -125,11 +124,11 @@ def main() -> int:
 
     print(cyan(bold(" gosling test runner")))
 
-    # 1. Typecheck core, gosling and examples
-    print(f"\n{yellow('[1/3] Typechecking core, gosling, and examples...')}")
+    # 1. Typecheck gosling and examples
+    print(f"\n{yellow('[1/3] Typechecking gosling and examples...')}")
     t0_core = time.perf_counter()
 
-    for target in [core_file, gosling_file]:
+    for target in [gosling_file]:
         code, out, err = run_command([goose, "check", str(target)], cwd=root_dir)
         if code != 0:
             print(red(f"FATAL: goose check {target.name} failed!"))

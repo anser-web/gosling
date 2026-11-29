@@ -6,7 +6,8 @@
 namespace gosling;
 
 import std;
-import core;
+import core.bytes;
+import core.math;
 import .types;
 import .leb128;
 import .ir;
@@ -426,7 +427,7 @@ fn evaluate_constant_expr_ext(
                 else {
                     return ConstExprInfo { .. }, false;
                 }
-                stk.push(Val { kind: ValType.F32, bits: core::read_le_u32(data, p), bits_hi: 0 });
+                stk.push(Val { kind: ValType.F32, bits: read_le_u32(data, p), bits_hi: 0 });
                 rq_stk.push(0); rf_stk.push(false);
                 cursor = p + 4;
             },
@@ -437,7 +438,7 @@ fn evaluate_constant_expr_ext(
                 else {
                     return ConstExprInfo { .. }, false;
                 }
-                stk.push(Val { kind: ValType.F64, bits: core::read_le_u64(data, p), bits_hi: 0 });
+                stk.push(Val { kind: ValType.F64, bits: read_le_u64(data, p), bits_hi: 0 });
                 rq_stk.push(0); rf_stk.push(false);
                 cursor = p + 8;
             },
@@ -489,8 +490,8 @@ fn evaluate_constant_expr_ext(
                 else {
                     return ConstExprInfo { .. }, false;
                 }
-                let lo = core::read_le_u64(data, p);
-                let hi = core::read_le_u64(data, p + 8);
+                let lo = read_le_u64(data, p);
+                let hi = read_le_u64(data, p + 8);
                 cursor = p + 16;
                 stk.push(Val { kind: ValType.V128, bits: lo, bits_hi: hi });
                 rq_stk.push(0); rf_stk.push(false);
@@ -554,14 +555,14 @@ fn eval_const_expr_runtime(
             0x43 => {
                 let p = cursor;
                 guard p >= 0 && p <= expr.len - 4 && stk_lo.len < stk_lo.cap else { return 0, 0, false; }
-                stk_lo.push(core::read_le_u32(expr, p));
+                stk_lo.push(read_le_u32(expr, p));
                 stk_hi.push(0);
                 cursor = p + 4;
             },
             0x44 => {
                 let p = cursor;
                 guard p >= 0 && p <= expr.len - 8 && stk_lo.len < stk_lo.cap else { return 0, 0, false; }
-                stk_lo.push(core::read_le_u64(expr, p));
+                stk_lo.push(read_le_u64(expr, p));
                 stk_hi.push(0);
                 cursor = p + 8;
             },
@@ -629,6 +630,6 @@ fn read_wasm_name(data: const u8[:], cursor: i64&) -> const u8[:], WasmError {
     guard ok_l && p >= 0 && n >= 0 && p <= end && end <= data.len else { return "", WasmError.UnexpectedEof; }
     let s = data[p..end];
     cursor = end;
-    guard core::validate_utf8(s) else { return "", WasmError.InvalidUtf8; }
+    guard validate_utf8(s) else { return "", WasmError.InvalidUtf8; }
     return s, WasmError.Ok;
 }

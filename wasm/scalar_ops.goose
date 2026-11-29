@@ -6,7 +6,7 @@
 namespace gosling;
 
 import std;
-import core;
+import core.math;
 import .types;
 import .opcodes;
 import .stack;
@@ -267,8 +267,8 @@ fn execute_numeric_op(inst: Instance&, op: u8) -> TrapCode {
                     OP_I32_XOR => u_a ^ u_b,
                     OP_I32_SHL => u_a << (u_b & 31),
                     OP_I32_SHR_U => u_a >> (u_b & 31),
-                    OP_I32_ROTL => core::rotl32(u_a, u_b),
-                    _ => core::rotr32(u_a, u_b),
+                    OP_I32_ROTL => rotl32(u_a, u_b),
+                    _ => rotr32(u_a, u_b),
                 };
                 return push(inst.vs, val_u32(res));
             },
@@ -312,8 +312,8 @@ fn execute_numeric_op(inst: Instance&, op: u8) -> TrapCode {
                     OP_I64_XOR => u_a ^ u_b,
                     OP_I64_SHL => u_a << sh,
                     OP_I64_SHR_U => u_a >> sh,
-                    OP_I64_ROTL => core::rotl64(u_a, sh),
-                    _ => core::rotr64(u_a, sh),
+                    OP_I64_ROTL => rotl64(u_a, sh),
+                    _ => rotr64(u_a, sh),
                 };
                 return push(inst.vs, val_u64(res));
             },

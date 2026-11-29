@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Lemon4ksan
 
 // Saturating arithmetic, checked arithmetic, 128-bit multiplication, and Euclidean division.
-namespace core;
+namespace gosling;
 
 import std;
 import core.math.ct;

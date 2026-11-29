@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Lemon4ksan
 
 // Bitwise rotation, endianness codecs, and deterministic WyRand PRNG.
-namespace core;
+namespace gosling;
 
 import std;
 

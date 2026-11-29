@@ -7,9 +7,11 @@ namespace gosling;
 
 import std;
 
-// ---- core systems library --------------------------------------------------
+// ---- internal core primitives ----------------------------------------------
 
-import core;
+import core.bytes;
+import core.math;
+import core.time;
 
 // ---- wasm subsystems -------------------------------------------------------
 

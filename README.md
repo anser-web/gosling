@@ -89,7 +89,7 @@ model.
 | Host embedding & snapshots (`wasm/host.goose`, `wasm/snapshot.goose`, `wasm/instance.goose`) | Pre-resolved O(1) `HostRouter` / `HostBindingTable` dispatch, `checkfree` guest memory helpers, and O(1)-amortized `InstanceSnapshot` (`snapshot_instance`, `restore_instance`, `fork_instance`) for fast serverless/edge request resets. |
 | WASI Preview 1 & Sans-IO VFS (`wasm/wasi.goose`, `wasm/vfs.goose`) | Sandboxed stdio, clocks, OS CSPRNG `random_get` (plus deterministic WyRand), args/env, `proc_exit`, plus an in-memory 11-syscall Sans-IO virtual filesystem (`WasiVfs`) with path-traversal and byte-quota enforcement. |
 | CLI & real-world demos (`examples/gosling_cli.goose`, `examples/proxy_wasm_edge.goose`) | Standalone `gosling` CLI (`inspect` / `run --jit --fuel --dir`) and a zero-alloc-per-request Proxy-Wasm HTTP edge filter running real `clang -O2` and `rustc wasm32-wasip1` `.wasm` workloads. |
-| Minimal core & C11 shim (`core.goose`, `shim/simd.c`) | SWAR UTF-8 validation, endian/rotation codecs, WyRand, monotonic/wall clocks, exact IEEE-754 unary/min/max/conversion helpers, and OS CSPRNG bindings. |
+| Minimal core & C11 shim (`core/`, `shim/simd.c`) | SWAR UTF-8 validation, endian/rotation codecs, WyRand, monotonic/wall clocks, exact IEEE-754 unary/min/max/conversion helpers, and OS CSPRNG bindings (all under unified `namespace gosling`). |
 
 ## Quick start
 
@@ -144,7 +144,7 @@ goose build -O2 -o gosling_cli examples/gosling_cli.goose
 
 Median execution latency on Windows x86-64
 (`python bench/run_all.py --with-bun`, identical checksums verified across all
-runtimes, 675 KB `gosling` binary, 0 kept compile-time BCE checks across all 45
+runtimes, 675 KB `gosling` binary, 0 kept compile-time BCE checks across all 44
 library files):
 
 | Runtime | `fib_rec` | `sieve` | `mandelbrot` | `arx_mem` | `cold_start` | Peak RSS | Binary |
@@ -174,7 +174,7 @@ Tests import `github.com/Lemon4ksan/goose-lit@v0.1.0` and run with `goose-lit`,
 Python, or `just`:
 
 ```bash
-# Typecheck core, gosling, examples, tools, and all test entrypoints
+# Typecheck gosling, examples, tools, and all test entrypoints
 goose-lit check .
 
 # Build and run all 19 unit, integration, JIT, Linker, Wasm 2.0/3.0, security, and constant-memory suites

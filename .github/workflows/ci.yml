@@ -89,7 +89,7 @@ jobs:
 
       - name: Check Goose formatting
         run: |
-          goose format --check core.goose gosling.goose core wasm tests examples bench tools/blackbox/harness.goose
+          goose format --check gosling.goose core wasm tests examples bench tools/blackbox/harness.goose
 
       - name: Verify zero kept library bounds checks
         run: |

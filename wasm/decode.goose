@@ -6,7 +6,7 @@
 namespace gosling;
 
 import std;
-import core;
+import core.math;
 import .types;
 import .leb128;
 import .module;
@@ -793,9 +793,9 @@ fn decode_module(
     mod.limits = limits;
 
     guard raw_bytes.len >= 8 else { return WasmError.UnexpectedEof; }
-    let magic = core::read_le_u32(raw_bytes, 0);
+    let magic = read_le_u32(raw_bytes, 0);
     guard magic == WASM_MAGIC else { return WasmError.InvalidMagic; }
-    let version = core::read_le_u32(raw_bytes, 4);
+    let version = read_le_u32(raw_bytes, 4);
     guard version == WASM_VERSION else { return WasmError.InvalidVersion; }
 
     mod.raw_wasm.append(raw_bytes);

@@ -3,8 +3,9 @@
 `gosling` is a sandboxed WebAssembly 1.0, 2.0, and 3.0 (zero-GC proposals)
 virtual machine, multi-module linker, baseline x86-64 JIT compiler, and Sans-IO
 WASI Preview 1 runtime written in Goose with C11 math, OS entropy, and strict
-W^X shims. It defines two top-level namespaces: `core` (`core.goose`) and
-`gosling` (`gosling.goose`).
+W^X shims. It exposes a single top-level namespace: `gosling` (`gosling.goose`),
+keeping internal `core/` utilities inside `namespace gosling` so it composes
+without namespace collisions alongside sibling Goose libraries.
 
 **Scope boundary (zero-GC)**: `gosling` implements the full W3C WebAssembly 1.0
 and 2.0 core specifications (217/217 binary suites, 71,717/71,717 assertions,
@@ -194,14 +195,14 @@ Execution is decoupled from WASI, OS filesystems, and host policies via
 
 ## Module layout
 
-`core.goose` provides minimal shared utilities:
+`core/` provides minimal shared utilities inside `namespace gosling`:
 
 - `core/bytes/utf8.goose`: RFC 3629 UTF-8 validator with SWAR ASCII fast paths.
 - `core/math/`: constant-time bit helpers, endian readers, bit rotations
   (`rotl`, `rotr`), and WyRand PRNG for optional deterministic WASI randomness.
 - `core/time/clock.goose`: monotonic and wall-clock nanosecond timestamps.
 
-`gosling.goose` assembles the WebAssembly runtime:
+`gosling.goose` assembles `core/` and the WebAssembly runtime:
 
 - `wasm/types.goose`: value types (`ValType` including `V128` and `ExnRef`),
   runtime values (`Val`), `SandboxLimits`, `Limits` (32-bit and Memory64),

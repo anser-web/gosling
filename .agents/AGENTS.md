@@ -3,7 +3,7 @@
 This file (`.agents/AGENTS.md`) and root [`AGENTS.md`](file:///AGENTS.md) form
 the two-part rulebook for `gosling`. Both are loaded into `<user_rules>`; keep
 each under 13.5 KB so neither is truncated. See [`AGENTS.md`](file:///AGENTS.md)
-for Part 1 (repository map, import DAG, `core::`/`gosling::` catalog, Goose
+for Part 1 (repository map, import DAG, `gosling::` catalog, Goose
 memory model, and compiler idioms).
 
 ## Commit conventions and releases

@@ -7,7 +7,7 @@ namespace gosling;
 
 import std;
 import binary;
-import core;
+import core.math;
 import .types;
 import .opcodes;
 import .ir;
@@ -328,7 +328,7 @@ fn exec_cold_wide_arith(regs: u64[:], fp: i64, ins: IrInstr) -> TrapCode {
 
     let ua = fregs[ins.r1];
     let ub = fregs[ins.r2];
-    let lo, hi_u = core::mul_wide_u64(ua, ub);
+    let lo, hi_u = mul_wide_u64(ua, ub);
     if sub == OP_FC_I64_MUL_WIDE_U {
         fregs[dst0] = lo;
         fregs[dst1] = hi_u;

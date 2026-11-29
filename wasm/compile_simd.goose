@@ -5,7 +5,7 @@
 namespace gosling;
 
 import std;
-import core;
+import core.math;
 import .types;
 import .leb128;
 import .opcodes;
@@ -314,8 +314,8 @@ fn compile_simd_shuffle(mod: Module&, st: CompState&, code: const u8[:], ip: i64
     for k in 16 {
         guard code[p + k] < 32 else { return WasmError.ValidationFailed; }
     }
-    let mlo = core::read_le_u64(code, p);
-    let mhi = core::read_le_u64(code, p + 8);
+    let mlo = read_le_u64(code, p);
+    let mhi = read_le_u64(code, p + 8);
     ip = p + 16;
 
     let a, b, ok = pop2_typed(st, ValType.V128, ValType.V128);
@@ -476,8 +476,8 @@ fn compile_fd_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
     if sub_op == OP_SIMD_V128_CONST {
         let p = ip;
         guard p >= 0 && p <= code.len - 16 else { return WasmError.ValidationFailed; }
-        let lo = core::read_le_u64(code, p);
-        let hi = core::read_le_u64(code, p + 8);
+        let lo = read_le_u64(code, p);
+        let hi = read_le_u64(code, p + 8);
         ip = p + 16;
         var cidx: u32 = 0;
         if !cur_dead(st) {

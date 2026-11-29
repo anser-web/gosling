@@ -7,7 +7,6 @@ namespace gosling;
 
 import std;
 import binary;
-import core;
 import .types;
 import .opcodes;
 import .ir;

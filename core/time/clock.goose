@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Lemon4ksan
 
 // High-resolution wall clock and monotonic clock primitives.
-namespace core;
+namespace gosling;
 
 import std;
 import os;

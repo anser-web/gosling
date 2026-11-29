@@ -6,7 +6,7 @@
 namespace gosling;
 
 import std;
-import core;
+import core.math;
 import .types;
 import .opcodes;
 import .ir;
@@ -37,8 +37,8 @@ fn compile_i32_binop(ir: IrInstr[>..<]&, const64: u64[>..]&, st: CompState&, op:
             OP_I32_SHL => ua << (ub & 31),
             OP_I32_SHR_S => ((ua as! i32) >> (ub & 31)) as! u32,
             OP_I32_SHR_U => ua >> (ub & 31),
-            OP_I32_ROTL => core::rotl32(ua, ub),
-            _ => core::rotr32(ua, ub),
+            OP_I32_ROTL => rotl32(ua, ub),
+            _ => rotr32(ua, ub),
         };
         guard push_vslot(st, VSlot { kind: VK_CONST32, vt: ValType.I32, bits: out_u, .. }) else {
             return WasmError.ValidationFailed;

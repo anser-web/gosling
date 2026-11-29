@@ -7,7 +7,6 @@
 // JIT bounds-check/fuel parity, Wasm 3.0 typing, sandbox arena, and WASI/VFS audits.
 import std;
 import gosling from "..";
-import gosling.core;
 import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
 
 fn append_sec(dst: u8[>..]&, sec_id: u8, payload: const u8[:]) {
@@ -776,12 +775,12 @@ fn test_sandbox_wasi_and_math_regressions(t: lit::T&) {
         let i64_max: i64 = 0x7FFFFFFFFFFFFFFF;
         let i32_min: i32 = (0x80000000 as! i32);
         let i32_max: i32 = 0x7FFFFFFF;
-        sub.assert_eq(core::ct_min_i64(i64_min, i64_max), i64_min, "ct_min_i64 extremes");
-        sub.assert_eq(core::ct_max_i64(i64_min, i64_max), i64_max, "ct_max_i64 extremes");
-        sub.assert_eq(core::ct_min_i32(i32_min, i32_max), i32_min, "ct_min_i32 extremes");
-        sub.assert_eq(core::ct_max_i32(i32_min, i32_max), i32_max, "ct_max_i32 extremes");
-        sub.assert_eq(core::ct_abs_i64(i64_min), i64_min, "ct_abs_i64(I64_MIN) wraps without abort");
-        let mc = core::mul_checked_i64(i64_min, 1);
+        sub.assert_eq(gosling::ct_min_i64(i64_min, i64_max), i64_min, "ct_min_i64 extremes");
+        sub.assert_eq(gosling::ct_max_i64(i64_min, i64_max), i64_max, "ct_max_i64 extremes");
+        sub.assert_eq(gosling::ct_min_i32(i32_min, i32_max), i32_min, "ct_min_i32 extremes");
+        sub.assert_eq(gosling::ct_max_i32(i32_min, i32_max), i32_max, "ct_max_i32 extremes");
+        sub.assert_eq(gosling::ct_abs_i64(i64_min), i64_min, "ct_abs_i64(I64_MIN) wraps without abort");
+        let mc = gosling::mul_checked_i64(i64_min, 1);
         sub.assert_true(!mc.overflow && mc.value == i64_min, "mul_checked_i64(I64_MIN, 1)");
 
         var inst = gosling::Instance { .. };

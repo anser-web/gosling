@@ -236,7 +236,7 @@ def _load_campaign(name: str) -> tuple[Path, dict]:
 
 def _measure_generation(quick: bool) -> tuple[bool, str, dict]:
     fmt = _run(
-        ["goose", "format", "--check", "core.goose", "gosling.goose", "core", "wasm", "tests", "examples", "bench"]
+        ["goose", "format", "--check", "gosling.goose", "core", "wasm", "tests", "examples", "bench", "tools/blackbox/harness.goose"]
     )
     if fmt.returncode != 0:
         return False, "goose format --check failed", {}

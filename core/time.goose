@@ -2,7 +2,7 @@
 // Copyright (c) 2026 Lemon4ksan
 
 // Monotonic/wall clocks and stopwatch utilities.
-namespace core;
+namespace gosling;
 
 import std;
 import os;

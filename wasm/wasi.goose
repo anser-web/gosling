@@ -6,7 +6,8 @@
 namespace gosling;
 
 import std;
-import core;
+import core.math;
+import core.time;
 import .types;
 import .memory;
 
@@ -100,19 +101,19 @@ struct WasiVfs {
 }
 
 struct WasiContext {
-    exit_code:         i32          = 0,
-    has_exited:        bool         = false,
-    capture_output:    bool         = true,
-    captured_stdout:   u8[..8192]   = [],
-    captured_stderr:   u8[..4096]   = [],
-    stdin_buf:         u8[..8192]   = [],
-    stdin_cursor:      u32          = 0,
-    args_buf:          u8[..4096]   = [],
-    args_count:        u32          = 0,
-    env_buf:           u8[..4096]   = [],
-    env_count:         u32          = 0,
-    deterministic_rng: bool         = false,
-    rng:               core::WyRand = core::WyRand { .. },
+    exit_code:         i32        = 0,
+    has_exited:        bool       = false,
+    capture_output:    bool       = true,
+    captured_stdout:   u8[..8192] = [],
+    captured_stderr:   u8[..4096] = [],
+    stdin_buf:         u8[..8192] = [],
+    stdin_cursor:      u32        = 0,
+    args_buf:          u8[..4096] = [],
+    args_count:        u32        = 0,
+    env_buf:           u8[..4096] = [],
+    env_count:         u32        = 0,
+    deterministic_rng: bool       = false,
+    rng:               WyRand     = WyRand { .. },
 }
 
 fn new_wasi_context(capture_output: bool = true) -> WasiContext {
@@ -151,7 +152,7 @@ fn wasi_add_env(ctx: WasiContext&, entry: const u8[:]) -> bool {
 
 fn wasi_set_deterministic_rng(ctx: WasiContext&, seed: u64) {
     ctx.deterministic_rng = true;
-    ctx.rng = core::new_wyrand(seed);
+    ctx.rng = new_wyrand(seed);
 }
 
 // fd_fdstat_get(fd: i32, stat_ptr: i32) -> i32
@@ -341,9 +342,9 @@ fn wasi_clock_time_get(mem: Memory&, clock_id: i32, precision: i64, time_ptr: i3
     let _ = precision;
     var now_nanos: u64 = 0;
     if clock_id == 0 {
-        now_nanos = core::wall_now_ns();
+        now_nanos = wall_now_ns();
     } else if clock_id == 1 {
-        now_nanos = core::monotonic_now().nanos;
+        now_nanos = monotonic_now().nanos;
     } else {
         return WASI_ERRNO_INVAL;
     }
@@ -367,7 +368,7 @@ fn wasi_random_get(ctx: WasiContext&, mem: Memory&, buf_ptr: i32, buf_len: i32) 
     guard base >= 0 && base <= end && end <= mem.bytes.len else { return WASI_ERRNO_FAULT; }
     if ctx.deterministic_rng {
         for &b in mem.bytes[base..end] {
-            b = (core::next_u32(ctx.rng) & 0xFF) as! u8;
+            b = (next_u32(ctx.rng) & 0xFF) as! u8;
         }
         return WASI_ERRNO_SUCCESS;
     }

@@ -8,9 +8,10 @@
 // - Rejection of overlong encodings (e.g. 0xC0..0xC1, 0xE0 with b1 < 0xA0, 0xF0 with b1 < 0x90)
 // - Rejection of UTF-16 surrogates (U+D800..U+DFFF, 0xED with b1 >= 0xA0)
 // - Rejection of codepoints above U+10FFFF (0xF4 with b1 > 0x8F, or byte >= 0xF5)
-namespace core;
+namespace gosling;
 
 import std;
+import core.math.bits;
 
 // Returns true if the slice contains only 7-bit ASCII characters (0x00..0x7F).
 fn is_pure_ascii(data: const u8[:]) -> bool {
@@ -19,7 +20,7 @@ fn is_pure_ascii(data: const u8[:]) -> bool {
 
     var i: i64 = 0;
     while i + 8 <= n {
-        let w = core::read_be_u64(data, i);
+        let w = read_be_u64(data, i);
         if (w & 0x8080808080808080) != 0 {
             return false;
         }
@@ -63,14 +64,14 @@ fn validate_utf8(data: const u8[:]) -> bool {
     while i < n {
         // 16-byte SWAR fast-path: if both 64-bit words have no high bits set, 16 ASCII bytes are valid
         if i + 16 <= n {
-            let w1 = core::read_be_u64(data, i);
-            let w2 = core::read_be_u64(data, i + 8);
+            let w1 = read_be_u64(data, i);
+            let w2 = read_be_u64(data, i + 8);
             if ((w1 & 0x8080808080808080) | (w2 & 0x8080808080808080)) == 0 {
                 i += 16;
                 continue;
             }
         } else if i + 8 <= n {
-            let w = core::read_be_u64(data, i);
+            let w = read_be_u64(data, i);
             if (w & 0x8080808080808080) == 0 {
                 i += 8;
                 continue;

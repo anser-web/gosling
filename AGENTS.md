@@ -5,8 +5,8 @@ form the two-part rulebook for `gosling`. Both are loaded into `<user_rules>`;
 keep each under 13.5 KB so neither is truncated.
 
 - **Part 1 (`AGENTS.md`)**: Repository map, acyclic import DAG, Goose-First
-  Design Gate, Goose-Native pattern catalog, canonical `core::`/`gosling::`
-  APIs, and verified compiler idioms.
+  Design Gate, Goose-Native pattern catalog, canonical `gosling::` APIs, and
+  verified compiler idioms.
 - **Part 2 ([`.agents/AGENTS.md`](file:///.agents/AGENTS.md))**: CI,
   `goose-lit`, sandbox and code-clarity invariants, specification fidelity,
   code geometry, `goosemarklint`, and communication rules.
@@ -15,10 +15,11 @@ keep each under 13.5 KB so neither is truncated.
 
 `gosling` is a sandboxed W3C WebAssembly 1.0/2.0/3.0 runtime, strict W^X x86-64
 baseline JIT, and Sans-IO WASI Preview 1 host written in Goose with C11 shims.
-It exposes two namespaces:
+It exposes a single top-level namespace (`namespace gosling`) so it composes
+cleanly alongside `goose-wing` (`core::`), `anser`, and `kiln`:
 
-- [`core.goose`](file:///core.goose) (`namespace core`): Minimal shared
-  primitives (`core/bytes/utf8.goose`, `core/math/{ct,bits,arithmetic,random}`,
+- `core/` (`namespace gosling`): Minimal shared primitives
+  (`core/bytes/utf8.goose`, `core/math/{ct,bits,arithmetic,random}`,
   `core/time/clock.goose`). Keep `core/` minimal.
 - [`gosling.goose`](file:///gosling.goose) (`namespace gosling`): WebAssembly
   runtime assembled in strict acyclic import order:
@@ -71,11 +72,11 @@ It exposes two namespaces:
 
 ### Acyclic import rules (strict)
 
-- Inside `gosling.goose` and `wasm/*.goose`: import `core` as `import core;`
-  and sibling modules via `import .types;`, `import .memory;`, etc.
+- Inside `gosling.goose` and `wasm/*.goose`: import internal primitives via
+  `import core.bytes;`, `import core.math;`, `import core.time;` and sibling
+  modules via `import .types;`, `import .memory;`, etc.
 - Inside `tests/*_test.goose`: import `std`, `gosling from ".."`, and
-  `lit from "github.com/Lemon4ksan/goose-lit@v0.1.0"`. Do not add a separate
-  `import core from "..";`.
+  `lit from "github.com/Lemon4ksan/goose-lit@v0.1.0"`.
 
 ## Goose-First Design Gate (mandatory before performance or data-structure work)
 
@@ -125,19 +126,18 @@ Use the `goose-evolve` skill (`.agents/skills/goose-evolve/SKILL.md`)
 and `python tools/goose_evolve.py` to evaluate every candidate on the Pareto
 frontier (`jit_geo_us`, `cold_start_us`, `bce_kept`, `main_stacks`, `smells`).
 
-## Canonical `core::` and `gosling::` primitives
+## Canonical `gosling::` primitives
 
-Reuse existing primitives; never re-implement UTF-8, endian, rotations, PRNG,
-clocks, LEB128, or IEEE-754 edge cases:
+Reuse existing primitives (all inside `namespace gosling`); never re-implement
+UTF-8, endian, rotations, PRNG, clocks, LEB128, or IEEE-754 edge cases:
 
-- `core/bytes/utf8.goose`: `core::validate_utf8`, `core::is_pure_ascii`.
-- `core/math/bits.goose`: `core::read_le_u16/u24/u32/u64`, `core::read_be_*`,
-  `core::write_le_*`, `core::write_be_*`, `core::rotl32/rotr32/rotl64/rotr64`,
-  `core::bswap16/32/64`.
-- `core/math/{ct,arithmetic,random}.goose`: `core::mul_wide_u64`,
-  `core::add_sat_*`, `core::sub_sat_*`, `core::mul_sat_*`, `core::shl_sat_u64`,
-  `core::WyRand`, `core::new_wyrand`, `core::next_u32`, `core::next_u64`.
-- `core/time/clock.goose`: `core::monotonic_now().nanos`, `core::wall_now_ns()`.
+- `core/bytes/utf8.goose`: `validate_utf8`, `is_pure_ascii`.
+- `core/math/bits.goose`: `read_le_u16/u24/u32/u64`, `read_be_*`,
+  `write_le_*`, `write_be_*`, `rotl32/rotr32/rotl64/rotr64`, `bswap16/32/64`.
+- `core/math/{ct,arithmetic,random}.goose`: `mul_wide_u64`, `add_sat_*`,
+  `sub_sat_*`, `mul_sat_*`, `shl_sat_u64`, `WyRand`, `new_wyrand`, `next_u32`,
+  `next_u64`.
+- `core/time/clock.goose`: `monotonic_now().nanos`, `wall_now_ns()`.
 - Public runtime lifecycle: `parse_module`, `jit_compile_module`, `jit_free`,
   `instantiate`, `instantiate_with_globals`, `instantiate_with_host`,
   `begin_export_call`, `step`, `jit_step`, `finish_export_call`, `call`,

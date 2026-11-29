@@ -5,7 +5,7 @@
 namespace gosling;
 
 import std;
-import core;
+import core.math;
 import .types;
 import .leb128;
 import .opcodes;
@@ -593,12 +593,12 @@ fn compile_const_or_ref(mod: Module&, st: CompState&, code: const u8[:], ip: i64
         OP_F32_CONST => {
             let p = ip;
             guard p >= 0 && p <= code.len - 4 else { return WasmError.ValidationFailed; }
-            vt = ValType.F32; bits = core::read_le_u32(code, p); ip = p + 4;
+            vt = ValType.F32; bits = read_le_u32(code, p); ip = p + 4;
         },
         OP_F64_CONST => {
             let p = ip;
             guard p >= 0 && p <= code.len - 8 else { return WasmError.ValidationFailed; }
-            kind = VK_CONST64; vt = ValType.F64; bits = core::read_le_u64(code, p); ip = p + 8;
+            kind = VK_CONST64; vt = ValType.F64; bits = read_le_u64(code, p); ip = p + 8;
         },
         OP_REF_NULL => {
             let rvt, r_ti, ok_vt = decode_heap_type(code, ip, mod.types.len);
