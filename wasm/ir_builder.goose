@@ -191,7 +191,7 @@ checkfree fn ctrl_result_vt(mod: const Module&, cf: const CompCtrl&, j: i64) -> 
     return mod.type_vals[idx];
 }
 
-inline fn ctrl_branch_arity(cf: const CompCtrl&) -> i64 {
+checkfree inline fn ctrl_branch_arity(cf: const CompCtrl&) -> i64 {
     return if cf.kind == CTRL_KIND_LOOP { cf.params_arity } else { cf.results_arity };
 }
 

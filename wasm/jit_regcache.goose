@@ -50,7 +50,7 @@ inline fn rc_bit(slot: i64) -> u8 {
     return ((1 as u32) << ((slot & 7) as! u32)) as! u8;
 }
 
-inline fn rc_ctz_slot(mask: u8) -> i64 {
+checkfree inline fn rc_ctz_slot(mask: u8) -> i64 {
     return ctz(mask) & 7;
 }
 

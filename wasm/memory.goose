@@ -92,7 +92,7 @@ fn memory_grow(mem: Memory&, delta_pages: u32) -> i32 {
 }
 
 // Overflow-free 64-bit effective address bounds check (W3C Wasm Core Spec Section 4.4.7).
-inline fn check_bounds(mem: const Memory&, offset: u64, size: u64) -> bool {
+checkfree inline fn check_bounds(mem: const Memory&, offset: u64, size: u64) -> bool {
     return offset <= mem.byte_length && size <= (mem.byte_length - offset);
 }
 
