@@ -721,13 +721,13 @@ fn emit_return_epilogue(
     if res_count == 1 {
         let v = st.vstack[vlen - 1];
         let lidx = st.last_dst_ir;
-        if v.kind == VK_TEMP && v.vt != ValType.V128 && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1
-            && ir[lidx].op == IrOp.I32Add && ir[lidx].r0 == v.reg
-        {
+        if v.kind == VK_TEMP && v.vt != ValType.V128 && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1 {
             let prev = ir[lidx];
-            ir[lidx] = IrInstr { op: IrOp.RetI32Add, r0: prev.r1, r1: prev.r2, r2: fuel, .. };
-            clear_peephole(st);
-            return true;
+            if prev.op == IrOp.I32Add && prev.r0 == v.reg {
+                ir[lidx] = IrInstr { op: IrOp.RetI32Add, r0: prev.r1, r1: prev.r2, r2: fuel, .. };
+                clear_peephole(st);
+                return true;
+            }
         }
         if (v.kind == VK_LOCAL || v.kind == VK_TEMP) && v.vt != ValType.V128 {
             let _ = emit_ir(ir, st, IrInstr { op: IrOp.Ret1, r1: v.reg, r2: fuel, .. });

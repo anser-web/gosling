@@ -419,7 +419,12 @@ fn jit_callee_zero_mask(ir: const IrInstr[:], callee: FunctionBody, lbits: const
         let pc = start + off;
         if off > 0 {
             let w = pc >> 6;
-            if w < 0 || w >= lbits.len || (lbits[w] & ((1 as u64) << ((pc & 63) as! u64))) != 0 {
+            let is_leader = if w >= 0 && w < lbits.len {
+                (lbits[w] & ((1 as u64) << ((pc & 63) as! u64))) != 0
+            } else {
+                true
+            };
+            if is_leader {
                 in_entry = false;
                 block_def = entry_def;
             }

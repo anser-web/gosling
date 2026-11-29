@@ -57,8 +57,11 @@ fn compile_memory_op(
             let _ = emit_ir(ir, st, IrInstr { op: IrOp.MemStoreIdx, r0: tag, r1: r_base, r2: r_val, imm: offset });
             return WasmError.Ok;
         }
-        let can_fuse_add = !st.for_linking && offset == 0 && base_v.kind == VK_TEMP && lidx >= 0
-            && lidx < ir.len && lidx == ir.len - 1 && ir[lidx].op == IrOp.I32AddImm && ir[lidx].r0 == base_v.reg;
+        var can_fuse_add = false;
+        if !st.for_linking && offset == 0 && base_v.kind == VK_TEMP && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1 {
+            let prev_chk = ir[lidx];
+            can_fuse_add = prev_chk.op == IrOp.I32AddImm && prev_chk.r0 == base_v.reg;
+        }
         if !st.for_linking && op == OP_I32_STORE8 && val_v.kind == VK_CONST32 {
             if can_fuse_add && lidx >= 0 && lidx < ir.len {
                 let prev = ir[lidx];
@@ -127,11 +130,12 @@ fn compile_memory_op(
     }
     if !st.for_linking && (op == OP_I32_LOAD8_U || op == OP_I32_LOAD || op == OP_F32_LOAD) && offset == 0
         && base_v.kind == VK_TEMP && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1
-        && ir[lidx].op == IrOp.I32AddImm && ir[lidx].r0 == base_v.reg
     {
         let prev = ir[lidx];
-        let fused = if op == OP_I32_LOAD8_U { IrOp.I32Load8UAdd } else { IrOp.I32LoadAdd };
-        return finish_fused(ir, st, IrInstr { op: fused, r0: dst, r1: prev.r1, imm: prev.imm, .. }, load_vt);
+        if prev.op == IrOp.I32AddImm && prev.r0 == base_v.reg {
+            let fused = if op == OP_I32_LOAD8_U { IrOp.I32Load8UAdd } else { IrOp.I32LoadAdd };
+            return finish_fused(ir, st, IrInstr { op: fused, r0: dst, r1: prev.r1, imm: prev.imm, .. }, load_vt);
+        }
     }
     let r_base = ensure_in_reg(ir, const64, st, base_v, base_d);
     let ir_op = match op {
@@ -546,14 +550,17 @@ fn compile_local_set_tee(
     if !cur_dead(st) {
         let preserved = preserve_local(mod.ir, mod.const64, st, k, st.vstack.len);
         let lidx = st.last_dst_ir;
-        if !preserved && val.kind == VK_TEMP && lidx >= 0 && lidx < mod.ir.len && lidx == mod.ir.len - 1
-            && mod.ir[lidx].r0 == val.reg
-        {
-            mod.ir[lidx].r0 = k;
-            st.last_dst_ir = -1;
-            st.last_cmp_ir = -1;
-            st.last_tee_ir = lidx;
-        } else {
+        var fused_tee = false;
+        if !preserved && val.kind == VK_TEMP && lidx >= 0 && lidx < mod.ir.len && lidx == mod.ir.len - 1 {
+            if mod.ir[lidx].r0 == val.reg {
+                mod.ir[lidx].r0 = k;
+                st.last_dst_ir = -1;
+                st.last_cmp_ir = -1;
+                st.last_tee_ir = lidx;
+                fused_tee = true;
+            }
+        }
+        if !fused_tee {
             emit_move_to(mod.ir, mod.const64, st, k, val);
         }
     }

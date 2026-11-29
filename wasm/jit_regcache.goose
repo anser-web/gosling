@@ -170,9 +170,12 @@ checkfree fn rc_pick_slot(valid: u8, pinned: u8, prot_mask: u8, slot_mask: u8, a
     cand &= cand - 1;
     while cand != 0 {
         let s = rc_ctz_slot(cand);
-        if s >= 0 && s < ages.len && ages[s] < best_age {
-            best_age = ages[s];
-            best = s;
+        if s >= 0 && s < ages.len {
+            let age = ages[s];
+            if age < best_age {
+                best_age = age;
+                best = s;
+            }
         }
         cand &= cand - 1;
     }

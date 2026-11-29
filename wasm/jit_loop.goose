@@ -279,8 +279,10 @@ fn jit_try_plan_inner_loop(ir: const IrInstr[:], lbits: const u64[:], head_pc: i
     while pc <= max_pc && pc < n {
         if pc > head_pc {
             let w = pc >> 6;
-            if w >= 0 && w < lbits.len && (lbits[w] & ((1 as u64) << ((pc & 63) as! u64))) != 0 {
-                break;
+            if w >= 0 && w < lbits.len {
+                if (lbits[w] & ((1 as u64) << ((pc & 63) as! u64))) != 0 {
+                    break;
+                }
             }
         }
         let ins = ir[pc];

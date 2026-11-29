@@ -57,11 +57,9 @@ fn compile_i32_binop(ir: IrInstr[>..<]&, const64: u64[>..]&, st: CompState&, op:
 
     let lidx = st.last_dst_ir;
     if rhs.kind == VK_CONST32 && non_trapping {
-        if op == OP_I32_ROTL && lhs.kind == VK_TEMP && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1
-            && ir[lidx].r0 == lhs.reg
-        {
+        if op == OP_I32_ROTL && lhs.kind == VK_TEMP && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1 {
             let prev = ir[lidx];
-            if prev.op == IrOp.I32Xor || prev.op == IrOp.I32Add {
+            if prev.r0 == lhs.reg && (prev.op == IrOp.I32Xor || prev.op == IrOp.I32Add) {
                 let fused = if prev.op == IrOp.I32Xor { IrOp.I32XorRotlImm } else { IrOp.I32AddRotlImm };
                 return finish_fused(ir, st, IrInstr {
                     op: fused, r0: dst, r1: prev.r1, r2: prev.r2, imm: rhs.bits as! u32,
@@ -85,17 +83,19 @@ fn compile_i32_binop(ir: IrInstr[>..<]&, const64: u64[>..]&, st: CompState&, op:
         return emit_push(ir, st, IrInstr { op: imm_op, r0: dst, r1: r_a, imm: rhs.bits as! u32, .. }, ValType.I32);
     }
 
-    if op == OP_I32_XOR && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1 && ir[lidx].op == IrOp.I32ShrUImm {
+    if op == OP_I32_XOR && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1 {
         let prev = ir[lidx];
-        let a_is_prev = lhs.kind == VK_TEMP && lhs.reg == prev.r0
-            && (rhs.kind == VK_LOCAL || rhs.kind == VK_TEMP) && rhs.reg != prev.r0;
-        let b_is_prev = rhs.kind == VK_TEMP && rhs.reg == prev.r0
-            && (lhs.kind == VK_LOCAL || lhs.kind == VK_TEMP) && lhs.reg != prev.r0;
-        if a_is_prev || b_is_prev {
-            let other_r = if a_is_prev { rhs.reg } else { lhs.reg };
-            return finish_fused(ir, st, IrInstr {
-                op: IrOp.I32XorShrUImm, r0: dst, r1: other_r, r2: prev.r1, imm: prev.imm,
-            }, ValType.I32);
+        if prev.op == IrOp.I32ShrUImm {
+            let a_is_prev = lhs.kind == VK_TEMP && lhs.reg == prev.r0
+                && (rhs.kind == VK_LOCAL || rhs.kind == VK_TEMP) && rhs.reg != prev.r0;
+            let b_is_prev = rhs.kind == VK_TEMP && rhs.reg == prev.r0
+                && (lhs.kind == VK_LOCAL || lhs.kind == VK_TEMP) && lhs.reg != prev.r0;
+            if a_is_prev || b_is_prev {
+                let other_r = if a_is_prev { rhs.reg } else { lhs.reg };
+                return finish_fused(ir, st, IrInstr {
+                    op: IrOp.I32XorShrUImm, r0: dst, r1: other_r, r2: prev.r1, imm: prev.imm,
+                }, ValType.I32);
+            }
         }
     }
 
@@ -198,15 +198,15 @@ fn compile_i64_binop(ir: IrInstr[>..<]&, const64: u64[>..]&, st: CompState&, op:
     if op == OP_I64_MUL && (b.kind == VK_CONST64 || a.kind == VK_CONST64) {
         let lhs = if b.kind == VK_CONST64 { a } else { b };
         let cval = if b.kind == VK_CONST64 { b.bits } else { a.bits };
-        if !st.for_linking && lhs.kind == VK_TEMP && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1
-            && ir[lidx].op == IrOp.I64Xor && ir[lidx].r0 == lhs.reg
-        {
-            let cidx = add_const64(const64, cval);
-            if cidx < 256 && lidx < ir.len {
-                let prev = ir[lidx];
-                return finish_fused(ir, st, IrInstr {
-                    op: IrOp.I64XorMulConst, r0: dst, r1: prev.r1, r2: prev.r2, imm: cidx,
-                }, ValType.I64);
+        if !st.for_linking && lhs.kind == VK_TEMP && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1 {
+            let prev = ir[lidx];
+            if prev.op == IrOp.I64Xor && prev.r0 == lhs.reg {
+                let cidx = add_const64(const64, cval);
+                if cidx < 256 && lidx < ir.len {
+                    return finish_fused(ir, st, IrInstr {
+                        op: IrOp.I64XorMulConst, r0: dst, r1: prev.r1, r2: prev.r2, imm: cidx,
+                    }, ValType.I64);
+                }
             }
         }
         let r_a = ensure_in_reg(ir, const64, st, lhs, base_d);
