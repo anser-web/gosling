@@ -42,13 +42,17 @@ const-mem:
 fuzz runs="20000":
     goose-lit fuzz tests/fuzz/gosling_fuzz.goose --runs {{ runs }} --check-complexity --corpus tests/fuzz/corpus
 
+# Run black-box security, Wasm 3.0 soundness, VFS/Snapshot/Linker, and differential fuzz bench
+audit *args="":
+    python tools/audit_bench.py {{ args }}
+
 # Format all Goose source files
 fmt:
-    goose format core.goose gosling.goose core wasm tests examples bench
+    goose format core.goose gosling.goose core wasm tests examples bench tools/blackbox/harness.goose
 
 # Verify Goose source formatting without modifying files
 fmt-check:
-    goose format --check core.goose gosling.goose core wasm tests examples bench
+    goose format --check core.goose gosling.goose core wasm tests examples bench tools/blackbox/harness.goose
 
 # Check SPDX Apache-2.0 license headers
 license-check:

@@ -174,11 +174,14 @@ Tests import `github.com/Lemon4ksan/goose-lit@v0.1.0` and run with `goose-lit`,
 Python, or `just`:
 
 ```bash
-# Typecheck core, gosling, examples, and all tests (26 entrypoints)
+# Typecheck core, gosling, examples, tools, and all test entrypoints
 goose-lit check .
 
-# Build and run all 18 unit, integration, JIT, Linker, Wasm 2.0/3.0, and constant-memory suites
+# Build and run all 19 unit, integration, JIT, Linker, Wasm 2.0/3.0, security, and constant-memory suites
 goose-lit tests
+
+# Run the permanent black-box security, Wasm 3.0 soundness, VFS/Snapshot/Linker & differential fuzz bench
+just audit
 
 # Run the official W3C WebAssembly 1.0/2.0 spec testsuite (217 binary suites, 71,717 assertions)
 python tools/run_spec_tests.py --mode both --summary

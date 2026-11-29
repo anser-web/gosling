@@ -89,7 +89,7 @@ jobs:
 
       - name: Check Goose formatting
         run: |
-          goose format --check core.goose gosling.goose core wasm tests examples bench
+          goose format --check core.goose gosling.goose core wasm tests examples bench tools/blackbox/harness.goose
 
       - name: Verify zero kept library bounds checks
         run: |
@@ -115,3 +115,7 @@ jobs:
       - name: Run full native Linux x86-64 SysV JIT & runtime test suite
         run: |
           goose-lit tests
+
+      - name: Run black-box security, Wasm 3.0 soundness, and differential audit bench
+        run: |
+          python3 tools/audit_bench.py --oracle none --fuzz-count 80 --chaos-count 80
