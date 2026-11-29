@@ -1,7 +1,7 @@
 # gosling
 
 [![Goose
-Language](https://img.shields.io/badge/lang-goose-blue.svg?style=flat-square)](https://github.com/Lemon4ksan/goose)
+Language](https://img.shields.io/badge/lang-goose-blue.svg?style=flat-square)](https://github.com/aardappel/goose)
 [![License](https://img.shields.io/badge/license-Apache%202.0-lightgrey.svg?style=flat-square)](LICENSE)
 [![Standards](https://img.shields.io/badge/spec-W3C%20Wasm%201.0%20%7C%202.0%20%7C%203.0%20(zero--GC)-brightgreen.svg?style=flat-square)](#conformance-and-platform-support)
 
@@ -15,7 +15,7 @@ Project status: Alpha. Expect breaking changes.
 `gosling` is a WebAssembly 1.0, 2.0, and 3.0 (zero-GC proposals) binary decoder,
 strict W3C Section 3 type-checking validator, multi-module `Linker`, 8-byte
 register-IR interpreter, strict W^X x86-64 baseline JIT, and Sans-IO / WASI
-Preview 1 host written in [Goose](https://github.com/Lemon4ksan/goose). It runs
+Preview 1 host written in [Goose](https://github.com/aardappel/goose). It runs
 untrusted Wasm modules without a heap allocator, garbage collector, global
 signal handlers (`SIGSEGV`/`longjmp`), or RWX pages. Modules, linkers, and
 instances live in caller-owned Goose `root struct` data-stack arenas bounded by

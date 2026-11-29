@@ -29,7 +29,7 @@ enum ValType {
     EmptyBlock,
 }
 
-inline fn is_ref_type(vt: ValType) -> bool {
+checkfree inline fn is_ref_type(vt: ValType) -> bool {
     return vt == ValType.FuncRef || vt == ValType.ExternRef || vt == ValType.ExnRef;
 }
 
