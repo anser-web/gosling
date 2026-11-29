@@ -33,13 +33,15 @@ enum StepKind {
 }
 
 struct StepEvent {
-    kind:         StepKind = StepKind.Done,
-    trap:         TrapCode = TrapCode.None,
-    import_idx:   u32      = 0,
-    args_base:    i64      = 0,
-    grow_delta:   u32      = 0,
-    grow_dst:     i64      = 0,
-    grow_mem_idx: u32      = 0,
+    kind:          StepKind = StepKind.Done,
+    trap:          TrapCode = TrapCode.None,
+    import_idx:    u32      = 0,
+    args_base:     i64      = 0,
+    grow_delta:    u32      = 0,
+    grow_delta64:  u64      = 0,
+    grow_is_mem64: bool     = false,
+    grow_dst:      i64      = 0,
+    grow_mem_idx:  u32      = 0,
 }
 
 // Resumable Sans-IO execution cursor. Isolates `base_fp` and `base_csp` for re-entrant calls.
@@ -50,10 +52,14 @@ struct ExecState {
     base_fp:         i64  = 0,
     base_csp:        i64  = 0,
     fuel:            u64  = 0,
+    last_inst_fuel:  u64  = 0,
     fuel_on:         bool = true,
     intercept_grow:  bool = false,
     pending_import:  bool = false,
     pending_imp_idx: u32  = 0,
+    host_ret_src:    i64  = 0,
+    host_ret_dst:    i64  = 0,
+    host_ret_cnt:    i64  = 0,
     active:          bool = false,
 }
 
@@ -304,33 +310,32 @@ fn inst_table_grow(inst: Instance&, tbl_idx: u32, delta: u32, init_val: u32) -> 
         guard new_size_u64 <= desc.hard_max && (!desc.has_max || new_size_u64 <= desc.max_size) else { return -1; }
         let old_off = desc.elem_off;
         let old_len: i64 = prev_size;
-        let new_len: i64 = new_size_u64 as! i64;
-        var new_off = old_off;
-        if old_off + old_len == inst.ext_tbl_elems.len {
-            inst.ext_tbl_elems.resize(old_off + new_len, init_val);
-            let f_s = old_off + old_len;
-            let f_e = old_off + new_len;
-            if f_s >= 0 && f_s <= f_e && f_e <= inst.ext_tbl_elems.len {
-                for &slot in inst.ext_tbl_elems[f_s..f_e] { slot = init_val; }
-            }
-        } else {
-            new_off = inst.ext_tbl_elems.len;
-            inst.ext_tbl_elems.resize(new_off + new_len, init_val);
-            let s_e = old_off + old_len;
-            let d_e = new_off + old_len;
-            if old_len > 0 && old_off >= 0 && old_off <= s_e && s_e <= inst.ext_tbl_elems.len
-                && new_off >= 0 && new_off <= d_e && d_e <= inst.ext_tbl_elems.len
+        let add_len: i64 = delta;
+        let tail_start = old_off + old_len;
+        let prev_total = inst.ext_tbl_elems.len;
+        guard old_off >= 0 && tail_start >= old_off && tail_start <= prev_total && add_len > 0 else { return -1; }
+        inst.ext_tbl_elems.resize(prev_total + add_len, init_val);
+        let tail_len = prev_total - tail_start;
+        if tail_len > 0 {
+            let src_end = prev_total;
+            let dst_start = tail_start + add_len;
+            let dst_end = dst_start + tail_len;
+            if dst_start >= 0 && dst_start <= dst_end && dst_end <= inst.ext_tbl_elems.len
+                && tail_start <= src_end && src_end <= inst.ext_tbl_elems.len
             {
-                inst.ext_tbl_elems[new_off..d_e].move_from(inst.ext_tbl_elems[old_off..s_e]);
-            }
-            let f_s = new_off + old_len;
-            let f_e = new_off + new_len;
-            if f_s >= 0 && f_s <= f_e && f_e <= inst.ext_tbl_elems.len {
-                for &slot in inst.ext_tbl_elems[f_s..f_e] { slot = init_val; }
+                inst.ext_tbl_elems[dst_start..dst_end].move_from(inst.ext_tbl_elems[tail_start..src_end]);
             }
         }
+        for j in inst.ext_tbls.len {
+            if j != ei && inst.ext_tbls[j].elem_off >= tail_start {
+                inst.ext_tbls[j].elem_off += add_len;
+            }
+        }
+        let f_e = tail_start + add_len;
+        if tail_start >= 0 && tail_start <= f_e && f_e <= inst.ext_tbl_elems.len {
+            for &slot in inst.ext_tbl_elems[tail_start..f_e] { slot = init_val; }
+        }
         guard ei < inst.ext_tbls.len else { return -1; }
-        inst.ext_tbls[ei].elem_off = new_off;
         inst.ext_tbls[ei].size = new_size_u64 as! u32;
         return prev_size as! i32;
     }
@@ -510,22 +515,22 @@ fn inst_memory_grow(inst: Instance&, mem_idx: u32, delta: u32) -> i32 {
         let old_len = desc.byte_length as! i64;
         let new_bytes = new_pages_u64 * WASM_PAGE_SIZE;
         let new_len = new_bytes as! i64;
-        var new_off = old_off;
-        if old_off + old_len == inst.ext_mem_bytes.len {
-            inst.ext_mem_bytes.resize(old_off + new_len, 0);
-            if new_len > old_len {
-                gosling_mem_fill(inst.ext_mem_bytes[..], old_off + old_len, 0, new_len - old_len);
-            }
-        } else {
-            new_off = inst.ext_mem_bytes.len;
-            inst.ext_mem_bytes.resize(new_off + new_len, 0);
-            gosling_mem_fill(inst.ext_mem_bytes[..], new_off, 0, new_len);
-            if old_len > 0 {
-                gosling_mem_copy(inst.ext_mem_bytes[..], new_off, old_off, old_len);
+        let add_len = new_len - old_len;
+        let tail_start = old_off + old_len;
+        let prev_total = inst.ext_mem_bytes.len;
+        guard old_off >= 0 && tail_start >= old_off && tail_start <= prev_total && add_len > 0 else { return -1; }
+        inst.ext_mem_bytes.resize(prev_total + add_len, 0);
+        let tail_len = prev_total - tail_start;
+        if tail_len > 0 {
+            gosling_mem_copy(inst.ext_mem_bytes[..], tail_start + add_len, tail_start, tail_len);
+        }
+        for j in inst.ext_mems.len {
+            if j != ei && inst.ext_mems[j].byte_off >= tail_start {
+                inst.ext_mems[j].byte_off += add_len;
             }
         }
+        gosling_mem_fill(inst.ext_mem_bytes[..], tail_start, 0, add_len);
         guard ei < inst.ext_mems.len else { return -1; }
-        inst.ext_mems[ei].byte_off = new_off;
         inst.ext_mems[ei].pages = new_pages_u64 as! u32;
         inst.ext_mems[ei].byte_length = new_bytes;
         return prev_pages as! i32;
@@ -536,6 +541,25 @@ fn inst_memory_grow(inst: Instance&, mem_idx: u32, delta: u32) -> i32 {
         2 => memory_grow(inst.mem2, delta),
         _ => memory_grow(inst.mem3, delta),
     };
+}
+
+// Applies a default-approved `StepKind.MemoryGrow` event for both memory32 and memory64.
+fn complete_memory_grow_event(inst: Instance&, ev: StepEvent) {
+    let gdst = ev.grow_dst;
+    var res_val: u64 = 0;
+    if ev.grow_is_mem64 {
+        if ev.grow_delta64 > 0xFFFFFFFF {
+            res_val = 0xFFFFFFFFFFFFFFFF;
+        } else {
+            let prev = inst_memory_grow(inst, ev.grow_mem_idx, ev.grow_delta64 as! u32);
+            res_val = if prev < 0 { 0xFFFFFFFFFFFFFFFF } else { prev as! u64 };
+        }
+    } else {
+        let prev = inst_memory_grow(inst, ev.grow_mem_idx, ev.grow_delta);
+        res_val = prev as! u32;
+    }
+    guard gdst >= 0 && gdst < inst.regs.len else { return; }
+    inst.regs[gdst] = res_val;
 }
 
 fn inst_memory_check_bounds(inst: const Instance&, mem_idx: u32, off: u64, size: u64) -> bool {
@@ -917,7 +941,6 @@ inline fn charge_fuel(fuel: u64&, cost: u8, fuel_on: bool) -> bool {
     if !fuel_on { return true; }
     let c: u64 = cost;
     if fuel < c {
-        fuel = 0;
         return false;
     }
     fuel -= c;
@@ -931,9 +954,9 @@ inline fn ensure_reg_capacity(inst: Instance&, mod: const Module&, logical_neede
     if req_len > inst.regs.len {
         let next_cap = max(max(inst.regs.len * 2, req_len), 512);
         inst.regs.resize(next_cap, 0);
-        if mod.uses_v128 {
-            inst.v128_hi.resize(next_cap, 0);
-        }
+    }
+    if mod.uses_v128 && inst.v128_hi.len < inst.regs.len {
+        inst.v128_hi.resize(inst.regs.len, 0);
     }
     return TrapCode.None;
 }

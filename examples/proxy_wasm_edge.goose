@@ -56,10 +56,11 @@ fn reset_ctx(ctx: EdgeRequestCtx&) {
 }
 
 fn add_req_header(ctx: EdgeRequestCtx&, name: const u8[:], val: const u8[:]) {
-    guard ctx.req_headers.len < MAX_REQ_HEADERS else { return; }
+    guard ctx.req_headers.len < MAX_REQ_HEADERS && name.len <= 64 else { return; }
     var h = HttpHeader { .. };
-    if name.len <= h.name.cap { h.name.append(name); }
-    if val.len <= h.val.cap { h.val.append(val); }
+    h.name.append(name);
+    let n_val = min(val.len, h.val.cap);
+    if n_val > 0 { h.val.append(val[0..n_val]); }
     ctx.req_headers.push(h);
 }
 

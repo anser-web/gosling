@@ -150,7 +150,7 @@ fn mul_checked_i64(a: i64, b: i64) -> CheckedI64 {
     let limit_u64 = ct_select_u64(ct_mask_u64(sign_bit), 0x8000000000000000, 0x7FFFFFFFFFFFFFFF);
     let ovf = (hi != 0) || (lo > limit_u64);
 
-    let prod_val = if sign_bit == 1 { 0 - (lo as! i64) } else { lo as! i64 };
+    let prod_val = if sign_bit == 1 { (0 - lo) as! i64 } else { lo as! i64 };
     return CheckedI64 {
         value:    prod_val,
         overflow: ovf,

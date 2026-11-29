@@ -49,13 +49,13 @@ fn vfs_validate_rel_path(path: const u8[:]) -> bool {
         if b == '/' {
             guard seg_start >= 0 && seg_start <= i else { return false; }
             let seg = path[seg_start..i];
-            guard seg.len > 0 && seg != ".." else { return false; }
+            guard seg.len > 0 && seg != "." && seg != ".." else { return false; }
             seg_start = i + 1;
         }
     }
     guard seg_start >= 0 && seg_start <= path.len else { return false; }
     let tail = path[seg_start..];
-    return tail.len > 0 && tail != "..";
+    return tail.len > 0 && tail != "." && tail != "..";
 }
 
 fn vfs_find_preopen(vfs: const WasiVfs&, fd: i32) -> i64 {
@@ -95,7 +95,7 @@ fn vfs_add_preopen_dir(inst: Instance&, guest_path: const u8[:]) -> i32, bool {
     for b in guest_path {
         guard b != 0 else { return -1, false; }
     }
-    guard inst.vfs.preopens.len < inst.vfs.preopens.cap else { return -1, false; }
+    guard inst.vfs.preopens.len < inst.vfs.preopens.cap && inst.vfs.next_fd < 0x7FFFFFFF else { return -1, false; }
 
     var entry = VfsPreopen { fd: inst.vfs.next_fd, active: true, .. };
     entry.guest_path.append(guest_path);
@@ -110,6 +110,7 @@ fn vfs_add_file(inst: Instance&, dir_fd: i32, rel_path: const u8[:], content: co
     guard content.len >= 0 && content.len <= inst.vfs.max_bytes else { return false; }
 
     let existing = vfs_find_file(inst.vfs, dir_fd, rel_path);
+    guard existing >= 0 || inst.vfs.files.len < inst.vfs.files.cap else { return false; }
     let init_cap = if read_only { content.len } else { max(content.len, 64) };
     let off, ok_alloc = vfs_alloc_region(inst.vfs, init_cap);
     guard ok_alloc else { return false; }
@@ -248,6 +249,13 @@ fn wasi_fd_prestat_dir_name(vfs: const WasiVfs&, mem: Memory&, fd: i32, path_ptr
     return WASI_ERRNO_SUCCESS;
 }
 
+fn vfs_has_free_open_slot(vfs: const WasiVfs&) -> bool {
+    for &of in vfs.open_fds {
+        if !of.active { return true; }
+    }
+    return vfs.open_fds.len < vfs.open_fds.cap;
+}
+
 fn vfs_alloc_open_slot(vfs: WasiVfs&, entry: VfsOpenFd) -> i32, bool {
     for &of in vfs.open_fds {
         if !of.active {
@@ -276,7 +284,6 @@ fn wasi_path_open(
 ) -> i32 {
     let _ = dirflags;
     let _ = fs_rights_inh;
-    let _ = fdflags;
     guard vfs_find_preopen(vfs, dirfd) >= 0 else { return WASI_ERRNO_BADF; }
     let out_addr = (opened_fd_ptr as! u32) as u64;
     guard check_bounds(mem, out_addr, 4) else { return WASI_ERRNO_FAULT; }
@@ -292,11 +299,12 @@ fn wasi_path_open(
     if fidx >= 0 {
         guard fidx < vfs.files.len else { return WASI_ERRNO_BADF; }
         guard (of_u & WASI_OFLAG_CREAT) == 0 || (of_u & WASI_OFLAG_EXCL) == 0 else { return WASI_ERRNO_EXIST; }
-        let f .= vfs.files[fidx];
-        if wants_write && f.read_only { return WASI_ERRNO_ROFS; }
-        if (of_u & WASI_OFLAG_TRUNC) != 0 { f.data_len = 0; }
+        if wants_write && vfs.files[fidx].read_only { return WASI_ERRNO_ROFS; }
+        guard vfs.next_fd < 0x7FFFFFFF && vfs_has_free_open_slot(vfs) else { return WASI_ERRNO_NOSPC; }
+        if (of_u & WASI_OFLAG_TRUNC) != 0 { vfs.files[fidx].data_len = 0; }
     } else {
         guard (of_u & WASI_OFLAG_CREAT) != 0 else { return WASI_ERRNO_NOENT; }
+        guard vfs.next_fd < 0x7FFFFFFF && vfs_has_free_open_slot(vfs) else { return WASI_ERRNO_NOSPC; }
         guard vfs.files.len < vfs.files.cap else { return WASI_ERRNO_NOSPC; }
         let off, ok_a = vfs_alloc_region(vfs, 64);
         guard ok_a else { return WASI_ERRNO_NOSPC; }
@@ -311,9 +319,12 @@ fn wasi_path_open(
 
     guard fidx >= 0 && fidx < vfs.files.len else { return WASI_ERRNO_BADF; }
     let new_fd = vfs.next_fd;
+    let readable = (fs_rights_base & WASI_RIGHT_FD_READ) != 0;
     let writable = !vfs.files[fidx].read_only && (fs_rights_base & WASI_RIGHT_FD_WRITE) != 0;
+    let append = ((fdflags as! u32) & WASI_FDFLAG_APPEND) != 0;
     let assigned, ok_s = vfs_alloc_open_slot(vfs, VfsOpenFd {
-        cursor: 0, fd: new_fd, file_idx: fidx as! i32, dir_fd: dirfd, is_dir: false, writable: writable, active: true,
+        cursor:   0, fd: new_fd, file_idx: fidx as! i32, dir_fd: dirfd, is_dir: false,
+        readable: readable, writable: writable, append: append, active: true,
     });
     guard ok_s else { return WASI_ERRNO_NOSPC; }
     vfs.next_fd += 1;
@@ -326,8 +337,9 @@ fn wasi_vfs_fd_fdstat_get(vfs: const WasiVfs&, mem: Memory&, fd: i32, stat_ptr: 
     let p = (stat_ptr as! u32) as u64;
     guard check_bounds(mem, p, 24) else { return WASI_ERRNO_FAULT; }
 
-    var ftype:  u8  = WASI_FILETYPE_UNKNOWN;
-    var rights: u64 = 0;
+    var ftype:    u8  = WASI_FILETYPE_UNKNOWN;
+    var fs_flags: u16 = 0;
+    var rights:   u64 = 0;
     if vfs_find_preopen(vfs, fd) >= 0 {
         ftype = WASI_FILETYPE_DIRECTORY;
         rights = WASI_VFS_DIR_RIGHTS;
@@ -336,15 +348,21 @@ fn wasi_vfs_fd_fdstat_get(vfs: const WasiVfs&, mem: Memory&, fd: i32, stat_ptr: 
         guard oidx >= 0 && oidx < vfs.open_fds.len else { return WASI_ERRNO_BADF; }
         let of = vfs.open_fds[oidx];
         ftype = if of.is_dir { WASI_FILETYPE_DIRECTORY } else { WASI_FILETYPE_REGULAR_FILE };
-        rights = if of.is_dir { WASI_VFS_DIR_RIGHTS } else if of.writable { WASI_VFS_FILE_RW_RIGHTS } else {
-            WASI_VFS_FILE_RO_RIGHTS
-        };
+        if of.append { fs_flags = WASI_FDFLAG_APPEND as! u16; }
+        if of.is_dir {
+            rights = WASI_VFS_DIR_RIGHTS;
+        } else {
+            rights = WASI_RIGHT_FD_SEEK | WASI_RIGHT_FD_TELL | WASI_RIGHT_FD_FILESTAT_GET;
+            if of.readable { rights |= WASI_RIGHT_FD_READ; }
+            if of.writable { rights |= WASI_RIGHT_FD_WRITE; }
+        }
     }
 
     let base = p as i64;
     guard base >= 0 && base <= mem.bytes.len - 24 else { return WASI_ERRNO_FAULT; }
     gosling_mem_fill(mem.bytes[..], base, 0, 24);
     if base < mem.bytes.len { mem.bytes[base] = ftype; }
+    let _ = store_u16_le(mem, p + 2, fs_flags);
     let _ = store_u64_le(mem, p + 8, rights);
     let _ = store_u64_le(mem, p + 16, if ftype == WASI_FILETYPE_DIRECTORY { WASI_VFS_FILE_RW_RIGHTS } else { 0 });
     return WASI_ERRNO_SUCCESS;
@@ -355,6 +373,7 @@ fn wasi_vfs_fd_read(vfs: WasiVfs&, mem: Memory&, fd: i32, iovs_ptr: i32, iovs_le
     let oidx, fidx, err_f = vfs_resolve_open_file(vfs, fd);
     guard err_f == WASI_ERRNO_SUCCESS else { return err_f; }
     guard oidx >= 0 && oidx < vfs.open_fds.len && fidx >= 0 && fidx < vfs.files.len else { return WASI_ERRNO_BADF; }
+    guard vfs.open_fds[oidx].readable else { return WASI_ERRNO_ACCES; }
     let iov_start, iov_cnt, nread_addr, err_i = vfs_check_iovs(mem, iovs_ptr, iovs_len, nread_ptr);
     guard err_i == WASI_ERRNO_SUCCESS else { return err_i; }
 
@@ -441,7 +460,12 @@ fn wasi_vfs_fd_write(vfs: WasiVfs&, mem: Memory&, fd: i32, iovs_ptr: i32, iovs_l
         total_n += req_n;
     }
 
-    let cur = vfs.open_fds[oidx].cursor;
+    if total_n == 0 {
+        let _ = store_u32_le(mem, nw_addr, 0);
+        return WASI_ERRNO_SUCCESS;
+    }
+
+    let cur = if vfs.open_fds[oidx].append { vfs.files[fidx].data_len as u64 } else { vfs.open_fds[oidx].cursor };
     guard cur <= (vfs.max_bytes as u64) && (total_n as u64) <= (vfs.max_bytes as u64) - cur else {
         return WASI_ERRNO_FBIG;
     }

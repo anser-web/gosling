@@ -48,6 +48,7 @@ const WASI_OFLAG_CREAT:     u32 = 0x01;
 const WASI_OFLAG_DIRECTORY: u32 = 0x02;
 const WASI_OFLAG_EXCL:      u32 = 0x04;
 const WASI_OFLAG_TRUNC:     u32 = 0x08;
+const WASI_FDFLAG_APPEND:   u32 = 0x01;
 
 const WASI_WHENCE_SET: i32 = 0;
 const WASI_WHENCE_CUR: i32 = 1;
@@ -80,7 +81,9 @@ struct VfsOpenFd {
     file_idx: i32  = -1,
     dir_fd:   i32  = -1,
     is_dir:   bool = false,
+    readable: bool = true,
     writable: bool = false,
+    append:   bool = false,
     active:   bool = false,
 }
 
@@ -126,6 +129,9 @@ fn wasi_set_stdin(ctx: WasiContext&, data: const u8[:]) -> bool {
 
 fn wasi_add_arg(ctx: WasiContext&, arg: const u8[:]) -> bool {
     guard arg.len + 1 <= ctx.args_buf.cap - ctx.args_buf.len else { return false; }
+    for b in arg {
+        guard b != 0 else { return false; }
+    }
     ctx.args_buf.append(arg);
     ctx.args_buf.push(0);
     ctx.args_count += 1;
@@ -134,6 +140,9 @@ fn wasi_add_arg(ctx: WasiContext&, arg: const u8[:]) -> bool {
 
 fn wasi_add_env(ctx: WasiContext&, entry: const u8[:]) -> bool {
     guard entry.len + 1 <= ctx.env_buf.cap - ctx.env_buf.len else { return false; }
+    for b in entry {
+        guard b != 0 else { return false; }
+    }
     ctx.env_buf.append(entry);
     ctx.env_buf.push(0);
     ctx.env_count += 1;
@@ -253,7 +262,7 @@ fn wasi_fd_write(
         ctx.captured_stderr.resize(init_stderr_len);
     };
 
-    var total_written: u32 = 0;
+    var total_written: u64 = 0;
     var cur_iov:       i64 = iov_base as i64;
     for _ in iovs_len as i64 {
         let base_ptr, err_b = load_u32_le(mem, cur_iov as u64);
@@ -265,6 +274,7 @@ fn wasi_fd_write(
         let src_addr = base_ptr as u64;
         let cnt = len_bytes as u64;
         guard check_bounds(mem, src_addr, cnt) else { return WASI_ERRNO_FAULT; }
+        guard cnt <= 0xFFFFFFFF - total_written else { return WASI_ERRNO_FBIG; }
 
         let src_i = src_addr as i64;
         let cnt_i = cnt as i64;
@@ -284,10 +294,10 @@ fn wasi_fd_write(
         } else {
             print(slice);
         }
-        total_written += len_bytes;
+        total_written += cnt;
     }
 
-    let err_w = store_u32_le(mem, nwritten_addr, total_written);
+    let err_w = store_u32_le(mem, nwritten_addr, total_written as! u32);
     guard err_w == TrapCode.None else { return WASI_ERRNO_FAULT; }
     committed = true;
     return WASI_ERRNO_SUCCESS;
@@ -397,10 +407,11 @@ fn wasi_environ_sizes_get(
     environ_count_ptr:    i32,
     environ_buf_size_ptr: i32,
 ) -> i32 {
-    let err1 = store_u32_le(mem, environ_count_ptr as! u32, ctx.env_count);
-    guard err1 == TrapCode.None else { return WASI_ERRNO_FAULT; }
-    let err2 = store_u32_le(mem, environ_buf_size_ptr as! u32, ctx.env_buf.len as! u32);
-    guard err2 == TrapCode.None else { return WASI_ERRNO_FAULT; }
+    let p_cnt = (environ_count_ptr as! u32) as u64;
+    let p_sz = (environ_buf_size_ptr as! u32) as u64;
+    guard check_bounds(mem, p_cnt, 4) && check_bounds(mem, p_sz, 4) else { return WASI_ERRNO_FAULT; }
+    let _ = store_u32_le(mem, p_cnt, ctx.env_count);
+    let _ = store_u32_le(mem, p_sz, ctx.env_buf.len as! u32);
     return WASI_ERRNO_SUCCESS;
 }
 
@@ -422,10 +433,11 @@ fn wasi_args_sizes_get(
     argc_ptr:          i32,
     argv_buf_size_ptr: i32,
 ) -> i32 {
-    let err1 = store_u32_le(mem, argc_ptr as! u32, ctx.args_count);
-    guard err1 == TrapCode.None else { return WASI_ERRNO_FAULT; }
-    let err2 = store_u32_le(mem, argv_buf_size_ptr as! u32, ctx.args_buf.len as! u32);
-    guard err2 == TrapCode.None else { return WASI_ERRNO_FAULT; }
+    let p_cnt = (argc_ptr as! u32) as u64;
+    let p_sz = (argv_buf_size_ptr as! u32) as u64;
+    guard check_bounds(mem, p_cnt, 4) && check_bounds(mem, p_sz, 4) else { return WASI_ERRNO_FAULT; }
+    let _ = store_u32_le(mem, p_cnt, ctx.args_count);
+    let _ = store_u32_le(mem, p_sz, ctx.args_buf.len as! u32);
     return WASI_ERRNO_SUCCESS;
 }
 

@@ -88,8 +88,9 @@ fn pop(cs: ControlStack&) -> ControlFrame, TrapCode {
 }
 
 fn peek(cs: const ControlStack&, depth: i64 = 0) -> ControlFrame, TrapCode {
+    guard depth >= 0 && depth < cs.top else { return ControlFrame { .. }, TrapCode.CallStackExhausted; }
     let idx = cs.top - 1 - depth;
-    guard idx >= 0 && idx < cs.top else { return ControlFrame { .. }, TrapCode.CallStackExhausted; }
+    guard idx >= 0 && idx < cs.frames.len else { return ControlFrame { .. }, TrapCode.CallStackExhausted; }
     return cs.frames[idx], TrapCode.None;
 }
 

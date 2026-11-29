@@ -17,10 +17,13 @@ const HOST_HANDLER_UNBOUND:    u32 = 0xFFFFFFFF;
 const HOST_ROUTER_DEFAULT_MAX: i64 = 256;
 
 struct HostRoute {
-    module_name: u8[..64] = [],
-    field_name:  u8[..64] = [],
-    name_hash:   u32      = 0,
-    handler_id:  u32      = HOST_HANDLER_UNBOUND,
+    module_name: u8[..64]      = [],
+    field_name:  u8[..64]      = [],
+    name_hash:   u32           = 0,
+    handler_id:  u32           = HOST_HANDLER_UNBOUND,
+    has_sig:     bool          = false,
+    params:      ValType[..12] = [],
+    results:     ValType[..4]  = [],
 }
 
 // Caller-owned declarative import router mapping `(module_name, field_name)` to a `u32` handler ID.
@@ -71,6 +74,9 @@ fn host_router_register(
     for &r in router.routes {
         if r.name_hash == h && r.module_name[..] == module_name && r.field_name[..] == field_name {
             r.handler_id = handler_id;
+            r.has_sig = false;
+            r.params.clear();
+            r.results.clear();
             return true;
         }
     }
@@ -81,6 +87,69 @@ fn host_router_register(
     route.field_name.append(field_name);
     router.routes.push(route);
     return true;
+}
+
+// Registers a route with an enforced Wasm function signature (`params -> results`).
+// `bind_module_imports` rejects guest imports whose declared signature differs from the registered types.
+fn host_router_register_typed(
+    router:      HostRouter&,
+    module_name: const u8[:],
+    field_name:  const u8[:],
+    handler_id:  u32,
+    params:      const ValType[:],
+    results:     const ValType[:],
+) -> bool {
+    guard handler_id != HOST_HANDLER_UNBOUND else { return false; }
+    guard module_name.len > 0 && module_name.len <= 64 else { return false; }
+    guard field_name.len > 0 && field_name.len <= 64 else { return false; }
+    guard params.len <= 12 && results.len <= 4 else { return false; }
+
+    let h = hash_host_route(module_name, field_name);
+    for &r in router.routes {
+        if r.name_hash == h && r.module_name[..] == module_name && r.field_name[..] == field_name {
+            r.handler_id = handler_id;
+            r.has_sig = true;
+            r.params.clear();
+            r.params.append(params);
+            r.results.clear();
+            r.results.append(results);
+            return true;
+        }
+    }
+
+    guard router.routes.len < router.max_routes else { return false; }
+    var route = HostRoute { name_hash: h, handler_id: handler_id, has_sig: true, .. };
+    route.module_name.append(module_name);
+    route.field_name.append(field_name);
+    route.params.append(params);
+    route.results.append(results);
+    router.routes.push(route);
+    return true;
+}
+
+// Checks whether a module's imported function `import_idx` has exact signature `(exp_params) -> (exp_results)`.
+checkfree fn host_check_import_sig(
+    mod:         const Module&,
+    import_idx:  u32,
+    exp_params:  const ValType[:],
+    exp_results: const ValType[:],
+) -> bool {
+    let ii: i64 = import_idx;
+    guard ii >= 0 && ii < mod.import_funcs.len else { return false; }
+    let ti: i64 = mod.import_funcs[ii].type_idx;
+    guard ti >= 0 && ti < mod.types.len else { return false; }
+    let ft = mod.types[ti];
+    let p_len: i64 = ft.param_len;
+    let r_len: i64 = ft.result_len;
+    guard p_len == exp_params.len && r_len == exp_results.len else { return false; }
+    let ps: i64 = ft.param_start;
+    let pe = ps + p_len;
+    let rs: i64 = ft.result_start;
+    let re = rs + r_len;
+    guard ps >= 0 && ps <= pe && pe <= mod.type_vals.len && rs >= 0 && rs <= re && re <= mod.type_vals.len else {
+        return false;
+    }
+    return mod.type_vals[ps..pe] == exp_params && mod.type_vals[rs..re] == exp_results;
 }
 
 // Resolves `(module_name, field_name)` to its registered `handler_id`.
@@ -108,10 +177,21 @@ fn bind_module_imports(
     if table.handler_ids.len > 0 { table.handler_ids.clear(); }
     var bound: i64 = 0;
     var all_bound = true;
-    for &imp in mod.import_funcs {
-        let id, ok = host_router_resolve(router, imp.module_name[..], imp.field_name[..]);
-        if ok {
-            table.handler_ids.push(id);
+    for &imp, imp_i in mod.import_funcs {
+        let h = hash_host_route(imp.module_name[..], imp.field_name[..]);
+        var matched = false;
+        var matched_id = HOST_HANDLER_UNBOUND;
+        for &r in router.routes {
+            if r.name_hash == h && r.module_name[..] == imp.module_name[..] && r.field_name[..] == imp.field_name[..] {
+                if !r.has_sig || host_check_import_sig(mod, imp_i as! u32, r.params[..], r.results[..]) {
+                    matched = true;
+                    matched_id = r.handler_id;
+                }
+                break;
+            }
+        }
+        if matched {
+            table.handler_ids.push(matched_id);
             bound += 1;
         } else {
             table.handler_ids.push(HOST_HANDLER_UNBOUND);

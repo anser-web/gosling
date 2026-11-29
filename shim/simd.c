@@ -31,8 +31,8 @@ typedef struct { const uint8_t *data; int64_t len; } gosling_bytes_ro;
 // Returns 1 if all bytes < 0x80 (pure ASCII / valid 1-byte UTF-8), 0 otherwise.
 int32_t gosling_simd_is_pure_ascii(gosling_bytes_ro slice) {
     const uint8_t* data = slice.data;
+    if (!data || slice.len <= 0) return 1;
     size_t len = (size_t)slice.len;
-    if (!data || len == 0) return 1;
 
     size_t i = 0;
 
@@ -71,8 +71,8 @@ static inline uint64_t gosling_swar_has_less(uint64_t x, uint64_t n) {
 // Returns offset of first control character, or len if none found.
 int64_t gosling_swar_find_ctl(gosling_bytes_ro slice) {
     const uint8_t *data = slice.data;
+    if (!data || slice.len <= 0) return 0;
     size_t len = (size_t)slice.len;
-    if (!data || len == 0) return 0;
 
     size_t i = 0;
     while (i + 8 <= len) {
@@ -164,7 +164,7 @@ void gosling_mem_fill(gosling_bytes_rw mem, int64_t dst_offset, uint8_t val, int
 void gosling_mem_init(gosling_bytes_rw mem, int64_t dst_offset, gosling_bytes_ro data, int64_t count) {
     if (!mem.data || !data.data || mem.len < 0 || data.len < 0 || count <= 0) return;
     if (dst_offset < 0 || dst_offset > mem.len || count > mem.len - dst_offset || count > data.len) return;
-    memcpy(mem.data + dst_offset, data.data, (size_t)count);
+    memmove(mem.data + dst_offset, data.data, (size_t)count);
 }
 
 // Saturating float-to-int truncations (W3C Non-Trapping Float-to-Int conversions)
@@ -360,8 +360,22 @@ static inline double gosling_sqrt_neg_nan_f64(void) {
     return d;
 }
 
-float gosling_f32_abs(float x) { return fabsf(x); }
-float gosling_f32_neg(float x) { return -x; }
+float gosling_f32_abs(float x) {
+    uint32_t u;
+    memcpy(&u, &x, sizeof(u));
+    u &= 0x7FFFFFFFu;
+    float r;
+    memcpy(&r, &u, sizeof(r));
+    return r;
+}
+float gosling_f32_neg(float x) {
+    uint32_t u;
+    memcpy(&u, &x, sizeof(u));
+    u ^= 0x80000000u;
+    float r;
+    memcpy(&r, &u, sizeof(r));
+    return r;
+}
 float gosling_f32_ceil(float x) { return isnan(x) ? gosling_quiet_nan_f32(x) : ceilf(x); }
 float gosling_f32_floor(float x) { return isnan(x) ? gosling_quiet_nan_f32(x) : floorf(x); }
 float gosling_f32_trunc(float x) { return isnan(x) ? gosling_quiet_nan_f32(x) : truncf(x); }
@@ -371,7 +385,15 @@ float gosling_f32_sqrt(float x) {
     if (x < 0.0f) return gosling_sqrt_neg_nan_f32();
     return sqrtf(x);
 }
-float gosling_f32_copysign(float x, float y) { return copysignf(x, y); }
+float gosling_f32_copysign(float x, float y) {
+    uint32_t ux, uy;
+    memcpy(&ux, &x, sizeof(ux));
+    memcpy(&uy, &y, sizeof(uy));
+    uint32_t ur = (ux & 0x7FFFFFFFu) | (uy & 0x80000000u);
+    float r;
+    memcpy(&r, &ur, sizeof(r));
+    return r;
+}
 
 float gosling_f32_min(float a, float b) {
     if (isnan(a) || isnan(b)) return gosling_canon_nan_f32();
@@ -385,8 +407,22 @@ float gosling_f32_max(float a, float b) {
     return (a > b) ? a : b;
 }
 
-double gosling_f64_abs(double x) { return fabs(x); }
-double gosling_f64_neg(double x) { return -x; }
+double gosling_f64_abs(double x) {
+    uint64_t u;
+    memcpy(&u, &x, sizeof(u));
+    u &= 0x7FFFFFFFFFFFFFFFULL;
+    double r;
+    memcpy(&r, &u, sizeof(r));
+    return r;
+}
+double gosling_f64_neg(double x) {
+    uint64_t u;
+    memcpy(&u, &x, sizeof(u));
+    u ^= 0x8000000000000000ULL;
+    double r;
+    memcpy(&r, &u, sizeof(r));
+    return r;
+}
 double gosling_f64_ceil(double x) { return isnan(x) ? gosling_quiet_nan_f64(x) : ceil(x); }
 double gosling_f64_floor(double x) { return isnan(x) ? gosling_quiet_nan_f64(x) : floor(x); }
 double gosling_f64_trunc(double x) { return isnan(x) ? gosling_quiet_nan_f64(x) : trunc(x); }
@@ -396,7 +432,15 @@ double gosling_f64_sqrt(double x) {
     if (x < 0.0) return gosling_sqrt_neg_nan_f64();
     return sqrt(x);
 }
-double gosling_f64_copysign(double x, double y) { return copysign(x, y); }
+double gosling_f64_copysign(double x, double y) {
+    uint64_t ux, uy;
+    memcpy(&ux, &x, sizeof(ux));
+    memcpy(&uy, &y, sizeof(uy));
+    uint64_t ur = (ux & 0x7FFFFFFFFFFFFFFFULL) | (uy & 0x8000000000000000ULL);
+    double r;
+    memcpy(&r, &ur, sizeof(r));
+    return r;
+}
 
 double gosling_f64_min(double a, double b) {
     if (isnan(a) || isnan(b)) return gosling_canon_nan_f64();
@@ -416,13 +460,30 @@ double gosling_f64_max(double a, double b) {
 #include <windows.h>
 typedef LONG (WINAPI *gosling_bcrypt_gen_random_fn)(void *alg, uint8_t *buf, ULONG len, ULONG flags);
 
+static void *volatile gosling_cached_bcrypt_fn = NULL;
+
+static gosling_bcrypt_gen_random_fn gosling_get_bcrypt_fn(void) {
+    void *cached = InterlockedCompareExchangePointer(&gosling_cached_bcrypt_fn, NULL, NULL);
+    if (cached) return (gosling_bcrypt_gen_random_fn)(uintptr_t)cached;
+    HMODULE hmod = LoadLibraryExW(L"bcrypt.dll", NULL, 0x00000800u);
+    if (!hmod) return NULL;
+    void *sym = (void *)(uintptr_t)GetProcAddress(hmod, "BCryptGenRandom");
+    if (!sym) {
+        FreeLibrary(hmod);
+        return NULL;
+    }
+    void *prev = InterlockedCompareExchangePointer(&gosling_cached_bcrypt_fn, sym, NULL);
+    if (prev) {
+        FreeLibrary(hmod);
+        return (gosling_bcrypt_gen_random_fn)(uintptr_t)prev;
+    }
+    return (gosling_bcrypt_gen_random_fn)(uintptr_t)sym;
+}
+
 int32_t gosling_os_random(gosling_bytes_rw dst) {
     if (dst.len == 0) return 0;
     if (!dst.data || dst.len < 0) return -1;
-    HMODULE hmod = LoadLibraryExW(L"bcrypt.dll", NULL, 0x00000800u);
-    if (!hmod) return -1;
-    gosling_bcrypt_gen_random_fn gen_fn =
-        (gosling_bcrypt_gen_random_fn)(uintptr_t)GetProcAddress(hmod, "BCryptGenRandom");
+    gosling_bcrypt_gen_random_fn gen_fn = gosling_get_bcrypt_fn();
     if (!gen_fn) return -1;
     int64_t off = 0;
     while (off < dst.len) {
@@ -444,6 +505,7 @@ int32_t gosling_os_random(gosling_bytes_rw dst) {
     return 0;
 }
 #else
+#include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
 #if defined(__linux__)
@@ -457,16 +519,25 @@ int32_t gosling_os_random(gosling_bytes_rw dst) {
 #if defined(__linux__)
     while (off < total) {
         ssize_t n = getrandom(dst.data + off, total - off, 0);
-        if (n <= 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
         off += (size_t)n;
     }
     if (off == total) return 0;
 #endif
-    int fd = open("/dev/urandom", O_RDONLY);
+    int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (fd < 0) return -1;
     while (off < total) {
         ssize_t n = read(fd, dst.data + off, total - off);
-        if (n <= 0) {
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (n == 0) {
             close(fd);
             return -1;
         }

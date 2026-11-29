@@ -164,10 +164,16 @@ fn run_exec(argv: u8[:][:]) {
     }
 
     var inst = gosling::Instance { .. };
-    let _ = gosling::wasi_add_arg(inst.wasi, path);
+    guard gosling::wasi_add_arg(inst.wasi, path) else {
+        write_stderr("error: guest argv exceeds 4096-byte WASI buffer or contains NUL\n");
+        return;
+    }
     var gi = guest_arg_start;
     while gi < argv.len {
-        let _ = gosling::wasi_add_arg(inst.wasi, argv[gi]);
+        guard gosling::wasi_add_arg(inst.wasi, argv[gi]) else {
+            write_stderr("error: guest argv exceeds 4096-byte WASI buffer or contains NUL\n");
+            return;
+        }
         gi += 1;
     }
 
