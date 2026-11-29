@@ -47,6 +47,27 @@ inline fn emit_u32_le(c: u8[>..]&, v: u32) {
     c.push(((v >> 24) & 0xFF) as! u8);
 }
 
+// Pads `c` with canonical x86-64 multi-byte NOPs (Intel SDM Table 4-12) up to `align` bytes (power of 2).
+fn x64_align_nops(c: u8[>..]&, align: i64) {
+    guard align > 1 && (align & (align - 1)) == 0 else { return; }
+    var rem = (align - (c.len & (align - 1))) & (align - 1);
+    while rem > 0 {
+        let step = min(rem, 9);
+        match step {
+            1 => { c.push(0x90); },
+            2 => { c.push(0x66); c.push(0x90); },
+            3 => { c.push(0x0F); c.push(0x1F); c.push(0x00); },
+            4 => { c.push(0x0F); c.push(0x1F); c.push(0x40); c.push(0x00); },
+            5 => { c.push(0x0F); c.push(0x1F); c.push(0x44); c.push(0x00); c.push(0x00); },
+            6 => { c.push(0x66); c.push(0x0F); c.push(0x1F); c.push(0x44); c.push(0x00); c.push(0x00); },
+            7 => { c.push(0x0F); c.push(0x1F); c.push(0x80); emit_u32_le(c, 0); },
+            8 => { c.push(0x0F); c.push(0x1F); c.push(0x84); c.push(0x00); emit_u32_le(c, 0); },
+            _ => { c.push(0x66); c.push(0x0F); c.push(0x1F); c.push(0x84); c.push(0x00); emit_u32_le(c, 0); },
+        }
+        rem -= step;
+    }
+}
+
 inline fn emit_i32_le(c: u8[>..]&, v: i32) { emit_u32_le(c, v as! u32); }
 inline fn emit_u64_le(c: u8[>..]&, v: u64) { emit_u32_le(c, v as! u32); emit_u32_le(c, (v >> 32) as! u32); }
 

@@ -745,7 +745,7 @@ fn jit_emit_hoist_guard(c: u8[>..]&, rc: const RegCache&, plan: const JitLoopPla
 }
 
 // Emits cold entry pre-loads for pinned registers and records `plan.hot_off` for zero-reload back-edges.
-fn jit_emit_loop_preheader(c: u8[>..]&, rc: RegCache&, plan: JitLoopPlan&) {
+fn jit_emit_loop_preheader(c: u8[>..]&, rc: RegCache&, plan: JitLoopPlan&, align_hot: bool = true) {
     let gn = min(plan.g_cnt, RC_GPR_COUNT);
     if gn >= 0 && gn <= plan.g_vreg.len {
         for i in gn {
@@ -767,6 +767,7 @@ fn jit_emit_loop_preheader(c: u8[>..]&, rc: RegCache&, plan: JitLoopPlan&) {
             rc_pin_xmm(rc, i, v, plan.x_dirty[i], is_f64);
         }
     }
+    if align_hot { x64_align_nops(c, 32); }
     plan.hot_off = c.len;
 }
 

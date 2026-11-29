@@ -243,8 +243,9 @@ fn jit_emit_hoisted_loop(
     mv:         const JitModView&,
     lbits:      const u64[:],
 ) {
-    jit_emit_loop_preheader(b.code, rc, lp);
+    jit_emit_loop_preheader(b.code, rc, lp, false);
     let g_fixups = jit_emit_hoist_guard(b.code, rc, lp);
+    x64_align_nops(b.code, 32);
     lp.hot_off = b.code.len;
     rc.mchk_hoist_vreg = lp.hoist_idx;
 

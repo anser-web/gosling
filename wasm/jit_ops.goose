@@ -413,11 +413,20 @@ fn jit_emit_i32_op(b: JitBuilder&, rc: RegCache&, cur_pc: u32, ins: IrInstr) -> 
         I32XorShrUImm => {
             let p1 = rc_get_gpr(c, rc, ins.r1);
             let p2 = rc_get_gpr(c, rc, ins.r2, p1);
-            x64_mov_rr(c, false, RAX, p2);
-            x64_shift_imm(c, false, 5, RAX, (ins.imm & 31) as! u8);
-            x64_alu_rr(c, false, 0x31, RAX, p1);
-            let rd = rc_alloc_gpr_dst(c, rc, ins.r0);
-            x64_mov_rr(c, true, rd, RAX);
+            let rd = rc_alloc_gpr_dst(c, rc, ins.r0, p1, p2);
+            let sh = (ins.imm & 31) as! u8;
+            if rd != p1 && rd != p2 {
+                x64_mov_rr(c, false, rd, p2);
+                x64_shift_imm(c, false, 5, rd, sh);
+                x64_alu_rr(c, false, 0x31, rd, p1);
+            } else if rd == p2 && rd != p1 {
+                x64_shift_imm(c, false, 5, rd, sh);
+                x64_alu_rr(c, false, 0x31, rd, p1);
+            } else {
+                x64_mov_rr(c, false, RAX, p2);
+                x64_shift_imm(c, false, 5, RAX, sh);
+                x64_alu_rr(c, false, 0x31, rd, RAX);
+            }
         },
         I32Eqz => {
             let p1 = rc_get_gpr(c, rc, ins.r1);
@@ -471,25 +480,38 @@ fn jit_emit_i64_op(b: JitBuilder&, rc: RegCache&, const64: const u64[:], cur_pc:
         I64MulConst => {
             let p1 = rc_get_gpr(c, rc, ins.r1);
             let rd = rc_alloc_gpr_dst(c, rc, ins.r0, p1);
-            if rd != p1 { x64_mov_rr(c, true, rd, p1); }
             let ci: i64 = ins.imm;
             if ci >= 0 && ci < const64.len {
-                x64_mov_ri64(c, RCX, const64[ci]);
+                let cv = const64[ci] as! i64;
+                if cv >= -2147483648 && cv <= 2147483647 {
+                    x64_imul_ri(c, true, rd, p1, cv as! i32);
+                } else {
+                    if rd != p1 { x64_mov_rr(c, true, rd, p1); }
+                    x64_mov_ri64(c, RCX, const64[ci]);
+                    x64_imul_rr(c, true, rd, RCX);
+                }
             } else {
+                if rd != p1 { x64_mov_rr(c, true, rd, p1); }
                 jit_load_const64(c, RCX, ins.imm);
+                x64_imul_rr(c, true, rd, RCX);
             }
-            x64_imul_rr(c, true, rd, RCX);
         },
         I64XorMulConst => {
             jit_emit_alu_rr(c, rc, true, 0x31, true, ins);
             let rd = rc_get_gpr(c, rc, ins.r0);
             let ci: i64 = ins.imm;
             if ci >= 0 && ci < const64.len {
-                x64_mov_ri64(c, RCX, const64[ci]);
+                let cv = const64[ci] as! i64;
+                if cv >= -2147483648 && cv <= 2147483647 {
+                    x64_imul_ri(c, true, rd, rd, cv as! i32);
+                } else {
+                    x64_mov_ri64(c, RCX, const64[ci]);
+                    x64_imul_rr(c, true, rd, RCX);
+                }
             } else {
                 jit_load_const64(c, RCX, ins.imm);
+                x64_imul_rr(c, true, rd, RCX);
             }
-            x64_imul_rr(c, true, rd, RCX);
             rc_mark_gpr_dirty(rc, ins.r0);
         },
         I64DivS => { jit_emit_div_rem(b, rc, cur_pc, ins, true, true, false); },
