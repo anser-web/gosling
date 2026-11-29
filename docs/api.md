@@ -4,7 +4,7 @@ All public symbols live in `namespace gosling` (`import gosling`). Internal
 compiler, IR, and x86-64 codegen modules under `wasm/` are implementation
 details and are not part of the embedder contract.
 
-All arenas (`Module`, `JitModule`, `Instance`, `InstanceSnapshot`,
+All arenas (`Module`, `JitModule`, `Instance`, `InstanceSnapshot`, `Linker`,
 `ExternRefTable`) are caller-owned `root struct` values. Callers allocate them
 on the local stack or inside a parent `root struct` and pass them by reference.
 
@@ -13,7 +13,8 @@ on the local stack or inside a parent `root struct` and pass them by reference.
 - `SandboxLimits`: resource ceilings enforced at parse and execution time
   (`max_memory_pages`, `max_table_elements`, `max_functions`, `max_call_depth`,
   `max_value_stack`, `max_locals_per_fn`, `initial_fuel`, `enable_fuel`).
-- `ValType`: `I32`, `I64`, `F32`, `F64`, `V128`, `FuncRef`, `ExternRef`.
+- `ValType`: `I32`, `I64`, `F32`, `F64`, `V128`, `FuncRef`, `ExternRef`,
+  `ExnRef`.
 - `Val` constructors and extractors:
   - `val_i32(v: i32)`, `val_u32(v: u32)`, `val_i64(v: i64)`, `val_u64(v: u64)`,
     `val_f32(v: f32)`, `val_f64(v: f64)`, `val_funcref(idx: u32)`,
@@ -21,15 +22,17 @@ on the local stack or inside a parent `root struct` and pass them by reference.
   - `as_i32(v)`, `as_u32(v)`, `as_i64(v)`, `as_u64(v)`, `as_f32(v)`,
     `as_f64(v)`
 - `WasmError` and `wasm_error_name(err)` for parse/validation errors;
-  `TrapCode` and `trap_code_name(trap)` for runtime traps.
+  `TrapCode` (including `UncaughtException` and `NullReference`) and
+  `trap_code_name(trap)` for runtime traps.
 
 ## 2. Module lifecycle, instantiation, and JIT (`wasm/validate.goose`, `wasm/instance.goose`, `wasm/jit.goose`)
 
 ```goose
 fn parse_module(
-    mod:       Module&,
-    raw_bytes: const u8[:],
-    limits:    SandboxLimits = SandboxLimits { .. },
+    mod:         Module&,
+    raw_bytes:   const u8[:],
+    limits:      SandboxLimits = SandboxLimits { .. },
+    for_linking: bool          = false,
 ) -> WasmError
 
 fn instantiate(
@@ -163,6 +166,102 @@ fn vfs_add_file(inst: Instance&, dir_fd: i32, rel_path: const u8[:], content: co
 fn vfs_read_file(inst: const Instance&, dir_fd: i32, rel_path: const u8[:]) -> const u8[:], bool
 ```
 
+## 6. Multi-module linking (`wasm/linker.goose`)
+
+`Linker` links multiple modules parsed with `parse_module(src, bytes, limits,
+for_linking = true)` over a caller-owned `(Module, Instance, JitModule)` store
+with shared memories (up to 16), tables (up to 256), mutable globals, exception
+tags, and direct cross-module calls in both interpreter and JIT:
+
+```goose
+fn linker_init(
+    linker:        Linker&,
+    mod:           Module&,
+    inst:          Instance&,
+    jit:           JitModule&,
+    limits:        SandboxLimits = SandboxLimits { .. },
+    with_spectest: bool          = false,
+)
+
+fn linker_register_host_func(
+    linker:     Linker&,
+    mod:        Module&,
+    mod_name:   const u8[:],
+    field_name: const u8[:],
+    params:     const ValType[:],
+    results:    const ValType[:],
+) -> u32, bool
+
+fn linker_register_host_global(
+    linker:     Linker&,
+    mod:        Module&,
+    inst:       Instance&,
+    mod_name:   const u8[:],
+    field_name: const u8[:],
+    val:        Val,
+    is_mut:     bool,
+) -> u32, bool
+
+fn linker_register_host_table(
+    linker:     Linker&,
+    mod:        Module&,
+    inst:       Instance&,
+    mod_name:   const u8[:],
+    field_name: const u8[:],
+    elem_type:  ValType,
+    limits:     Limits,
+) -> u32, bool
+
+fn linker_register_host_memory(
+    linker:     Linker&,
+    mod:        Module&,
+    inst:       Instance&,
+    mod_name:   const u8[:],
+    field_name: const u8[:],
+    limits:     Limits,
+) -> u32, bool
+
+fn linker_register_host_tag(
+    linker:     Linker&,
+    mod:        Module&,
+    mod_name:   const u8[:],
+    field_name: const u8[:],
+    params:     const ValType[:],
+) -> u32, bool
+
+fn linker_instantiate(
+    linker:    Linker&,
+    mod:       Module&,
+    inst:      Instance&,
+    jit:       JitModule&,
+    src:       const Module&,
+    inst_name: const u8[:] = "",
+    use_jit:   bool        = false,
+) -> i64, TrapCode
+
+fn linker_register(linker: Linker&, mod_slot: i64, reg_name: const u8[:]) -> bool
+
+fn linker_call(
+    linker:   Linker&,
+    mod:      const Module&,
+    inst:     Instance&,
+    jit:      JitModule&,
+    mod_slot: i64,
+    field:    const u8[:],
+    args:     const Val[:],
+    use_jit:  bool,
+    out_res:  Val[..32]&,
+) -> TrapCode
+
+fn linker_get_global(
+    linker:   const Linker&,
+    mod:      const Module&,
+    inst:     const Instance&,
+    mod_slot: i64,
+    field:    const u8[:],
+) -> Val, bool
+```
+
 ## Complete examples
 
 - [examples/proxy_wasm_edge.goose](../examples/proxy_wasm_edge.goose):
@@ -171,3 +270,8 @@ fn vfs_read_file(inst: const Instance&, dir_fd: i32, rel_path: const u8[:]) -> c
   CLI with `WasiVfs` preopens, `--jit`, `--fuel`, and `--max-pages`.
 - [tests/host_snapshot_vfs_test.goose](../tests/host_snapshot_vfs_test.goose):
   `InstanceSnapshot` rollback, `fork_instance`, and `WasiVfs` syscalls.
+- [tests/linker_test.goose](../tests/linker_test.goose): multi-module `Linker`
+  cross-module calls, shared memory, shared tables, and link-time error checks.
+- [tests/wasm3_proposals_test.goose](../tests/wasm3_proposals_test.goose):
+  Extended Constant Expressions, Relaxed SIMD, Memory64, Exception Handling
+  (including cross-module tag catch), and Typed Function References.
