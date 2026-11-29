@@ -110,16 +110,19 @@ def inspect_wasm_imports(wasm_path: Path) -> tuple[bool, list[tuple[str, str]]]:
                     lim_flag = data[cur] if cur < sec_end else 0
                     cur += 1
                     _, cur = _decode_uleb(data, cur)
-                    if lim_flag == 1:
+                    if lim_flag in (1, 5):
                         _, cur = _decode_uleb(data, cur)
                 elif kind == 2:
                     lim_flag = data[cur] if cur < sec_end else 0
                     cur += 1
                     _, cur = _decode_uleb(data, cur)
-                    if lim_flag == 1:
+                    if lim_flag in (1, 5):
                         _, cur = _decode_uleb(data, cur)
                 elif kind == 3:
                     cur += 2
+                elif kind == 4:
+                    cur += 1
+                    _, cur = _decode_uleb(data, cur)
                 else:
                     break
             break
@@ -163,6 +166,16 @@ def encode_val(v: dict, is_expected: bool) -> tuple[str, bool]:
     """
     vt = v.get("type", "")
     raw = v.get("value")
+    if vt == "either" and is_expected:
+        alts: list[str] = []
+        for av in v.get("values", []):
+            s, ok = encode_val(av, True)
+            if not ok:
+                return "", False
+            alts.append(s)
+        if not alts:
+            return "", False
+        return "either:" + "|".join(alts), True
     if vt == "v128":
         return _encode_v128_val(v, is_expected)
     if vt in ("i32", "i64"):
@@ -177,12 +190,20 @@ def encode_val(v: dict, is_expected: bool) -> tuple[str, bool]:
         n = int(s)
         mask = 0xFFFFFFFF if vt == "f32" else 0xFFFFFFFFFFFFFFFF
         return f"{vt}:{n & mask}", True
-    if vt in ("funcref", "externref"):
+    if vt in ("funcref", "externref", "exnref"):
         if raw is None:
             return f"{vt}:any", True
         if raw == "null":
             return f"{vt}:null", True
         return f"{vt}:{int(str(raw)) & 0xFFFFFFFF}", True
+    if vt == "nullfuncref":
+        return "funcref:null", True
+    if vt == "nullexternref":
+        return "externref:null", True
+    if vt == "nullexnref":
+        return "exnref:null", True
+    if vt == "refnull" and is_expected:
+        return "refnull:any", True
     return "", False
 
 
@@ -243,6 +264,10 @@ def build_manifest(
             name = escape_field(cmd.get("name", ""))
             line_desc[cmd_id] = f"line {line} module {cmd['filename']}"
             manifest.append(f"M\t{cmd_id}\t{name}\t{wasm_file}")
+        elif ctype == "module_definition":
+            wasm_file = base_dir / cmd["filename"]
+            line_desc[cmd_id] = f"line {line} module_definition {cmd['filename']}"
+            manifest.append(f"MODDEF\t{cmd_id}\t{wasm_file}")
         elif ctype == "register":
             as_name = escape_field(cmd.get("as", ""))
             mod_name = escape_field(cmd.get("name", ""))
@@ -351,7 +376,7 @@ def build_manifest(
             parts.append(str(len(enc_exps)))
             parts.extend(enc_exps)
             manifest.append("\t".join(parts))
-        elif ctype in ("assert_trap", "assert_exhaustion"):
+        elif ctype in ("assert_trap", "assert_exhaustion", "assert_exception"):
             # Wasm 2.0 sequential active elem init leaves partial writes visible before trap.
             if suite_label == "v1/linking" and line in (236, 248):
                 add_skip("wasm2-superseded")
@@ -374,6 +399,8 @@ def build_manifest(
             txt = (
                 "call stack exhausted"
                 if ctype == "assert_exhaustion"
+                else "uncaught exception"
+                if ctype == "assert_exception"
                 else sanitize_field(cmd.get("text", ""))
             )
             tag = "EXH" if ctype == "assert_exhaustion" else "TRAP"
@@ -569,8 +596,10 @@ def main() -> int:
 
     suites: list[tuple[str, Path]] = []
     for label, sdir in spec_dirs:
-        for jp in sorted(sdir.glob("*.json")):
-            name = f"{label}/{jp.stem}"
+        for jp in sorted(sdir.rglob("*.json")):
+            rel = jp.relative_to(sdir)
+            stem_path = rel.parent.as_posix() + "/" + jp.stem if rel.parent != Path(".") else jp.stem
+            name = f"{label}/{stem_path}"
             if args.filter and args.filter not in name:
                 continue
             suites.append((name, jp))

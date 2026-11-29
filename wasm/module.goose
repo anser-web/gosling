@@ -59,6 +59,7 @@ struct ImportItem {
     kind:        ExternalKind = ExternalKind.Function,
     type_idx:    u32          = 0,
     elem_type:   ValType      = ValType.FuncRef,
+    ref_qual:    u32          = 0,
     limits:      Limits       = Limits { .. },
     global_type: GlobalType   = GlobalType { .. },
 }
@@ -75,6 +76,7 @@ struct GlobalItem {
 struct LocalDecl {
     count:    u32     = 0,
     val_type: ValType = ValType.I32,
+    ref_qual: u32     = 0,
 }
 
 struct FunctionBody {
@@ -110,6 +112,7 @@ struct DataSegment {
 struct ElementSegment {
     table_idx:         u32     = 0,
     offset:            u32     = 0,
+    offset64:          u64     = 0,
     offset_global_idx: i32     = -1,
     expr_off:          u32     = 0,
     expr_len:          u32     = 0,
@@ -137,6 +140,7 @@ root struct Module {
     raw_wasm:          u8[>..]             = [],
     types:             FuncType[>..]       = [],
     type_vals:         ValType[>..]        = [],
+    type_quals:        u32[>..]            = [],
     imports:           ImportItem[>..]     = [],
     import_funcs:      ImportItem[>..]     = [],
     funcs:             FunctionBody[>..]   = [],
@@ -169,6 +173,7 @@ fn reset_module(mod: Module&) {
     if mod.raw_wasm.len > 0 { mod.raw_wasm.clear(); }
     if mod.types.len > 0 { mod.types.clear(); }
     if mod.type_vals.len > 0 { mod.type_vals.clear(); }
+    if mod.type_quals.len > 0 { mod.type_quals.clear(); }
     if mod.imports.len > 0 { mod.imports.clear(); }
     if mod.import_funcs.len > 0 { mod.import_funcs.clear(); }
     if mod.funcs.len > 0 { mod.funcs.clear(); }
@@ -259,24 +264,49 @@ fn decode_heap_type(data: const u8[:], cursor: i64&, num_types: i64) -> ValType,
 }
 
 // Decodes a Wasm 1.0/2.0/3.0 value type, including `(ref null ht)` (`0x63`) and `(ref ht)` (`0x64`).
-fn decode_val_type_ext(data: const u8[:], cursor: i64&, num_types: i64) -> ValType, i32, bool {
+// Returns `(ValType, RefQual, ok)`.
+fn decode_val_type_ext(data: const u8[:], cursor: i64&, num_types: i64) -> ValType, u32, bool {
     let saved = cursor;
     var ok = false;
     defer if !ok { cursor = saved; };
     let p = cursor;
-    guard p >= 0 && p < data.len else { return ValType.EmptyBlock, -1, false; }
+    guard p >= 0 && p < data.len else { return ValType.EmptyBlock, 0, false; }
     let b = data[p];
     cursor = p + 1;
     if b == 0x63 || b == 0x64 {
         let vt, ti, ok_h = decode_heap_type(data, cursor, num_types);
-        guard ok_h else { return ValType.EmptyBlock, -1, false; }
+        guard ok_h else { return ValType.EmptyBlock, 0, false; }
+        var rq: u32 = if b == 0x64 { REFQ_NON_NULL } else { 0 };
+        if ti >= 0 { rq |= REFQ_CONCRETE | ((ti as! u32) & REFQ_IDX_MASK); }
         ok = true;
-        return vt, ti, true;
+        return vt, rq, true;
     }
     let vt, ok_vt = parse_val_type(b);
-    guard ok_vt && vt != ValType.EmptyBlock else { return ValType.EmptyBlock, -1, false; }
+    guard ok_vt && vt != ValType.EmptyBlock else { return ValType.EmptyBlock, 0, false; }
     ok = true;
-    return vt, -1, true;
+    return vt, 0, true;
+}
+
+// Checks Wasm 3.0 value-type subtyping (`(ref $t) <: (ref null $t) <: (ref null func)`, etc.).
+checkfree fn ref_type_matches(
+    mod:    const Module&,
+    act_vt: ValType,
+    act_rq: u32,
+    exp_vt: ValType,
+    exp_rq: u32,
+) -> bool {
+    guard act_vt == exp_vt else { return false; }
+    if !is_ref_type(act_vt) { return true; }
+    if (exp_rq & REFQ_NON_NULL) != 0 && (act_rq & REFQ_NON_NULL) == 0 { return false; }
+    if (exp_rq & REFQ_CONCRETE) != 0 {
+        guard (act_rq & REFQ_CONCRETE) != 0 else { return false; }
+        let ai: i64 = act_rq & REFQ_IDX_MASK;
+        let ei: i64 = exp_rq & REFQ_IDX_MASK;
+        if ai == ei { return true; }
+        guard ai >= 0 && ai < mod.types.len && ei >= 0 && ei < mod.types.len else { return false; }
+        return func_type_equals_full(mod.type_vals[..], mod.type_quals[..], mod.types[ai], mod.types[ei]);
+    }
+    return true;
 }
 
 // Parses Wasm limits (0x00/0x01 32-bit; 0x04/0x05 Memory64 when `allow_mem64` is true).

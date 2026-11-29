@@ -90,6 +90,7 @@ fn instantiate_with_globals(
             } else {
                 t.limits
             };
+            guard tl.min64 <= limits.max_table_elements else { return TrapCode.TableOutOfBounds; }
             guard inst_init_table(
                 inst, ti as! u32, t.elem_type, tl.min, tl.max, tl.has_max, limits.max_table_elements,
             ) else {
@@ -179,7 +180,7 @@ fn instantiate_with_globals(
     if inst.elem_dropped.len > 0 { inst.elem_dropped.clear(); }
     for &seg in mod.elem_segments {
         if !seg.is_passive && !seg.is_declarative {
-            let off = if seg.expr_len > 0 {
+            let off64: u64 = if seg.expr_len > 0 {
                 let es: i64 = seg.expr_off;
                 let ee = es + seg.expr_len;
                 guard es >= 0 && es <= ee && ee <= mod.raw_wasm.len else { return TrapCode.InvalidCodeBody; }
@@ -187,16 +188,21 @@ fn instantiate_with_globals(
                     mod.raw_wasm[es..ee], inst.globals[..], inst.globals_hi[..], empty_gmap[..],
                 );
                 guard ok_e else { return TrapCode.InvalidCodeBody; }
-                lo_e as! u32
+                lo_e
             } else if seg.offset_global_idx >= 0 {
                 let gi: i64 = seg.offset_global_idx;
                 guard gi >= 0 && gi < inst.globals.len else {
                     return TrapCode.InvalidGlobalIndex;
                 }
-                inst.globals[gi] as! u32
+                inst.globals[gi]
             } else {
-                seg.offset
+                seg.offset64
             };
+            let seg_ti: i64 = seg.table_idx;
+            let is_t64 = seg_ti >= 0 && seg_ti < mod.tables.len && mod.tables[seg_ti].limits.is_mem64;
+            let eff_off: u64 = if is_t64 { off64 } else { off64 as! u32 };
+            guard eff_off <= 0xFFFFFFFF else { return TrapCode.TableOutOfBounds; }
+            let off = eff_off as! u32;
             let start = seg.elem_start as i64;
             let end = start + seg.elem_len;
             guard start >= 0 && start <= end && end <= mod.elem_funcs.len else {

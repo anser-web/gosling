@@ -157,9 +157,10 @@ fn pop_call_params(mod: const Module&, st: CompState&, ft: FuncType, arg_start: 
     let p_cnt: i64 = ft.param_len;
     let ps_i:  i64 = ft.param_start;
     let p_end = ps_i + p_cnt;
-    guard ps_i >= 0 && ps_i <= p_end && p_end <= mod.type_vals.len else { return false; }
+    guard ps_i >= 0 && ps_i <= p_end && p_end <= mod.type_vals.len && p_end <= mod.type_quals.len else { return false; }
     let pvals = mod.type_vals[ps_i..p_end];
-    guard pvals.len == p_cnt else { return false; }
+    let pquals = mod.type_quals[ps_i..p_end];
+    guard pvals.len == p_cnt && pquals.len == p_cnt else { return false; }
     if !cur_unreach(st) {
         let base = cur_base_depth(st);
         let vlen = st.vstack.len;
@@ -170,15 +171,15 @@ fn pop_call_params(mod: const Module&, st: CompState&, ft: FuncType, arg_start: 
         guard vslice.len == pvals.len else { return false; }
         for j in vslice.len {
             let v = vslice[j];
-            if !v.poly && v.vt != pvals[j] { return false; }
+            if !v.poly && !ref_type_matches(mod, v.vt, v.rq, pvals[j], pquals[j]) { return false; }
         }
         arg_start = start;
         return true;
     }
     for k in p_cnt {
         let pidx = p_cnt - 1 - k;
-        guard pidx >= 0 && pidx < pvals.len else { return false; }
-        let _, ok = pop_typed(st, pvals[pidx]);
+        guard pidx >= 0 && pidx < pvals.len && pidx < pquals.len else { return false; }
+        let _, ok = pop_typed_rq(mod, st, pvals[pidx], pquals[pidx]);
         guard ok else { return false; }
     }
     arg_start = st.vstack.len;
@@ -243,7 +244,8 @@ fn compile_call_indirect(mod: Module&, st: CompState&, code: const u8[:], ip: i6
         return WasmError.ValidationFailed;
     }
     guard mod.tables[tb].elem_type == ValType.FuncRef else { return WasmError.TypeValidationFailed; }
-    let elem_v, ok_e = pop_typed(st, ValType.I32);
+    let idx_vt = if mod.tables[tb].limits.is_mem64 { ValType.I64 } else { ValType.I32 };
+    let elem_v, ok_e = pop_typed(st, idx_vt);
     guard ok_e else { return WasmError.TypeValidationFailed; }
     guard ti < mod.types.len else { return WasmError.ValidationFailed; }
     let ft = mod.types[ti];
@@ -274,7 +276,7 @@ fn compile_call_indirect(mod: Module&, st: CompState&, code: const u8[:], ip: i6
     return push_call_results(mod, st, ft, call_base, arg_start);
 }
 
-// Verifies callee's result types exactly match the enclosing function's return signature (`st.ctrl[0]`).
+// Verifies callee's result types satisfy Wasm 3.0 subtyping against the enclosing function's return signature (`st.ctrl[0]`).
 checkfree fn validate_tail_call_results(mod: const Module&, st: const CompState&, ft: FuncType) -> bool {
     guard st.ctrl.len > 0 else { return false; }
     let func_f = st.ctrl[0];
@@ -282,9 +284,14 @@ checkfree fn validate_tail_call_results(mod: const Module&, st: const CompState&
     guard r_cnt == func_f.results_arity else { return false; }
     let rs_i: i64 = ft.result_start;
     let r_end = rs_i + r_cnt;
-    guard rs_i >= 0 && rs_i <= r_end && r_end <= mod.type_vals.len else { return false; }
-    for vt, j in mod.type_vals[rs_i..r_end] {
-        if vt != ctrl_result_vt(mod, func_f, j) { return false; }
+    guard rs_i >= 0 && rs_i <= r_end && r_end <= mod.type_vals.len && r_end <= mod.type_quals.len else { return false; }
+    let rvs = mod.type_vals[rs_i..r_end];
+    let rqs = mod.type_quals[rs_i..r_end];
+    guard rvs.len == r_cnt && rqs.len == r_cnt else { return false; }
+    for j in r_cnt {
+        if !ref_type_matches(mod, rvs[j], rqs[j], ctrl_result_vt(mod, func_f, j), ctrl_result_rq(mod, func_f, j)) {
+            return false;
+        }
     }
     return true;
 }
@@ -341,7 +348,8 @@ fn compile_return_call_indirect(mod: Module&, st: CompState&, code: const u8[:],
     guard mod.tables[tb].elem_type == ValType.FuncRef else { return WasmError.TypeValidationFailed; }
     let ft = mod.types[ti];
     guard validate_tail_call_results(mod, st, ft) else { return WasmError.TypeValidationFailed; }
-    let elem_v, ok_e = pop_typed(st, ValType.I32);
+    let idx_vt = if mod.tables[tb].limits.is_mem64 { ValType.I64 } else { ValType.I32 };
+    let elem_v, ok_e = pop_typed(st, idx_vt);
     guard ok_e else { return WasmError.TypeValidationFailed; }
     var arg_start: i64 = 0;
     guard pop_call_params(mod, st, ft, arg_start) else { return WasmError.TypeValidationFailed; }
@@ -381,7 +389,7 @@ fn compile_call_ref(mod: Module&, st: CompState&, code: const u8[:], ip: i64&, i
     if is_tail {
         guard validate_tail_call_results(mod, st, ft) else { return WasmError.TypeValidationFailed; }
     }
-    let ref_v, ok_r = pop_typed(st, ValType.FuncRef);
+    let ref_v, ok_r = pop_typed_rq(mod, st, ValType.FuncRef, REFQ_CONCRETE | (type_idx & REFQ_IDX_MASK));
     guard ok_r else { return WasmError.TypeValidationFailed; }
     var arg_start: i64 = 0;
     guard pop_call_params(mod, st, ft, arg_start) else { return WasmError.TypeValidationFailed; }
@@ -445,22 +453,26 @@ fn compile_throw(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
 
 fn compile_select(mod: Module&, st: CompState&, code: const u8[:], ip: i64&, is_typed: bool) -> WasmError {
     var forced_vt = ValType.EmptyBlock;
+    var forced_rq: u32 = 0;
     if is_typed {
         let cnt, ok_c = decode_u32_leb(code, ip);
         guard ok_c && cnt == 1 else { return WasmError.ValidationFailed; }
-        let vt, _, ok_vt = decode_val_type_ext(code, ip, mod.types.len);
+        let vt, rq, ok_vt = decode_val_type_ext(code, ip, mod.types.len);
         guard ok_vt else { return WasmError.ValidationFailed; }
         forced_vt = vt;
+        forced_rq = rq;
     }
     let c_v, ok1 = pop_typed(st, ValType.I32);
     guard ok1 else { return WasmError.TypeValidationFailed; }
     var v1 = VSlot { .. };
     var v2 = VSlot { .. };
     var res_vt = forced_vt;
+    var res_rq: u32 = forced_rq;
     var res_poly = false;
     if is_typed {
-        let a, b, ok23 = pop2_typed(st, forced_vt, forced_vt);
-        guard ok23 else { return WasmError.TypeValidationFailed; }
+        let b, ok2 = pop_typed_rq(mod, st, forced_vt, forced_rq);
+        let a, ok3 = pop_typed_rq(mod, st, forced_vt, forced_rq);
+        guard ok2 && ok3 else { return WasmError.TypeValidationFailed; }
         v1 = a;
         v2 = b;
     } else {
@@ -476,12 +488,12 @@ fn compile_select(mod: Module&, st: CompState&, code: const u8[:], ip: i64&, is_
         if !a.poly && !b.poly && a.vt != b.vt { return WasmError.TypeValidationFailed; }
         v1 = a;
         v2 = b;
-        if !a.poly { res_vt = a.vt; }
-        else if !b.poly { res_vt = b.vt; }
+        if !a.poly { res_vt = a.vt; res_rq = a.rq; }
+        else if !b.poly { res_vt = b.vt; res_rq = b.rq; }
         else { res_poly = true; }
     }
     if cur_dead(st) {
-        guard push_vslot(st, VSlot { kind: VK_TEMP, vt: res_vt, poly: res_poly, .. }) else {
+        guard push_vslot(st, VSlot { kind: VK_TEMP, vt: res_vt, rq: res_rq, poly: res_poly, .. }) else {
             return WasmError.ValidationFailed;
         }
         return WasmError.Ok;
@@ -497,52 +509,58 @@ fn compile_select(mod: Module&, st: CompState&, code: const u8[:], ip: i64&, is_
     } else {
         IrOp.Select
     };
-    return emit_push(mod.ir, st, IrInstr { op: sel_op, r0: dst, r1: r_v1, r2: r_v2, imm: r_c }, res_vt);
+    return emit_push(mod.ir, st, IrInstr { op: sel_op, r0: dst, r1: r_v1, r2: r_v2, imm: r_c }, res_vt, false, res_rq);
 }
 
 fn compile_local_set_tee(
-    type_vals:   const ValType[:],
-    local_decls: const LocalDecl[:],
-    ir:          IrInstr[>..<]&,
-    const64:     u64[>..]&,
-    st:          CompState&,
-    code:        const u8[:],
-    ip:          i64&,
-    is_tee:      bool,
+    mod:    Module&,
+    st:     CompState&,
+    code:   const u8[:],
+    ip:     i64&,
+    is_tee: bool,
 ) -> WasmError {
     let l_idx, ok_l = decode_u32_leb(code, ip);
     let li: i64 = l_idx;
-    let lvt, ok_vt = lookup_local_type(type_vals, local_decls, st, li);
+    let lvt, lrq, ok_vt = lookup_local_type(mod.type_vals[..], mod.type_quals[..], mod.local_decls[..], st, li);
     guard ok_l && ok_vt else { return WasmError.ValidationFailed; }
-    let val, ok = pop_typed(st, lvt);
+    let val, ok = pop_typed_rq(mod, st, lvt, lrq);
     guard ok else { return WasmError.TypeValidationFailed; }
+    local_mark_init(st, li);
     if st.ext_locals {
         if !cur_dead(st) {
-            let r_val = ensure_in_reg(ir, const64, st, val, st.vstack.len);
-            let _ = emit_ir(ir, st, IrInstr { imm: (MAX_FRAME_SLOTS + li) as! u32, op: IrOp.LocalSetExt, r1: r_val, .. });
+            let r_val = ensure_in_reg(mod.ir, mod.const64, st, val, st.vstack.len);
+            let _ = emit_ir(mod.ir, st, IrInstr { imm: (MAX_FRAME_SLOTS + li) as! u32, op: IrOp.LocalSetExt, r1: r_val, .. });
             if is_tee {
-                guard push_vslot(st, VSlot { kind: VK_TEMP, vt: lvt, reg: r_val, .. }) else { return WasmError.ValidationFailed; }
+                guard push_vslot(st, VSlot { kind: VK_TEMP, vt: lvt, rq: lrq, reg: r_val, .. }) else {
+                    return WasmError.ValidationFailed;
+                }
             }
         } else if is_tee {
-            guard push_vslot(st, VSlot { kind: VK_TEMP, vt: lvt, reg: 0, .. }) else { return WasmError.ValidationFailed; }
+            guard push_vslot(st, VSlot { kind: VK_TEMP, vt: lvt, rq: lrq, reg: 0, .. }) else {
+                return WasmError.ValidationFailed;
+            }
         }
         return WasmError.Ok;
     }
     let k = l_idx as! u8;
     if !cur_dead(st) {
-        let preserved = preserve_local(ir, const64, st, k, st.vstack.len);
+        let preserved = preserve_local(mod.ir, mod.const64, st, k, st.vstack.len);
         let lidx = st.last_dst_ir;
-        if !preserved && val.kind == VK_TEMP && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1 && ir[lidx].r0 == val.reg {
-            ir[lidx].r0 = k;
+        if !preserved && val.kind == VK_TEMP && lidx >= 0 && lidx < mod.ir.len && lidx == mod.ir.len - 1
+            && mod.ir[lidx].r0 == val.reg
+        {
+            mod.ir[lidx].r0 = k;
             st.last_dst_ir = -1;
             st.last_cmp_ir = -1;
             st.last_tee_ir = lidx;
         } else {
-            emit_move_to(ir, const64, st, k, val);
+            emit_move_to(mod.ir, mod.const64, st, k, val);
         }
     }
     if is_tee {
-        guard push_vslot(st, VSlot { kind: VK_LOCAL, vt: lvt, reg: k, .. }) else { return WasmError.ValidationFailed; }
+        guard push_vslot(st, VSlot { kind: VK_LOCAL, vt: lvt, rq: lrq, reg: k, .. }) else {
+            return WasmError.ValidationFailed;
+        }
     }
     return WasmError.Ok;
 }
@@ -550,6 +568,7 @@ fn compile_local_set_tee(
 fn compile_const_or_ref(mod: Module&, st: CompState&, code: const u8[:], ip: i64&, op: u8) -> WasmError {
     var kind: u8 = VK_CONST32;
     var vt = ValType.I32;
+    var rq:   u32 = 0;
     var bits: u64 = 0;
     match op {
         OP_I32_CONST => {
@@ -573,9 +592,11 @@ fn compile_const_or_ref(mod: Module&, st: CompState&, code: const u8[:], ip: i64
             kind = VK_CONST64; vt = ValType.F64; bits = core::read_le_u64(code, p); ip = p + 8;
         },
         OP_REF_NULL => {
-            let rvt, _, ok_vt = decode_heap_type(code, ip, mod.types.len);
+            let rvt, r_ti, ok_vt = decode_heap_type(code, ip, mod.types.len);
             guard ok_vt && is_ref_type(rvt) else { return WasmError.ValidationFailed; }
-            vt = rvt; bits = REF_NULL_BITS;
+            vt = rvt;
+            rq = if r_ti >= 0 { REFQ_CONCRETE | ((r_ti as! u32) & REFQ_IDX_MASK) } else { 0 };
+            bits = REF_NULL_BITS;
         },
         _ => {
             let f_idx, ok_f = decode_u32_leb(code, ip);
@@ -584,14 +605,24 @@ fn compile_const_or_ref(mod: Module&, st: CompState&, code: const u8[:], ip: i64
             else {
                 return WasmError.ValidationFailed;
             }
+            let f_ti: u32 = if f_idx < mod.import_func_count {
+                let ii: i64 = f_idx;
+                guard ii >= 0 && ii < mod.import_funcs.len else { return WasmError.ValidationFailed; }
+                mod.import_funcs[ii].type_idx
+            } else {
+                let fi: i64 = f_idx - mod.import_func_count;
+                guard fi >= 0 && fi < mod.funcs.len else { return WasmError.ValidationFailed; }
+                mod.funcs[fi].type_idx
+            };
+            rq = REFQ_NON_NULL | REFQ_CONCRETE | (f_ti & REFQ_IDX_MASK);
             if st.for_linking {
                 let dst = if cur_dead(st) { 0 } else { home_slot(st, st.vstack.len) };
-                return emit_push(mod.ir, st, IrInstr { op: IrOp.RefFunc, r0: dst, imm: f_idx, .. }, ValType.FuncRef);
+                return emit_push(mod.ir, st, IrInstr { op: IrOp.RefFunc, r0: dst, imm: f_idx, .. }, ValType.FuncRef, false, rq);
             }
             vt = ValType.FuncRef; bits = f_idx;
         },
     }
-    guard push_vslot(st, VSlot { kind: kind, vt: vt, bits: bits, .. }) else { return WasmError.ValidationFailed; }
+    guard push_vslot(st, VSlot { kind: kind, vt: vt, rq: rq, bits: bits, .. }) else { return WasmError.ValidationFailed; }
     return WasmError.Ok;
 }
 
@@ -663,28 +694,28 @@ fn compile_non_ctrl_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&
         OP_LOCAL_GET => {
             let l_idx, ok_l = decode_u32_leb(code, ip);
             let li: i64 = l_idx;
-            let lvt, ok_vt = lookup_local_type(mod.type_vals[..], mod.local_decls[..], st, li);
+            let lvt, lrq, ok_vt = lookup_local_type(mod.type_vals[..], mod.type_quals[..], mod.local_decls[..], st, li);
             guard ok_l && ok_vt else { return WasmError.ValidationFailed; }
+            guard local_is_init(st, li) else { return WasmError.TypeValidationFailed; }
             if st.ext_locals {
                 let dst = if cur_dead(st) { 0 } else { home_slot(st, st.vstack.len) };
                 let slot_off = (MAX_FRAME_SLOTS + li) as! u32;
-                return emit_push(mod.ir, st, IrInstr { op: IrOp.LocalGetExt, r0: dst, imm: slot_off, .. }, lvt);
+                return emit_push(mod.ir, st, IrInstr { op: IrOp.LocalGetExt, r0: dst, imm: slot_off, .. }, lvt, false, lrq);
             }
-            guard push_vslot(st, VSlot { kind: VK_LOCAL, vt: lvt, reg: l_idx as! u8, .. }) else {
+            guard push_vslot(st, VSlot { kind: VK_LOCAL, vt: lvt, rq: lrq, reg: l_idx as! u8, .. }) else {
                 return WasmError.ValidationFailed;
             }
             return WasmError.Ok;
         },
         OP_LOCAL_SET, OP_LOCAL_TEE => {
-            return compile_local_set_tee(
-                mod.type_vals[..], mod.local_decls[..], mod.ir, mod.const64, st, code, ip, op == OP_LOCAL_TEE,
-            );
+            return compile_local_set_tee(mod, st, code, ip, op == OP_LOCAL_TEE);
         },
         OP_GLOBAL_GET => {
             let g_idx, ok_g = decode_u32_leb(code, ip);
             let gi: i64 = g_idx;
             guard ok_g && gi < mod.globals.len else { return WasmError.ValidationFailed; }
             let gvt = mod.globals[gi].global_type.val_type;
+            let grq = mod.globals[gi].global_type.ref_qual;
             let dst = if cur_dead(st) { 0 } else { home_slot(st, st.vstack.len) };
             let gop = if gvt == ValType.V128 {
                 mod.uses_v128 = true;
@@ -692,7 +723,7 @@ fn compile_non_ctrl_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&
             } else {
                 IrOp.GlobalGet
             };
-            return emit_push(mod.ir, st, IrInstr { op: gop, r0: dst, imm: g_idx, .. }, gvt);
+            return emit_push(mod.ir, st, IrInstr { op: gop, r0: dst, imm: g_idx, .. }, gvt, false, grq);
         },
         OP_GLOBAL_SET => {
             let g_idx, ok_g = decode_u32_leb(code, ip);
@@ -701,7 +732,8 @@ fn compile_non_ctrl_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&
                 return WasmError.ValidationFailed;
             }
             let gvt = mod.globals[gi].global_type.val_type;
-            let val, ok = pop_typed(st, gvt);
+            let grq = mod.globals[gi].global_type.ref_qual;
+            let val, ok = pop_typed_rq(mod, st, gvt, grq);
             guard ok else { return WasmError.TypeValidationFailed; }
             if !cur_dead(st) {
                 let r_v = ensure_in_reg(mod.ir, mod.const64, st, val, st.vstack.len);
@@ -718,13 +750,21 @@ fn compile_non_ctrl_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&
         OP_TABLE_GET, OP_TABLE_SET => {
             let tbl_idx, ok_t = decode_u32_leb(code, ip);
             let ti: i64 = tbl_idx;
-            guard ok_t && ti < mod.tables.len else { return WasmError.ValidationFailed; }
+            guard ok_t && ti >= 0 && ti < mod.tables.len else { return WasmError.ValidationFailed; }
             let elem_vt = mod.tables[ti].elem_type;
+            let elem_rq = mod.tables[ti].ref_qual;
+            let idx_vt = if mod.tables[ti].limits.is_mem64 { ValType.I64 } else { ValType.I32 };
             if op == OP_TABLE_GET {
-                return emit_unary_op(mod.ir, mod.const64, st, IrOp.TableGet, ValType.I32, elem_vt, tbl_idx);
+                let a, ok_a = pop_typed(st, idx_vt);
+                guard ok_a else { return WasmError.TypeValidationFailed; }
+                let depth = st.vstack.len;
+                let r_a = ensure_in_reg(mod.ir, mod.const64, st, a, depth);
+                let dst = if cur_dead(st) { 0 } else { home_slot(st, depth) };
+                return emit_push(mod.ir, st, IrInstr { op: IrOp.TableGet, r0: dst, r1: r_a, imm: tbl_idx, .. }, elem_vt, false, elem_rq);
             }
-            let iv, rv, ok = pop2_typed(st, ValType.I32, elem_vt);
-            guard ok else { return WasmError.TypeValidationFailed; }
+            let rv, ok_r = pop_typed_rq(mod, st, elem_vt, elem_rq);
+            let iv, ok_i = pop_typed(st, idx_vt);
+            guard ok_r && ok_i else { return WasmError.TypeValidationFailed; }
             if !cur_dead(st) {
                 let base_d = st.vstack.len;
                 let r_i = ensure_in_reg(mod.ir, mod.const64, st, iv, base_d);
@@ -770,11 +810,17 @@ fn compile_non_ctrl_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&
         OP_REF_AS_NON_NULL => {
             let v, ok = pop_any(st);
             guard ok && (v.poly || is_ref_type(v.vt)) else { return WasmError.TypeValidationFailed; }
+            if v.poly {
+                guard push_vslot(st, VSlot { kind: VK_TEMP, vt: ValType.FuncRef, rq: REFQ_NON_NULL, poly: true, .. }) else {
+                    return WasmError.ValidationFailed;
+                }
+                return WasmError.Ok;
+            }
             let depth = st.vstack.len;
             let r_v = ensure_in_reg(mod.ir, mod.const64, st, v, depth);
             let dst = if cur_dead(st) { 0 } else { home_slot(st, depth) };
-            let out_vt = if v.poly { ValType.FuncRef } else { v.vt };
-            return emit_push(mod.ir, st, IrInstr { op: IrOp.RefAsNonNull, r0: dst, r1: r_v, .. }, out_vt);
+            let out_rq = v.rq | REFQ_NON_NULL;
+            return emit_push(mod.ir, st, IrInstr { op: IrOp.RefAsNonNull, r0: dst, r1: r_v, .. }, v.vt, false, out_rq);
         },
         OP_BR_ON_NULL, OP_BR_ON_NON_NULL => {
             let depth, ok_d = decode_u32_leb(code, ip);

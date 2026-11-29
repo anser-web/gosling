@@ -361,11 +361,16 @@ fn exec_cold_bulk(inst: Instance&, mod: const Module&, exec: ExecState&, fp: i64
             return inst_memory_fill(inst, mem_idx, dst, val, count);
         },
         OP_FC_TABLE_INIT => {
+            let tbl_idx = (ins.imm >> 16) & 0xFF;
+            let elem_idx = ins.imm & 0xFFFF;
+            let ti: i64 = tbl_idx;
+            let is_t64 = ti >= 0 && ti < mod.tables.len && mod.tables[ti].limits.is_mem64;
+            if is_t64 {
+                guard fregs[ins.r0] <= 0xFFFFFFFF else { return TrapCode.TableOutOfBounds; }
+            }
             let dst = fregs[ins.r0] as! u32;
             let src_offset = fregs[ins.r1] as! u32;
             let count = fregs[ins.r2] as! u32;
-            let tbl_idx = (ins.imm >> 16) & 0xFF;
-            let elem_idx = ins.imm & 0xFFFF;
             guard elem_idx < mod.elem_segments.len && elem_idx < inst.elem_dropped.len else {
                 return TrapCode.TableOutOfBounds;
             }
@@ -400,12 +405,30 @@ fn exec_cold_bulk(inst: Instance&, mod: const Module&, exec: ExecState&, fp: i64
         OP_FC_TABLE_COPY => {
             let dst_t = (ins.imm >> 8) & 0xFF;
             let src_t = ins.imm & 0xFF;
+            let dti: i64 = dst_t;
+            let sti: i64 = src_t;
+            let dt64 = dti >= 0 && dti < mod.tables.len && mod.tables[dti].limits.is_mem64;
+            let st64 = sti >= 0 && sti < mod.tables.len && mod.tables[sti].limits.is_mem64;
+            if dt64 { guard fregs[ins.r0] <= 0xFFFFFFFF else { return TrapCode.TableOutOfBounds; } }
+            if st64 { guard fregs[ins.r1] <= 0xFFFFFFFF else { return TrapCode.TableOutOfBounds; } }
+            if dt64 && st64 { guard fregs[ins.r2] <= 0xFFFFFFFF else { return TrapCode.TableOutOfBounds; } }
             return inst_table_copy(
                 inst, dst_t, src_t, fregs[ins.r0] as! u32, fregs[ins.r1] as! u32, fregs[ins.r2] as! u32,
             );
         },
         OP_FC_TABLE_GROW => {
-            fregs[ins.r0] = inst_table_grow(inst, seg_idx, fregs[ins.r2] as! u32, fregs[ins.r1] as! u32) as! u32;
+            let ti: i64 = seg_idx;
+            let is_t64 = ti >= 0 && ti < mod.tables.len && mod.tables[ti].limits.is_mem64;
+            if is_t64 {
+                if fregs[ins.r2] > 0xFFFFFFFF {
+                    fregs[ins.r0] = 0xFFFFFFFFFFFFFFFF;
+                } else {
+                    let prev = inst_table_grow(inst, seg_idx, fregs[ins.r2] as! u32, fregs[ins.r1] as! u32);
+                    fregs[ins.r0] = if prev < 0 { 0xFFFFFFFFFFFFFFFF } else { prev as! u64 };
+                }
+            } else {
+                fregs[ins.r0] = inst_table_grow(inst, seg_idx, fregs[ins.r2] as! u32, fregs[ins.r1] as! u32) as! u32;
+            }
             return TrapCode.None;
         },
         OP_FC_TABLE_SIZE => {
@@ -413,6 +436,13 @@ fn exec_cold_bulk(inst: Instance&, mod: const Module&, exec: ExecState&, fp: i64
             return TrapCode.None;
         },
         OP_FC_TABLE_FILL => {
+            let ti: i64 = seg_idx;
+            let is_t64 = ti >= 0 && ti < mod.tables.len && mod.tables[ti].limits.is_mem64;
+            if is_t64 {
+                guard fregs[ins.r0] <= 0xFFFFFFFF && fregs[ins.r2] <= 0xFFFFFFFF else {
+                    return TrapCode.TableOutOfBounds;
+                }
+            }
             return inst_table_fill(inst, seg_idx, fregs[ins.r0] as! u32, fregs[ins.r1] as! u32, fregs[ins.r2] as! u32);
         },
         _ => { return TrapCode.UnsupportedOpcode; },

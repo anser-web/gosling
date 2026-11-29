@@ -209,6 +209,10 @@ fn exec_cold_call_indirect(
     guard fregs.len == MAX_FRAME_SLOTS else { return true, fail_exec(exec, TrapCode.ValueStackExhausted); }
     let tbl_idx = ins.imm >> 24;
     let type_idx: i64 = ins.imm & 0x00FFFFFF;
+    let t_i:      i64 = tbl_idx;
+    if t_i >= 0 && t_i < mod.tables.len && mod.tables[t_i].limits.is_mem64 {
+        guard fregs[ins.r1] <= 0xFFFFFFFF else { return true, fail_exec(exec, TrapCode.TableOutOfBounds); }
+    }
     let elem_idx = fregs[ins.r1] as! u32;
     let target_func, t_get = inst_table_get(inst, tbl_idx, elem_idx);
     guard t_get == TrapCode.None else { return true, fail_exec(exec, t_get); }
@@ -225,7 +229,7 @@ fn exec_cold_call_indirect(
         mod.funcs[fidx].type_idx
     };
     guard actual_tidx >= 0 && actual_tidx < mod.types.len else { return true, fail_exec(exec, TrapCode.InvalidTypeIndex); }
-    guard func_type_equals(mod.type_vals[..], expected_type, mod.types[actual_tidx]) else {
+    guard func_type_equals_full(mod.type_vals[..], mod.type_quals[..], expected_type, mod.types[actual_tidx]) else {
         return true, fail_exec(exec, TrapCode.IndirectCallTypeMismatch);
     }
 
@@ -285,7 +289,7 @@ fn exec_cold_call_ref(
         mod.funcs[fidx].type_idx
     };
     guard actual_tidx >= 0 && actual_tidx < mod.types.len else { return true, fail_exec(exec, TrapCode.InvalidTypeIndex); }
-    guard func_type_equals(mod.type_vals[..], expected_type, mod.types[actual_tidx]) else {
+    guard func_type_equals_full(mod.type_vals[..], mod.type_quals[..], expected_type, mod.types[actual_tidx]) else {
         return true, fail_exec(exec, TrapCode.IndirectCallTypeMismatch);
     }
 
@@ -666,6 +670,10 @@ fn step_exec(
                 }
                 let fregs = inst.regs[abs_fp..f_end];
                 guard fregs.len == MAX_FRAME_SLOTS else { return fail_exec(exec, TrapCode.ValueStackExhausted); }
+                let ti: i64 = ins.imm;
+                if ti >= 0 && ti < mod.tables.len && mod.tables[ti].limits.is_mem64 {
+                    guard fregs[ins.r1] <= 0xFFFFFFFF else { return fail_exec(exec, TrapCode.TableOutOfBounds); }
+                }
                 let raw_ref, t_g = inst_table_get_raw(inst, ins.imm, fregs[ins.r1] as! u32);
                 guard t_g == TrapCode.None else { return fail_exec(exec, t_g); }
                 fregs[ins.r0] = raw_ref;
@@ -676,6 +684,10 @@ fn step_exec(
                 }
                 let fregs = inst.regs[abs_fp..f_end];
                 guard fregs.len == MAX_FRAME_SLOTS else { return fail_exec(exec, TrapCode.ValueStackExhausted); }
+                let ti: i64 = ins.imm;
+                if ti >= 0 && ti < mod.tables.len && mod.tables[ti].limits.is_mem64 {
+                    guard fregs[ins.r1] <= 0xFFFFFFFF else { return fail_exec(exec, TrapCode.TableOutOfBounds); }
+                }
                 let t_s = inst_table_set(inst, ins.imm, fregs[ins.r1] as! u32, fregs[ins.r2] as! u32);
                 guard t_s == TrapCode.None else { return fail_exec(exec, t_s); }
             },

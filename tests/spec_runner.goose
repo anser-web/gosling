@@ -19,6 +19,8 @@ const EXP_ANY_REF:  u8 = 3;
 const EXP_V128_ANY: u8 = 4;
 const EXP_V128_F32: u8 = 5;
 const EXP_V128_F64: u8 = 6;
+const EXP_REF_NULL: u8 = 7;
+const EXP_EITHER:   u8 = 8;
 
 struct ExpectedVal {
     kind:       gosling::ValType = gosling::ValType.I32,
@@ -26,6 +28,7 @@ struct ExpectedVal {
     bits:       u64              = 0,
     bits_hi:    u64              = 0,
     lane_modes: u8[4]            = [0, 0, 0, 0],
+    raw_alts:   const u8[:]      = "",
 }
 
 fn spec_sandbox_limits() -> gosling::SandboxLimits {
@@ -79,8 +82,14 @@ fn unescape_field(raw: const u8[:], out: u8[>..]&) {
 fn parse_val_arg(spec: const u8[:]) -> gosling::Val, bool {
     let ty, val_s, ok = split_once(spec, ':');
     guard ok else { return gosling::Val { .. }, false; }
-    if ty == "funcref" || ty == "externref" {
-        let vt = if ty == "funcref" { gosling::ValType.FuncRef } else { gosling::ValType.ExternRef };
+    if ty == "funcref" || ty == "externref" || ty == "exnref" {
+        let vt = if ty == "funcref" {
+            gosling::ValType.FuncRef
+        } else if ty == "externref" {
+            gosling::ValType.ExternRef
+        } else {
+            gosling::ValType.ExnRef
+        };
         if val_s == "null" { return gosling::val_null_ref(vt), true; }
         let u, ok_u = parse_uint(val_s, 10);
         guard ok_u else { return gosling::Val { .. }, false; }
@@ -106,13 +115,25 @@ fn parse_val_arg(spec: const u8[:]) -> gosling::Val, bool {
 fn parse_expected_val(spec: const u8[:]) -> ExpectedVal, bool {
     let ty, val_s, ok = split_once(spec, ':');
     guard ok else { return ExpectedVal { .. }, false; }
+    if ty == "either" {
+        return ExpectedVal { mode: EXP_EITHER, raw_alts: val_s, .. }, true;
+    }
+    if ty == "refnull" {
+        return ExpectedVal { mode: EXP_REF_NULL, .. }, true;
+    }
     if (ty == "f32" || ty == "f64") && (val_s == "nan:canonical" || val_s == "nan:arithmetic") {
         let vt = if ty == "f32" { gosling::ValType.F32 } else { gosling::ValType.F64 };
         let m = if val_s == "nan:canonical" { EXP_NAN_CAN } else { EXP_NAN_ARIT };
         return ExpectedVal { kind: vt, mode: m, .. }, true;
     }
-    if (ty == "funcref" || ty == "externref") && val_s == "any" {
-        let vt = if ty == "funcref" { gosling::ValType.FuncRef } else { gosling::ValType.ExternRef };
+    if (ty == "funcref" || ty == "externref" || ty == "exnref") && val_s == "any" {
+        let vt = if ty == "funcref" {
+            gosling::ValType.FuncRef
+        } else if ty == "externref" {
+            gosling::ValType.ExternRef
+        } else {
+            gosling::ValType.ExnRef
+        };
         return ExpectedVal { kind: vt, mode: EXP_ANY_REF, .. }, true;
     }
     if ty == "v128" && val_s == "any" {
@@ -165,7 +186,10 @@ fn parse_expected_val(spec: const u8[:]) -> ExpectedVal, bool {
 }
 
 // W3C WebAssembly Core Spec Section 4.3.3 exact, canonical NaN, arithmetic NaN, and ref checks.
-fn check_val_match(actual: const gosling::Val&, exp: const ExpectedVal&) -> bool {
+fn check_val_match_atom(actual: const gosling::Val&, exp: const ExpectedVal&) -> bool {
+    if exp.mode == EXP_REF_NULL {
+        return gosling::is_ref_type(actual.kind) && (actual.bits as! u32) == (gosling::REF_NULL_BITS as! u32);
+    }
     guard actual.kind == exp.kind else { return false; }
     if exp.mode == EXP_ANY_REF { return actual.bits != gosling::REF_NULL_BITS; }
     if exp.mode == EXP_V128_ANY { return true; }
@@ -217,11 +241,23 @@ fn check_val_match(actual: const gosling::Val&, exp: const ExpectedVal&) -> bool
     }
     if exp.kind == gosling::ValType.I32 || exp.kind == gosling::ValType.F32
         || exp.kind == gosling::ValType.FuncRef || exp.kind == gosling::ValType.ExternRef
+        || exp.kind == gosling::ValType.ExnRef
     {
         return (actual.bits as! u32) == (exp.bits as! u32);
     }
     if exp.kind == gosling::ValType.V128 { return actual.bits == exp.bits && actual.bits_hi == exp.bits_hi; }
     return actual.bits == exp.bits;
+}
+
+fn check_val_match(actual: const gosling::Val&, exp: const ExpectedVal&) -> bool {
+    if exp.mode == EXP_EITHER {
+        for alt in split(exp.raw_alts, '|') {
+            let ae, ok = parse_expected_val(alt);
+            if ok && ae.mode != EXP_EITHER && check_val_match_atom(actual, ae) { return true; }
+        }
+        return false;
+    }
+    return check_val_match_atom(actual, exp);
 }
 
 fn trap_matches_text(trap: gosling::TrapCode, text: const u8[:]) -> bool {
@@ -247,6 +283,10 @@ fn trap_matches_text(trap: gosling::TrapCode, text: const u8[:]) -> bool {
     if text == "incompatible import type" { return trap == gosling::TrapCode.IncompatibleImportType; }
     if text == "data segment does not fit" { return trap == gosling::TrapCode.MemoryOutOfBounds; }
     if text == "elements segment does not fit" { return trap == gosling::TrapCode.TableOutOfBounds; }
+    if text == "uncaught exception" { return trap == gosling::TrapCode.UncaughtException; }
+    if text == "null function reference" || text == "null reference" || text == "null exception reference" {
+        return trap == gosling::TrapCode.NullReference;
+    }
     return true;
 }
 
@@ -346,6 +386,7 @@ fn results_bit_equal(a: const gosling::Val[:], b: const gosling::Val[:]) -> bool
         guard a[i].kind == b[i].kind else { return false; }
         if a[i].kind == gosling::ValType.I32 || a[i].kind == gosling::ValType.F32
             || a[i].kind == gosling::ValType.FuncRef || a[i].kind == gosling::ValType.ExternRef
+            || a[i].kind == gosling::ValType.ExnRef
         {
             guard (a[i].bits as! u32) == (b[i].bits as! u32) else { return false; }
         } else if a[i].kind == gosling::ValType.V128 {
@@ -800,6 +841,15 @@ fn run_batch(manifest_path: const u8[:], mode: u8) -> bool {
             }
             if ok_i && ok_j { print("OK\t", line_s, "\t", tag, "\n"); }
             else { print("FAIL\t", line_s, "\t", tag, "\tregister failed\n"); }
+        } else if cmd == "MODDEF" && parts.len >= 3 {
+            wasm_buf.clear();
+            guard read_file(parts[2], wasm_buf) else { print("FAIL\t", line_s, "\t", tag, "\tfailed to read wasm\n"); continue; }
+            var def_limits = limits;
+            def_limits.max_memory_pages = 0xFFFFFFFF;
+            def_limits.max_table_elements = 0xFFFFFFFF;
+            let err = gosling::parse_module(test_mod, wasm_buf[..], def_limits, true);
+            if err == gosling::WasmError.Ok { print("OK\t", line_s, "\t", tag, "\n"); }
+            else { print("FAIL\t", line_s, "\t", tag, "\tparse_module error: ", gosling::wasm_error_name(err), "\n"); }
         } else if cmd == "INV" || cmd == "MAL" || cmd == "UNINST" || cmd == "UNLINK" {
             let txt: const u8[:] = if parts.len >= 4 { parts[3] } else { "" };
             if use_linker && (cmd == "UNINST" || cmd == "UNLINK") {

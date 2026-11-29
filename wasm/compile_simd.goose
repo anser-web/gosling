@@ -169,15 +169,20 @@ fn compile_fc_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
         OP_FC_TABLE_INIT => {
             let elem_idx, ok_ei = decode_u32_leb(code, ip);
             let tbl_idx, ok_ti = decode_u32_leb(code, ip);
-            guard ok_ei && ok_ti && elem_idx < mod.elem_segments.len && elem_idx <= 0xFFFF
-                && tbl_idx < mod.tables.len && tbl_idx <= 0xFF
+            let ei_i: i64 = elem_idx;
+            let ti_i: i64 = tbl_idx;
+            guard ok_ei && ok_ti && ei_i >= 0 && ei_i < mod.elem_segments.len && elem_idx <= 0xFFFF
+                && ti_i >= 0 && ti_i < mod.tables.len && tbl_idx <= 0xFF
             else {
                 return WasmError.ValidationFailed;
             }
-            guard mod.elem_segments[elem_idx as i64].elem_type == mod.tables[tbl_idx as i64].elem_type else {
+            guard mod.elem_segments[ei_i].elem_type == mod.tables[ti_i].elem_type else {
                 return WasmError.TypeValidationFailed;
             }
-            return emit_bulk3(mod.ir, mod.const64, st, (sub_op << 24) | ((tbl_idx & 0xFF) << 16) | (elem_idx & 0xFFFF));
+            let dst_vt = if mod.tables[ti_i].limits.is_mem64 { ValType.I64 } else { ValType.I32 };
+            return emit_bulk3(
+                mod.ir, mod.const64, st, (sub_op << 24) | ((tbl_idx & 0xFF) << 16) | (elem_idx & 0xFFFF), dst_vt, ValType.I32,
+            );
         },
         OP_FC_ELEM_DROP => {
             let elem_idx, ok_ei = decode_u32_leb(code, ip);
@@ -192,7 +197,7 @@ fn compile_fc_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
             let src_t, ok_st = decode_u32_leb(code, ip);
             let dt_i: i64 = dst_t;
             let st_i: i64 = src_t;
-            guard ok_dt && ok_st && dt_i < mod.tables.len && st_i < mod.tables.len
+            guard ok_dt && ok_st && dt_i >= 0 && dt_i < mod.tables.len && st_i >= 0 && st_i < mod.tables.len
                 && dst_t <= 0xFF && src_t <= 0xFF
             else {
                 return WasmError.ValidationFailed;
@@ -200,21 +205,62 @@ fn compile_fc_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
             guard mod.tables[dt_i].elem_type == mod.tables[st_i].elem_type else {
                 return WasmError.TypeValidationFailed;
             }
-            return emit_bulk3(mod.ir, mod.const64, st, (sub_op << 24) | ((dst_t & 0xFF) << 8) | (src_t & 0xFF));
+            let dt64 = mod.tables[dt_i].limits.is_mem64;
+            let st64 = mod.tables[st_i].limits.is_mem64;
+            let dst_vt = if dt64 { ValType.I64 } else { ValType.I32 };
+            let src_vt = if st64 { ValType.I64 } else { ValType.I32 };
+            let cnt_vt = if dt64 && st64 { ValType.I64 } else { ValType.I32 };
+            let cnt_v, ok3 = pop_typed(st, cnt_vt);
+            let src_v, ok2 = pop_typed(st, src_vt);
+            let dst_v, ok1 = pop_typed(st, dst_vt);
+            guard ok1 && ok2 && ok3 else { return WasmError.TypeValidationFailed; }
+            if !cur_dead(st) {
+                let base_d = st.vstack.len;
+                let r_dst = ensure_in_reg(mod.ir, mod.const64, st, dst_v, base_d);
+                let r_src = ensure_in_reg(mod.ir, mod.const64, st, src_v, base_d + 1);
+                let r_cnt = ensure_in_reg(mod.ir, mod.const64, st, cnt_v, base_d + 2);
+                let imm = (sub_op << 24) | ((dst_t & 0xFF) << 8) | (src_t & 0xFF);
+                let _ = emit_ir(mod.ir, st, IrInstr { op: IrOp.BulkOp, r0: r_dst, r1: r_src, r2: r_cnt, imm: imm });
+            }
+            return WasmError.Ok;
         },
         OP_FC_TABLE_GROW, OP_FC_TABLE_SIZE, OP_FC_TABLE_FILL => {
             let tbl_idx, ok_ti = decode_u32_leb(code, ip);
             let ti: i64 = tbl_idx;
-            guard ok_ti && ti < mod.tables.len else { return WasmError.ValidationFailed; }
+            guard ok_ti && ti >= 0 && ti < mod.tables.len else { return WasmError.ValidationFailed; }
             let elem_vt = mod.tables[ti].elem_type;
+            let elem_rq = mod.tables[ti].ref_qual;
+            let sz_vt = if mod.tables[ti].limits.is_mem64 { ValType.I64 } else { ValType.I32 };
             if sub_op == OP_FC_TABLE_SIZE {
                 let dst = if cur_dead(st) { 0 } else { home_slot(st, st.vstack.len) };
-                return emit_push(mod.ir, st, IrInstr { op: IrOp.BulkOp, r0: dst, imm: (sub_op << 24) | tbl_idx, .. }, ValType.I32);
+                return emit_push(mod.ir, st, IrInstr { op: IrOp.BulkOp, r0: dst, imm: (sub_op << 24) | tbl_idx, .. }, sz_vt);
             }
             if sub_op == OP_FC_TABLE_GROW {
-                return emit_binary_op(mod.ir, mod.const64, st, IrOp.BulkOp, elem_vt, ValType.I32, ValType.I32, (sub_op << 24) | tbl_idx);
+                let delta_v, ok2 = pop_typed(st, sz_vt);
+                let init_v, ok1 = pop_typed_rq(mod, st, elem_vt, elem_rq);
+                guard ok1 && ok2 else { return WasmError.TypeValidationFailed; }
+                let depth = st.vstack.len;
+                let r_init = ensure_in_reg(mod.ir, mod.const64, st, init_v, depth);
+                let r_delta = ensure_in_reg(mod.ir, mod.const64, st, delta_v, depth + 1);
+                let dst = if cur_dead(st) { 0 } else { home_slot(st, depth) };
+                return emit_push(
+                    mod.ir, st, IrInstr { op: IrOp.BulkOp, r0: dst, r1: r_init, r2: r_delta, imm: (sub_op << 24) | tbl_idx }, sz_vt,
+                );
             }
-            return emit_bulk3(mod.ir, mod.const64, st, (sub_op << 24) | tbl_idx, ValType.I32, elem_vt);
+            let cnt_v, ok3 = pop_typed(st, sz_vt);
+            let val_v, ok2 = pop_typed_rq(mod, st, elem_vt, elem_rq);
+            let dst_v, ok1 = pop_typed(st, sz_vt);
+            guard ok1 && ok2 && ok3 else { return WasmError.TypeValidationFailed; }
+            if !cur_dead(st) {
+                let base_d = st.vstack.len;
+                let r_dst = ensure_in_reg(mod.ir, mod.const64, st, dst_v, base_d);
+                let r_val = ensure_in_reg(mod.ir, mod.const64, st, val_v, base_d + 1);
+                let r_cnt = ensure_in_reg(mod.ir, mod.const64, st, cnt_v, base_d + 2);
+                let _ = emit_ir(
+                    mod.ir, st, IrInstr { op: IrOp.BulkOp, r0: r_dst, r1: r_val, r2: r_cnt, imm: (sub_op << 24) | tbl_idx },
+                );
+            }
+            return WasmError.Ok;
         },
         _ => { return WasmError.ValidationFailed; },
     }

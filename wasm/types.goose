@@ -10,6 +10,13 @@ import binary;
 
 const REF_NULL_BITS: u64 = 0xFFFFFFFF;
 
+// Packed Wasm 3.0 reference-type qualifier (parallel to `ValType`; 0 = abstract nullable default).
+//   bit 31: non-nullable (`(ref ht)`)
+//   bit 30: concrete type index in bits 0..29 (`(ref [null] $t)`)
+const REFQ_NON_NULL: u32 = 0x80000000;
+const REFQ_CONCRETE: u32 = 0x40000000;
+const REFQ_IDX_MASK: u32 = 0x3FFFFFFF;
+
 enum ValType {
     I32,
     I64,
@@ -77,24 +84,32 @@ struct MemoryType {
 
 struct TableType {
     elem_type: ValType = ValType.FuncRef,
+    ref_qual:  u32     = 0,
     limits:    Limits  = Limits { .. },
 }
 
 struct GlobalType {
     val_type: ValType = ValType.I32,
+    ref_qual: u32     = 0,
     is_mut:   bool    = false,
 }
 
-// Compact function signature referencing spans inside `Module.type_vals`.
+// Compact function signature referencing spans inside `Module.type_vals` / `Module.type_quals`.
 struct FuncType {
     param_start:  u32 = 0,
     param_len:    u16 = 0,
     result_start: u32 = 0,
     result_len:   u16 = 0,
+    rec_size:     u16 = 1,
+    rec_pos:      u16 = 0,
 }
 
 checkfree fn func_type_equals(type_vals: const ValType[:], a: const FuncType&, b: const FuncType&) -> bool {
-    guard a.param_len == b.param_len && a.result_len == b.result_len else { return false; }
+    guard a.param_len == b.param_len && a.result_len == b.result_len
+        && a.rec_size == b.rec_size && a.rec_pos == b.rec_pos
+    else {
+        return false;
+    }
     let ap_s:  i64 = a.param_start;
     let bp_s:  i64 = b.param_start;
     let p_len: i64 = a.param_len;
@@ -112,6 +127,32 @@ checkfree fn func_type_equals(type_vals: const ValType[:], a: const FuncType&, b
     guard ar_s >= 0 && ar_s <= ar_e && ar_e <= type_vals.len else { return false; }
     guard br_s >= 0 && br_s <= br_e && br_e <= type_vals.len else { return false; }
     return type_vals[ar_s..ar_e] == type_vals[br_s..br_e];
+}
+
+checkfree fn func_type_equals_full(
+    type_vals:  const ValType[:],
+    type_quals: const u32[:],
+    a:          const FuncType&,
+    b:          const FuncType&,
+) -> bool {
+    guard func_type_equals(type_vals, a, b) else { return false; }
+    let ap_s:  i64 = a.param_start;
+    let bp_s:  i64 = b.param_start;
+    let p_len: i64 = a.param_len;
+    let ap_e = ap_s + p_len;
+    let bp_e = bp_s + p_len;
+    guard ap_s >= 0 && ap_s <= ap_e && ap_e <= type_quals.len else { return false; }
+    guard bp_s >= 0 && bp_s <= bp_e && bp_e <= type_quals.len else { return false; }
+    guard type_quals[ap_s..ap_e] == type_quals[bp_s..bp_e] else { return false; }
+
+    let ar_s:  i64 = a.result_start;
+    let br_s:  i64 = b.result_start;
+    let r_len: i64 = a.result_len;
+    let ar_e = ar_s + r_len;
+    let br_e = br_s + r_len;
+    guard ar_s >= 0 && ar_s <= ar_e && ar_e <= type_quals.len else { return false; }
+    guard br_s >= 0 && br_s <= br_e && br_e <= type_quals.len else { return false; }
+    return type_quals[ar_s..ar_e] == type_quals[br_s..br_e];
 }
 
 // Bounded runtime value representation.

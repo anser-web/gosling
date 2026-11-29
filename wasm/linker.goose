@@ -63,9 +63,15 @@ fn linker_push_const64(linker: Linker&, mod: Module&, val: u64) -> u32 {
 
 fn linker_add_type(mod: Module&, params: const ValType[:], results: const ValType[:]) -> u32 {
     let ps = mod.type_vals.len as! u32;
-    for vt in params { mod.type_vals.push(vt); }
+    for vt in params {
+        mod.type_vals.push(vt);
+        mod.type_quals.push(0);
+    }
     let rs = mod.type_vals.len as! u32;
-    for vt in results { mod.type_vals.push(vt); }
+    for vt in results {
+        mod.type_vals.push(vt);
+        mod.type_quals.push(0);
+    }
     let ti = mod.types.len as! u32;
     mod.types.push(FuncType {
         param_start:  ps,
@@ -151,12 +157,17 @@ fn linker_register_host_table(
 ) -> u32, bool {
     let idx = mod.tables.len as! u32;
     guard idx < 256 else { return 0, false; }
+    var lim = limits;
+    if !lim.is_mem64 {
+        if lim.min64 == 0 && lim.min > 0 { lim.min64 = lim.min; }
+        if lim.max64 == 0 && lim.max > 0 { lim.max64 = lim.max; }
+    }
     guard inst_init_table(
-        inst, idx, elem_type, limits.min, limits.max, limits.has_max, linker.limits.max_table_elements,
+        inst, idx, elem_type, lim.min, lim.max, lim.has_max, linker.limits.max_table_elements,
     ) else {
         return 0, false;
     }
-    mod.tables.push(TableType { elem_type: elem_type, limits: limits });
+    mod.tables.push(TableType { elem_type: elem_type, limits: lim });
     guard linker_push_reg_export(linker, mod_name, field_name, ExternalKind.Table, idx) else { return 0, false; }
     return idx, true;
 }
@@ -283,30 +294,93 @@ fn linker_init(
     }
 }
 
-checkfree fn cross_func_type_equals(
-    a_vals: const ValType[:],
-    a:      const FuncType&,
-    b_vals: const ValType[:],
-    b:      const FuncType&,
+checkfree fn cross_qual_equals(
+    a_vals:  const ValType[:],
+    a_types: const FuncType[:],
+    a_rq:    u32,
+    b_vals:  const ValType[:],
+    b_types: const FuncType[:],
+    b_rq:    u32,
 ) -> bool {
-    guard a.param_len == b.param_len && a.result_len == b.result_len else { return false; }
+    guard (a_rq & REFQ_NON_NULL) == (b_rq & REFQ_NON_NULL)
+        && (a_rq & REFQ_CONCRETE) == (b_rq & REFQ_CONCRETE)
+    else {
+        return false;
+    }
+    if (a_rq & REFQ_CONCRETE) == 0 { return true; }
+    let ai: i64 = a_rq & REFQ_IDX_MASK;
+    let bi: i64 = b_rq & REFQ_IDX_MASK;
+    guard ai >= 0 && ai < a_types.len && bi >= 0 && bi < b_types.len else { return false; }
+    let at = a_types[ai];
+    let bt = b_types[bi];
+    guard at.param_len == bt.param_len && at.result_len == bt.result_len
+        && at.rec_size == bt.rec_size && at.rec_pos == bt.rec_pos
+    else {
+        return false;
+    }
+    let ap_s: i64 = at.param_start;
+    let bp_s: i64 = bt.param_start;
+    let ap_e = ap_s + at.param_len;
+    let bp_e = bp_s + bt.param_len;
+    guard ap_s >= 0 && ap_s <= ap_e && ap_e <= a_vals.len && bp_s >= 0 && bp_s <= bp_e && bp_e <= b_vals.len else {
+        return false;
+    }
+    guard a_vals[ap_s..ap_e] == b_vals[bp_s..bp_e] else { return false; }
+    let ar_s: i64 = at.result_start;
+    let br_s: i64 = bt.result_start;
+    let ar_e = ar_s + at.result_len;
+    let br_e = br_s + bt.result_len;
+    guard ar_s >= 0 && ar_s <= ar_e && ar_e <= a_vals.len && br_s >= 0 && br_s <= br_e && br_e <= b_vals.len else {
+        return false;
+    }
+    return a_vals[ar_s..ar_e] == b_vals[br_s..br_e];
+}
+
+checkfree fn cross_func_type_equals(
+    a_vals:  const ValType[:],
+    a_quals: const u32[:],
+    a_types: const FuncType[:],
+    a:       const FuncType&,
+    b_vals:  const ValType[:],
+    b_quals: const u32[:],
+    b_types: const FuncType[:],
+    b:       const FuncType&,
+) -> bool {
+    guard a.param_len == b.param_len && a.result_len == b.result_len
+        && a.rec_size == b.rec_size && a.rec_pos == b.rec_pos
+    else {
+        return false;
+    }
     let ap_s:  i64 = a.param_start;
     let bp_s:  i64 = b.param_start;
     let p_len: i64 = a.param_len;
     let ap_e = ap_s + p_len;
     let bp_e = bp_s + p_len;
-    guard ap_s >= 0 && ap_s <= ap_e && ap_e <= a_vals.len else { return false; }
-    guard bp_s >= 0 && bp_s <= bp_e && bp_e <= b_vals.len else { return false; }
+    guard ap_s >= 0 && ap_s <= ap_e && ap_e <= a_vals.len && ap_e <= a_quals.len else { return false; }
+    guard bp_s >= 0 && bp_s <= bp_e && bp_e <= b_vals.len && bp_e <= b_quals.len else { return false; }
     guard a_vals[ap_s..ap_e] == b_vals[bp_s..bp_e] else { return false; }
+    let aq_p = a_quals[ap_s..ap_e];
+    let bq_p = b_quals[bp_s..bp_e];
+    guard aq_p.len == p_len && bq_p.len == p_len else { return false; }
+    for k in p_len {
+        guard cross_qual_equals(a_vals, a_types, aq_p[k], b_vals, b_types, bq_p[k]) else { return false; }
+    }
 
     let ar_s:  i64 = a.result_start;
     let br_s:  i64 = b.result_start;
     let r_len: i64 = a.result_len;
     let ar_e = ar_s + r_len;
     let br_e = br_s + r_len;
-    guard ar_s >= 0 && ar_s <= ar_e && ar_e <= a_vals.len else { return false; }
-    guard br_s >= 0 && br_s <= br_e && br_e <= b_vals.len else { return false; }
-    return a_vals[ar_s..ar_e] == b_vals[br_s..br_e];
+    guard ar_s >= 0 && ar_s <= ar_e && ar_e <= a_vals.len && ar_e <= a_quals.len else { return false; }
+    guard br_s >= 0 && br_s <= br_e && br_e <= b_vals.len && br_e <= b_quals.len else { return false; }
+    guard a_vals[ar_s..ar_e] == b_vals[br_s..br_e] else { return false; }
+    let aq_r = a_quals[ar_s..ar_e];
+    let bq_r = b_quals[br_s..br_e];
+    guard aq_r.len == r_len && bq_r.len == r_len else { return false; }
+    for k in r_len {
+        guard cross_qual_equals(a_vals, a_types, aq_r[k], b_vals, b_types, bq_r[k]) else { return false; }
+    }
+    return true;
 }
 
 fn linker_lookup_reg(linker: const Linker&, mod_name: const u8[:], field_name: const u8[:]) -> LinkedExport, bool {
@@ -401,7 +475,8 @@ fn linker_resolve_imports(
                     return TrapCode.IncompatibleImportType;
                 }
                 guard cross_func_type_equals(
-                    src.type_vals[..], src.types[src_ti], mod.type_vals[..], mod.types[exp_ti],
+                    src.type_vals[..], src.type_quals[..], src.types[..], src.types[src_ti],
+                    mod.type_vals[..], mod.type_quals[..], mod.types[..], mod.types[exp_ti],
                 ) else {
                     return TrapCode.IncompatibleImportType;
                 }
@@ -411,11 +486,19 @@ fn linker_resolve_imports(
                 let ti: i64 = found.store_index;
                 guard ti >= 0 && ti < mod.tables.len else { return TrapCode.IncompatibleImportType; }
                 let exp_tt = mod.tables[ti];
-                guard exp_tt.elem_type == imp.elem_type else { return TrapCode.IncompatibleImportType; }
-                let cur_sz = inst_table_size(inst, found.store_index);
-                guard cur_sz >= imp.limits.min else { return TrapCode.IncompatibleImportType; }
+                guard exp_tt.elem_type == imp.elem_type && exp_tt.limits.is_mem64 == imp.limits.is_mem64 else {
+                    return TrapCode.IncompatibleImportType;
+                }
+                guard cross_qual_equals(
+                    src.type_vals[..], src.types[..], imp.ref_qual,
+                    mod.type_vals[..], mod.types[..], exp_tt.ref_qual,
+                ) else {
+                    return TrapCode.IncompatibleImportType;
+                }
+                let cur_sz: u64 = inst_table_size(inst, found.store_index);
+                guard cur_sz >= imp.limits.min64 else { return TrapCode.IncompatibleImportType; }
                 if imp.limits.has_max {
-                    guard exp_tt.limits.has_max && exp_tt.limits.max <= imp.limits.max else {
+                    guard exp_tt.limits.has_max && exp_tt.limits.max64 <= imp.limits.max64 else {
                         return TrapCode.IncompatibleImportType;
                     }
                 }
@@ -442,6 +525,32 @@ fn linker_resolve_imports(
                 guard exp_gt.val_type == imp.global_type.val_type && exp_gt.is_mut == imp.global_type.is_mut else {
                     return TrapCode.IncompatibleImportType;
                 }
+                if is_ref_type(exp_gt.val_type) {
+                    if exp_gt.is_mut {
+                        guard cross_qual_equals(
+                            src.type_vals[..], src.types[..], imp.global_type.ref_qual,
+                            mod.type_vals[..], mod.types[..], exp_gt.ref_qual,
+                        ) else {
+                            return TrapCode.IncompatibleImportType;
+                        }
+                    } else {
+                        let ir = imp.global_type.ref_qual;
+                        let er = exp_gt.ref_qual;
+                        if (ir & REFQ_NON_NULL) != 0 && (er & REFQ_NON_NULL) == 0 {
+                            return TrapCode.IncompatibleImportType;
+                        }
+                        if (ir & REFQ_CONCRETE) != 0 {
+                            guard (er & REFQ_CONCRETE) != 0
+                                && cross_qual_equals(
+                                    src.type_vals[..], src.types[..], ir & (~REFQ_NON_NULL),
+                                    mod.type_vals[..], mod.types[..], er & (~REFQ_NON_NULL),
+                                )
+                            else {
+                                return TrapCode.IncompatibleImportType;
+                            }
+                        }
+                    }
+                }
                 global_map.push(found.store_index);
             },
             Tag => {
@@ -453,7 +562,8 @@ fn linker_resolve_imports(
                     return TrapCode.IncompatibleImportType;
                 }
                 guard cross_func_type_equals(
-                    src.type_vals[..], src.types[src_ti], mod.type_vals[..], mod.types[exp_ti],
+                    src.type_vals[..], src.type_quals[..], src.types[..], src.types[src_ti],
+                    mod.type_vals[..], mod.type_quals[..], mod.types[..], mod.types[exp_ti],
                 ) else {
                     return TrapCode.IncompatibleImportType;
                 }
@@ -767,29 +877,54 @@ fn linker_instantiate(
         }
     }
     for ti in (src.import_table_cnt as i64)..src.tables.len {
-        guard src.tables[ti].limits.min <= linker.limits.max_table_elements else {
+        guard src.tables[ti].limits.min64 <= linker.limits.max_table_elements else {
             return -1, TrapCode.TableOutOfBounds;
         }
     }
 
     // 2. Append types, defined memories, defined tables, and function index mappings.
+    let type_base = mod.types.len as! u32;
     for &ft in src.types {
         let ps = mod.type_vals.len as! u32;
         let s_ps: i64 = ft.param_start;
         let s_pe = s_ps + ft.param_len;
-        guard s_ps >= 0 && s_ps <= s_pe && s_pe <= src.type_vals.len else { return -1, TrapCode.InvalidTypeIndex; }
-        for vt in src.type_vals[s_ps..s_pe] { mod.type_vals.push(vt); }
+        guard s_ps >= 0 && s_ps <= s_pe && s_pe <= src.type_vals.len && s_pe <= src.type_quals.len else {
+            return -1, TrapCode.InvalidTypeIndex;
+        }
+        for k in s_ps..s_pe {
+            mod.type_vals.push(src.type_vals[k]);
+            let rq = src.type_quals[k];
+            let mrq = if (rq & REFQ_CONCRETE) != 0 {
+                (rq & (~REFQ_IDX_MASK)) | (((rq & REFQ_IDX_MASK) + type_base) & REFQ_IDX_MASK)
+            } else {
+                rq
+            };
+            mod.type_quals.push(mrq);
+        }
         let rs = mod.type_vals.len as! u32;
         let s_rs: i64 = ft.result_start;
         let s_re = s_rs + ft.result_len;
-        guard s_rs >= 0 && s_rs <= s_re && s_re <= src.type_vals.len else { return -1, TrapCode.InvalidTypeIndex; }
-        for vt in src.type_vals[s_rs..s_re] { mod.type_vals.push(vt); }
+        guard s_rs >= 0 && s_rs <= s_re && s_re <= src.type_vals.len && s_re <= src.type_quals.len else {
+            return -1, TrapCode.InvalidTypeIndex;
+        }
+        for k in s_rs..s_re {
+            mod.type_vals.push(src.type_vals[k]);
+            let rq = src.type_quals[k];
+            let mrq = if (rq & REFQ_CONCRETE) != 0 {
+                (rq & (~REFQ_IDX_MASK)) | (((rq & REFQ_IDX_MASK) + type_base) & REFQ_IDX_MASK)
+            } else {
+                rq
+            };
+            mod.type_quals.push(mrq);
+        }
         type_map.push(mod.types.len as! u32);
         mod.types.push(FuncType {
             param_start:  ps,
             param_len:    ft.param_len,
             result_start: rs,
             result_len:   ft.result_len,
+            rec_size:     ft.rec_size,
+            rec_pos:      ft.rec_pos,
         });
     }
 
@@ -987,7 +1122,7 @@ fn linker_instantiate(
     guard eb_i >= 0 && eb_i <= mod.elem_segments.len else { return -1, TrapCode.TableOutOfBounds; }
     for &seg in mod.elem_segments[eb_i..] {
         if seg.is_passive || seg.is_declarative { continue; }
-        let off = if seg.expr_len > 0 {
+        let off64: u64 = if seg.expr_len > 0 {
             let es: i64 = seg.expr_off;
             let ee = es + seg.expr_len;
             guard es >= 0 && es <= ee && ee <= mod.raw_wasm.len else { return -1, TrapCode.InvalidCodeBody; }
@@ -995,18 +1130,22 @@ fn linker_instantiate(
                 mod.raw_wasm[es..ee], inst.globals[..], inst.globals_hi[..], global_map[..],
             );
             guard ok_e else { return -1, TrapCode.InvalidCodeBody; }
-            lo_e as! u32
+            lo_e
         } else if seg.offset_global_idx >= 0 {
             let gi: i64 = seg.offset_global_idx;
             guard gi >= 0 && gi < inst.globals.len else { return -1, TrapCode.InvalidGlobalIndex; }
-            inst.globals[gi] as! u32
+            inst.globals[gi]
         } else {
-            seg.offset
+            seg.offset64
         };
+        let seg_ti: i64 = seg.table_idx;
+        let is_t64 = seg_ti >= 0 && seg_ti < mod.tables.len && mod.tables[seg_ti].limits.is_mem64;
+        let eff_off: u64 = if is_t64 { off64 } else { off64 as! u32 };
+        guard eff_off <= 0xFFFFFFFF else { return -1, TrapCode.TableOutOfBounds; }
         let s0: i64 = seg.elem_start;
         let s1 = s0 + seg.elem_len;
         guard s0 >= 0 && s0 <= s1 && s1 <= mod.elem_funcs.len else { return -1, TrapCode.TableOutOfBounds; }
-        let tr_e = inst_table_init(inst, seg.table_idx, off, mod.elem_funcs[s0..s1]);
+        let tr_e = inst_table_init(inst, seg.table_idx, eff_off as! u32, mod.elem_funcs[s0..s1]);
         guard tr_e == TrapCode.None else { return -1, tr_e; }
     }
 

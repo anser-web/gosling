@@ -864,12 +864,99 @@ fn test_typed_func_refs() {
     print("typed_funcref_ok:", r_ts[0].bits as! u32, " ", r_ok[0].bits as! u32, " ", r_b0[0].bits as! u32, " ", r_b1[0].bits as! u32, "\n");
 }
 
+// 6. Table64 (64-bit table indexing, table.size/grow/get/set/call_indirect) + strict RefQual/local_init/rec validation.
+fn test_table64_and_strict_refs() {
+    var wasm: u8[>..] = [];
+    push_hdr(wasm);
+    // Type 0: (i32) -> (i32); Type 1: () -> (i64); Type 2: (i64) -> (i32)
+    var s_type: u8[>..] = [
+        3,
+        0x60, 1, 0x7F, 1, 0x7F,
+        0x60, 0, 1, 0x7E,
+        0x60, 1, 0x7E, 1, 0x7F,
+    ];
+    push_sec(wasm, 1, s_type[..]);
+    // Funcs: 0=add7(t0), 1=ops(t1), 2=oob(t2)
+    var s_fn: u8[>..] = [3, 0, 1, 2];
+    push_sec(wasm, 3, s_fn[..]);
+    // Table 0: funcref, i64 limits min=2, max=4 (flag 0x05)
+    var s_tbl: u8[>..] = [1, 0x70, 0x05, 2, 4];
+    push_sec(wasm, 4, s_tbl[..]);
+    var s_exp: u8[>..] = [];
+    s_exp.push(2);
+    push_str(s_exp, "ops"); s_exp.push(0x00); s_exp.push(1);
+    push_str(s_exp, "oob"); s_exp.push(0x00); s_exp.push(2);
+    push_sec(wasm, 7, s_exp[..]);
+    // Active elem on table 0 at i64.const 1: [func 0]
+    var s_elem: u8[>..] = [1, 0x00, 0x42, 1, 0x0B, 1, 0];
+    push_sec(wasm, 9, s_elem[..]);
+    var s_code: u8[>..] = [3];
+    let no_loc: u8[1] = [0];
+    // Func 0: x + 7
+    var b0: u8[>..] = [0x20, 0, 0x41, 7, 0x6A, 0x0B];
+    push_body(s_code, no_loc[..], b0[..]);
+    // Func 1 ("ops"):
+    //   table.grow(ref.func 0, 2) -> prev=2; table.size -> 4; table.grow(ref.null func, 1) -> -1;
+    //   call_indirect type=0 tbl=0 (arg=35, idx=i64.const 3) -> 42;
+    //   return prev(2) + size(4) + (grow_fail == -1 ? 1 : 0) + 42 = 49
+    var b1: u8[>..] = [
+        0xD2, 0, 0x42, 2, 0xFC, 15, 0,              // table.grow(ref.func 0, 2) -> 2
+        0xFC, 16, 0, 0x7C,                           // + table.size(0) [=4]
+        0xD0, 0x70, 0x42, 1, 0xFC, 15, 0,            // table.grow(null, 1) -> -1
+        0x42, 0x7F, 0x51, 0xAD, 0x7C,                // + (== -1) [=1]
+        0x41, 35, 0x42, 3, 0x11, 0, 0, 0xAD, 0x7C,   // + call_indirect(35, 3) [=42]
+        0x0B,
+    ];
+    push_body(s_code, no_loc[..], b1[..]);
+    // Func 2 ("oob"): call_indirect type=0 tbl=0 (arg=1, idx=local.get 0)
+    var b2: u8[>..] = [0x41, 1, 0x20, 0, 0x11, 0, 0, 0x0B];
+    push_body(s_code, no_loc[..], b2[..]);
+    push_sec(wasm, 10, s_code[..]);
+
+    var mod = gosling::Module { .. };
+    assert(gosling::parse_module(mod, wasm[..]) == gosling::WasmError.Ok);
+    var jit = gosling::JitModule { .. };
+    defer gosling::jit_free(jit);
+    assert(gosling::jit_compile_module(jit, mod));
+    var inst_i = gosling::Instance { .. };
+    var inst_j = gosling::Instance { .. };
+    assert(gosling::instantiate(inst_i, mod) == gosling::TrapCode.None);
+    assert(gosling::instantiate(inst_j, mod) == gosling::TrapCode.None);
+
+    let no_args: gosling::Val[..1] = [];
+    let res, tr = run_both_val(mod, jit, "ops", no_args[..], inst_i, inst_j);
+    assert(tr == gosling::TrapCode.None && res.len == 1 && res[0].bits == 49);
+
+    // 64-bit index > 0xFFFFFFFF must trap TableOutOfBounds (not truncate to 1!).
+    let hi_idx: gosling::Val[1] = [gosling::val_u64(0x100000001)];
+    let _, tr_oob = run_both_val(mod, jit, "oob", hi_idx[..], inst_i, inst_j);
+    assert(tr_oob == gosling::TrapCode.TableOutOfBounds);
+
+    // Negative static check: reading uninitialized non-nullable local `(local (ref 0))` must fail validation!
+    var bad_init: u8[>..] = [];
+    push_hdr(bad_init);
+    var bt: u8[>..] = [1, 0x60, 0, 0];
+    push_sec(bad_init, 1, bt[..]);
+    var bf: u8[>..] = [1, 0];
+    push_sec(bad_init, 3, bf[..]);
+    var bc: u8[>..] = [1];
+    let bad_loc:  u8[4] = [1, 1, 0x64, 0]; // 1 local of (ref 0) [non-nullable!]
+    let bad_body: u8[4] = [0x20, 0, 0x1A, 0x0B]; // local.get 0; drop; end
+    push_body(bc, bad_loc[..], bad_body[..]);
+    push_sec(bad_init, 10, bc[..]);
+    var bad_mod = gosling::Module { .. };
+    assert(gosling::parse_module(bad_mod, bad_init[..]) == gosling::WasmError.TypeValidationFailed);
+
+    print("table64_strict_ok:", res[0].bits, "\n");
+}
+
 fn main() {
     test_extended_const_expr();
     test_relaxed_simd();
     test_memory64();
     test_exception_handling();
     test_typed_func_refs();
+    test_table64_and_strict_refs();
 }
 
 // CHECK: ext_const_ok:1300 188
@@ -877,3 +964,4 @@ fn main() {
 // CHECK: memory64_ok:116
 // CHECK: exn_ok:53 142 778
 // CHECK: typed_funcref_ok:12502500 42 111 21
+// CHECK: table64_strict_ok:49
