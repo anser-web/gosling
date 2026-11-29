@@ -58,6 +58,7 @@ struct SandboxLimits {
     max_imports:          u32  = 512,
     max_exports:          u32  = 4096,
     max_globals:          u32  = 4096,
+    max_tags:             u32  = 4096,
     max_data_segments:    u32  = 4096,
     max_elem_segments:    u32  = 1024,
     max_locals_per_fn:    u32  = 4096,
@@ -292,7 +293,7 @@ checkfree fn type_is_subtype_cross(
     same_mod: bool,
 ) -> bool {
     var cur = ai;
-    for _ in 32 {
+    for _ in 64 {
         guard cur >= 0 && cur < a_types.len else { return false; }
         if types_iso_equal(a_types, a_vals, a_quals, cur, b_types, b_vals, b_quals, bi, same_mod, 0) {
             return true;

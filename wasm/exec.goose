@@ -190,6 +190,19 @@ fn enter_cold_callee(
     return TrapCode.None;
 }
 
+checkfree fn import_host_slots(mod: const Module&, imp_idx: u32) -> i64 {
+    let ii: i64 = imp_idx;
+    if ii >= 0 && ii < mod.import_funcs.len {
+        let ti: i64 = mod.import_funcs[ii].type_idx;
+        if ti >= 0 && ti < mod.types.len {
+            let p_len: i64 = mod.types[ti].param_len;
+            let r_len: i64 = mod.types[ti].result_len;
+            return max(max(p_len, r_len), 16);
+        }
+    }
+    return 16;
+}
+
 // Handles cold `CallIndirect` (`is_tail == false`) and `ReturnCallIndirect` (`is_tail == true`).
 fn exec_cold_call_indirect(
     inst:    Instance&,
@@ -241,12 +254,14 @@ fn exec_cold_call_indirect(
         return enter_tail_callee(inst, mod, exec, abs_fp, target_func, ins.r0);
     }
     if target_func < mod.import_func_count {
+        let a_base = abs_fp + ins.r0;
+        exec.reentrant_floor = a_base + import_host_slots(mod, target_func);
         inst.fuel_remaining = exec.fuel;
         exec.last_inst_fuel = exec.fuel;
         return true, StepEvent {
             kind:       StepKind.HostCall,
             import_idx: target_func,
-            args_base:  abs_fp + ins.r0,
+            args_base:  a_base,
             ..
         };
     }
@@ -303,12 +318,14 @@ fn exec_cold_call_ref(
         return enter_tail_callee(inst, mod, exec, abs_fp, target_func, ins.r0);
     }
     if target_func < mod.import_func_count {
+        let a_base = abs_fp + ins.r0;
+        exec.reentrant_floor = a_base + import_host_slots(mod, target_func);
         inst.fuel_remaining = exec.fuel;
         exec.last_inst_fuel = exec.fuel;
         return true, StepEvent {
             kind:       StepKind.HostCall,
             import_idx: target_func,
-            args_base:  abs_fp + ins.r0,
+            args_base:  a_base,
             ..
         };
     }
@@ -487,13 +504,20 @@ fn step_exec(
             }
         }
     }
-    if exec.fuel_on && inst.fuel_remaining != exec.last_inst_fuel {
-        exec.fuel = inst.fuel_remaining;
-        exec.last_inst_fuel = exec.fuel;
+    exec.reentrant_floor = 0;
+    if inst.fuel_enabled {
+        if !exec.fuel_on || inst.fuel_remaining != exec.last_inst_fuel {
+            exec.fuel_on = true;
+            exec.fuel = inst.fuel_remaining;
+            exec.last_inst_fuel = exec.fuel;
+        }
+    } else {
+        exec.fuel_on = false;
     }
     if exec.pending_import {
         exec.pending_import = false;
         exec.active = false;
+        exec.reentrant_floor = exec.base_fp + import_host_slots(mod, exec.pending_imp_idx);
         inst.fuel_remaining = exec.fuel;
         exec.last_inst_fuel = exec.fuel;
         return StepEvent {
@@ -601,12 +625,14 @@ fn step_exec(
                     exec.last_inst_fuel = exec.fuel;
                     return StepEvent { kind: StepKind.OutOfFuel, trap: TrapCode.OutOfFuel, .. };
                 }
+                let a_base = abs_fp + ins.r0;
+                exec.reentrant_floor = a_base + import_host_slots(mod, ins.imm);
                 inst.fuel_remaining = exec.fuel;
                 exec.last_inst_fuel = exec.fuel;
                 return StepEvent {
                     kind:       StepKind.HostCall,
                     import_idx: ins.imm,
-                    args_base:  abs_fp + ins.r0,
+                    args_base:  a_base,
                     ..
                 };
             },
@@ -862,7 +888,12 @@ fn copy_v128_regs(inst: Instance&, dst_base: i64, src_base: i64, cnt: i64) -> bo
 // Advances a Sans-IO execution cursor using the register-IR interpreter backend.
 inline fn step(inst: Instance&, mod: const Module&, exec: ExecState&) -> StepEvent {
     let empty_pc: u32[..1] = [];
-    return step_exec(inst, mod, exec, 0, empty_pc[..]);
+    let ev = step_exec(inst, mod, exec, 0, empty_pc[..]);
+    if ev.kind == StepKind.Trap {
+        inst.fuel_remaining = exec.fuel;
+        exec.last_inst_fuel = exec.fuel;
+    }
+    return ev;
 }
 
 // Default WASI Preview 1 driver built purely on top of Sans-IO `begin_call` / `step`.

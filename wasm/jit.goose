@@ -411,7 +411,12 @@ inline fn jit_step(inst: Instance&, mod: const Module&, jit: const JitModule&, e
     if !jit.ready || jit.code_base == 0 {
         return step(inst, mod, exec);
     }
-    return step_exec(inst, mod, exec, jit.code_base, jit.pc_offsets[..]);
+    let ev = step_exec(inst, mod, exec, jit.code_base, jit.pc_offsets[..]);
+    if ev.kind == StepKind.Trap {
+        inst.fuel_remaining = exec.fuel;
+        exec.last_inst_fuel = exec.fuel;
+    }
+    return ev;
 }
 
 // Calls an exported function using the compiled x86-64 JIT backend and default WASI host loop.

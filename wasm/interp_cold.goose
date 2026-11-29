@@ -35,10 +35,19 @@ checkfree fn check_import_sig(
     let pe = ps + p_len;
     let rs: i64 = ft.result_start;
     let re = rs + r_len;
-    guard ps >= 0 && ps <= pe && pe <= mod.type_vals.len && rs >= 0 && rs <= re && re <= mod.type_vals.len else {
+    guard ps >= 0 && ps <= pe && pe <= mod.type_vals.len && pe <= mod.type_quals.len
+        && rs >= 0 && rs <= re && re <= mod.type_vals.len && re <= mod.type_quals.len
+    else {
         return false;
     }
-    return mod.type_vals[ps..pe] == exp_params && mod.type_vals[rs..re] == exp_results;
+    guard mod.type_vals[ps..pe] == exp_params && mod.type_vals[rs..re] == exp_results else { return false; }
+    for q in mod.type_quals[ps..pe] {
+        if q != 0 { return false; }
+    }
+    for q in mod.type_quals[rs..re] {
+        if q != 0 { return false; }
+    }
+    return true;
 }
 
 // Validates that `wasi_snapshot_preview1.<name>` matches the exact WASI Preview 1 ABI signature.
@@ -613,6 +622,7 @@ fn enter_tail_callee(
         let need_slots = max(max(p_cnt, r_cnt), 6);
 
         var target_base: i64 = exec.base_fp;
+        var floor:       i64 = target_base + need_slots;
         exec.host_ret_cnt = 0;
         if exec.csp <= 0 {
             exec.active = false;
@@ -634,9 +644,11 @@ fn enter_tail_callee(
             } else {
                 target_base = prev_abs_fp + ret_slot_i;
             }
+            floor = max(target_base + need_slots, prev_abs_fp + caller_slots);
             exec.fp = cf.prev_fp;
             exec.pc = cf.return_pc;
         }
+        exec.reentrant_floor = floor;
         let tr_c = ensure_reg_capacity(inst, mod, target_base + need_slots, target_base);
         guard tr_c == TrapCode.None else { return true, fail_exec(exec, tr_c); }
         let src = abs_fp + cb_i;

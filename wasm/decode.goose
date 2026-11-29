@@ -141,6 +141,7 @@ fn parse_tag_entry(mod: Module&, data: const u8[:], cursor: i64&, is_import: boo
     guard ti >= 0 && ti < mod.types.len && mod.types[ti].result_len == 0 else {
         return 0, WasmError.TypeValidationFailed;
     }
+    guard mod.tags.len < mod.limits.max_tags else { return 0, WasmError.TooManyTypes; }
     mod.tags.push(TagItem { type_idx: type_idx, is_import: is_import });
     return type_idx, WasmError.Ok;
 }
@@ -227,6 +228,14 @@ fn parse_func_subtype(
             let sup_i: i64 = sup_u;
             guard ok_sup && sup_i >= 0 && sup_i < mod.types.len && !mod.types[sup_i].is_final else {
                 return WasmError.TypeValidationFailed;
+            }
+            // Enforce W3C Wasm 3.0 maximum subtype hierarchy depth (<= 63).
+            var depth: i64 = 1;
+            var walk = mod.types[sup_i].super_idx as i64;
+            while walk >= 0 {
+                depth += 1;
+                guard depth <= 63 && walk < mod.types.len else { return WasmError.TypeValidationFailed; }
+                walk = mod.types[walk].super_idx;
             }
             super_idx = sup_u as! i32;
         }
@@ -424,6 +433,7 @@ fn parse_tag_section(mod: Module&, data: const u8[:]) -> WasmError {
     var cursor: i64 = 0;
     let count, ok_cnt = decode_u32_leb(data, cursor);
     guard ok_cnt else { return WasmError.InvalidLeb128; }
+    guard count <= mod.limits.max_tags else { return WasmError.TooManyTypes; }
     for _ in count as i64 {
         let _, err = parse_tag_entry(mod, data, cursor, false);
         guard err == WasmError.Ok else { return err; }

@@ -653,7 +653,11 @@ fn compile_try_table(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) 
             let v = st.vstack[vj];
             let pvt = ctrl_param_vt(mod, next_ctrl, j);
             let prq = ctrl_param_rq(mod, next_ctrl, j);
-            if !v.poly && !ref_type_matches(mod, v.vt, v.rq, pvt, prq) { return WasmError.TypeValidationFailed; }
+            if v.poly {
+                if (v.rq & REFQ_POLY_REF) != 0 && !is_ref_type(pvt) { return WasmError.TypeValidationFailed; }
+            } else if !ref_type_matches(mod, v.vt, v.rq, pvt, prq) {
+                return WasmError.TypeValidationFailed;
+            }
             st.vstack[vj].vt = pvt;
             st.vstack[vj].rq = prq;
         }
@@ -726,7 +730,11 @@ fn compile_block_open(mod: Module&, st: CompState&, code: const u8[:], ip: i64&,
             let v = st.vstack[vj];
             let pvt = ctrl_param_vt(mod, next_ctrl, j);
             let prq = ctrl_param_rq(mod, next_ctrl, j);
-            if !v.poly && !ref_type_matches(mod, v.vt, v.rq, pvt, prq) { return WasmError.TypeValidationFailed; }
+            if v.poly {
+                if (v.rq & REFQ_POLY_REF) != 0 && !is_ref_type(pvt) { return WasmError.TypeValidationFailed; }
+            } else if !ref_type_matches(mod, v.vt, v.rq, pvt, prq) {
+                return WasmError.TypeValidationFailed;
+            }
             st.vstack[vj].vt = pvt;
             st.vstack[vj].rq = prq;
         }
@@ -816,9 +824,11 @@ fn compile_else(mod: Module&, st: CompState&) -> WasmError {
     }
     for j in f.params_arity as i64 {
         let h = if parent_dead { 0 } else { home_slot(st, f_bd + j) };
-        let _ = push_vslot(
+        guard push_vslot(
             st, VSlot { kind: VK_TEMP, vt: ctrl_param_vt(mod, f, j), rq: ctrl_param_rq(mod, f, j), reg: h, .. },
-        );
+        ) else {
+            return WasmError.ValidationFailed;
+        }
     }
     clear_peephole(st);
     return WasmError.Ok;
@@ -856,9 +866,11 @@ fn compile_end(mod: Module&, st: CompState&, at_eof: bool) -> WasmError, bool {
             st.ctrl.clear();
             st.vstack.clear();
             for j in ra_i {
-                let _ = push_vslot(st, VSlot {
+                guard push_vslot(st, VSlot {
                     kind: VK_TEMP, vt: ctrl_result_vt(mod, closed, j), reg: home_slot(st, j), ..
-                });
+                }) else {
+                    return WasmError.ValidationFailed, false;
+                }
             }
             guard emit_return_epilogue(mod.ir, mod.const64, st, ra_i, fuel) else {
                 return WasmError.ValidationFailed, false;
@@ -906,9 +918,11 @@ fn compile_end(mod: Module&, st: CompState&, at_eof: bool) -> WasmError, bool {
     for j in ra_i {
         let h = if parent_dead { 0 } else { home_slot(st, c_bd + j) };
         if !parent_dead { touch_reg(st, h); }
-        let _ = push_vslot(
+        guard push_vslot(
             st, VSlot { kind: VK_TEMP, vt: ctrl_result_vt(mod, closed, j), rq: ctrl_result_rq(mod, closed, j), reg: h, .. },
-        );
+        ) else {
+            return WasmError.ValidationFailed, false;
+        }
     }
     clear_peephole(st);
     return WasmError.Ok, false;

@@ -485,10 +485,10 @@ fn compile_select(mod: Module&, st: CompState&, code: const u8[:], ip: i64&, is_
         let b, ok2 = pop_any(st);
         let a, ok3 = pop_any(st);
         guard ok2 && ok3 else { return WasmError.TypeValidationFailed; }
-        if !a.poly && is_ref_type(a.vt) {
+        if (!a.poly && is_ref_type(a.vt)) || (a.rq & REFQ_POLY_REF) != 0 {
             return WasmError.TypeValidationFailed;
         }
-        if !b.poly && is_ref_type(b.vt) {
+        if (!b.poly && is_ref_type(b.vt)) || (b.rq & REFQ_POLY_REF) != 0 {
             return WasmError.TypeValidationFailed;
         }
         if !a.poly && !b.poly && a.vt != b.vt { return WasmError.TypeValidationFailed; }

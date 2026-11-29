@@ -126,37 +126,38 @@ struct ElementSegment {
 
 // Immutable parsed & validated WebAssembly blueprint shared across instances.
 root struct Module {
-    limits:            SandboxLimits       = SandboxLimits { .. },
-    import_func_count: u32                 = 0,
-    import_table_cnt:  u32                 = 0,
-    import_mem_cnt:    u32                 = 0,
-    import_tag_cnt:    u32                 = 0,
-    start_func_idx:    i64                 = -1,
-    data_count:        i64                 = -1,
-    validated:         bool                = false,
-    uses_v128:         bool                = false,
-    tables:            TableType[>..]      = [],
-    memories:          MemoryType[>..]     = [],
-    tags:              TagItem[>..]        = [],
-    raw_wasm:          u8[>..]             = [],
-    types:             FuncType[>..]       = [],
-    type_vals:         ValType[>..]        = [],
-    type_quals:        u32[>..]            = [],
-    imports:           ImportItem[>..]     = [],
-    import_funcs:      ImportItem[>..]     = [],
-    funcs:             FunctionBody[>..]   = [],
-    func_declared:     bool[>..]           = [],
-    local_decls:       LocalDecl[>..]      = [],
-    ir:                IrInstr[>..<]       = [],
-    const64:           u64[>..]            = [],
-    br_tables:         BrTableDesc[>..]    = [],
-    br_targets:        u32[>..]            = [],
-    exn_handlers:      ExnHandler[>..]     = [],
-    globals:           GlobalItem[>..]     = [],
-    exports:           ExportItem[>..]     = [],
-    data_segments:     DataSegment[>..]    = [],
-    elem_segments:     ElementSegment[>..] = [],
-    elem_funcs:        u32[>..]            = [],
+    limits:               SandboxLimits       = SandboxLimits { .. },
+    import_func_count:    u32                 = 0,
+    import_table_cnt:     u32                 = 0,
+    import_mem_cnt:       u32                 = 0,
+    import_tag_cnt:       u32                 = 0,
+    start_func_idx:       i64                 = -1,
+    data_count:           i64                 = -1,
+    validated:            bool                = false,
+    compiled_for_linking: bool                = false,
+    uses_v128:            bool                = false,
+    tables:               TableType[>..]      = [],
+    memories:             MemoryType[>..]     = [],
+    tags:                 TagItem[>..]        = [],
+    raw_wasm:             u8[>..]             = [],
+    types:                FuncType[>..]       = [],
+    type_vals:            ValType[>..]        = [],
+    type_quals:           u32[>..]            = [],
+    imports:              ImportItem[>..]     = [],
+    import_funcs:         ImportItem[>..]     = [],
+    funcs:                FunctionBody[>..]   = [],
+    func_declared:        bool[>..]           = [],
+    local_decls:          LocalDecl[>..]      = [],
+    ir:                   IrInstr[>..<]       = [],
+    const64:              u64[>..]            = [],
+    br_tables:            BrTableDesc[>..]    = [],
+    br_targets:           u32[>..]            = [],
+    exn_handlers:         ExnHandler[>..]     = [],
+    globals:              GlobalItem[>..]     = [],
+    exports:              ExportItem[>..]     = [],
+    data_segments:        DataSegment[>..]    = [],
+    elem_segments:        ElementSegment[>..] = [],
+    elem_funcs:           u32[>..]            = [],
 }
 
 fn reset_module(mod: Module&) {
@@ -167,6 +168,7 @@ fn reset_module(mod: Module&) {
     mod.start_func_idx = -1;
     mod.data_count = -1;
     mod.validated = false;
+    mod.compiled_for_linking = false;
     mod.uses_v128 = false;
     if mod.tables.len > 0 { mod.tables.clear(); }
     if mod.memories.len > 0 { mod.memories.clear(); }

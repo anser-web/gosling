@@ -588,7 +588,7 @@ fn jit_emit_call_internal(
     x64_lea_disp(c, R8, R12, off);
     x64_cmp_rm_disp(c, true, R8, RBX, CTX_REGS_LIMIT);
     let need_grow = x64_jcc_rel32(c, CC_A);
-    jit_add_bail(b, need_grow, cur_pc, JIT_TRAP_NONE, RUN_GROW_REGS);
+    jit_add_bail(b, need_grow, cur_pc, JIT_TRAP_NONE, RUN_GROW_REGS, ins.r1);
 
     // Push 8-byte unwind metadata `(ret_slot << 24) | (cur_pc + 1)`
     let meta: u32 = ((ins.r0 as u32) << 24) | (cur_pc + 1);

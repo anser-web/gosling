@@ -77,7 +77,7 @@ struct CompState {
     local_fast_rq:     u32[64]        = default<u32[64]>(),
     local_init:        u64[4]         = [0, 0, 0, 0],
     ext_init:          u64[60]        = default<u64[60]>(),
-    ext_init_undo:     u16[..512]     = [],
+    ext_init_undo:     u16[..3840]    = [],
     vstack:            VSlot[..256]   = [],
     ctrl:              CompCtrl[>..<] = [],
 }

@@ -146,10 +146,19 @@ checkfree fn host_check_import_sig(
     let pe = ps + p_len;
     let rs: i64 = ft.result_start;
     let re = rs + r_len;
-    guard ps >= 0 && ps <= pe && pe <= mod.type_vals.len && rs >= 0 && rs <= re && re <= mod.type_vals.len else {
+    guard ps >= 0 && ps <= pe && pe <= mod.type_vals.len && pe <= mod.type_quals.len
+        && rs >= 0 && rs <= re && re <= mod.type_vals.len && re <= mod.type_quals.len
+    else {
         return false;
     }
-    return mod.type_vals[ps..pe] == exp_params && mod.type_vals[rs..re] == exp_results;
+    guard mod.type_vals[ps..pe] == exp_params && mod.type_vals[rs..re] == exp_results else { return false; }
+    for q in mod.type_quals[ps..pe] {
+        if q != 0 { return false; }
+    }
+    for q in mod.type_quals[rs..re] {
+        if q != 0 { return false; }
+    }
+    return true;
 }
 
 // Resolves `(module_name, field_name)` to its registered `handler_id`.

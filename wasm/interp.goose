@@ -392,117 +392,141 @@ fn run_ir_loop(
                 },
                 I32AddBrIfLeS => {
                     let nv = (fregs[ins.r0] as! u32) + (fregs[ins.r1] as! u32);
-                    fregs[ins.r0] = nv;
                     if (nv as! i32) <= ((fregs[ins.r2] as! u32) as! i32) {
-                        if lfuel < 4 { pc = ins.imm; fp = cur_fp; csp = lcsp; fuel = lfuel; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < 4 { pc = lpc - 1; fp = cur_fp; csp = lcsp; fuel = lfuel; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= 4;
+                        fregs[ins.r0] = nv;
                         lpc = ins.imm;
+                    } else {
+                        fregs[ins.r0] = nv;
                     }
                 },
                 I32AddBrIfLtS => {
                     let nv = (fregs[ins.r0] as! u32) + (fregs[ins.r1] as! u32);
-                    fregs[ins.r0] = nv;
                     if (nv as! i32) < ((fregs[ins.r2] as! u32) as! i32) {
-                        if lfuel < 4 { pc = ins.imm; fp = cur_fp; csp = lcsp; fuel = lfuel; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < 4 { pc = lpc - 1; fp = cur_fp; csp = lcsp; fuel = lfuel; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= 4;
+                        fregs[ins.r0] = nv;
                         lpc = ins.imm;
+                    } else {
+                        fregs[ins.r0] = nv;
                     }
                 },
                 I32AddBrIfLeU => {
                     let nv = (fregs[ins.r0] as! u32) + (fregs[ins.r1] as! u32);
-                    fregs[ins.r0] = nv;
                     if nv <= (fregs[ins.r2] as! u32) {
-                        if lfuel < 4 { pc = ins.imm; fp = cur_fp; csp = lcsp; fuel = lfuel; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < 4 { pc = lpc - 1; fp = cur_fp; csp = lcsp; fuel = lfuel; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= 4;
+                        fregs[ins.r0] = nv;
                         lpc = ins.imm;
+                    } else {
+                        fregs[ins.r0] = nv;
                     }
                 },
                 I32AddBrIfLtU => {
                     let nv = (fregs[ins.r0] as! u32) + (fregs[ins.r1] as! u32);
-                    fregs[ins.r0] = nv;
                     if nv < (fregs[ins.r2] as! u32) {
-                        if lfuel < 4 { pc = ins.imm; fp = cur_fp; csp = lcsp; fuel = lfuel; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < 4 { pc = lpc - 1; fp = cur_fp; csp = lcsp; fuel = lfuel; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= 4;
+                        fregs[ins.r0] = nv;
                         lpc = ins.imm;
+                    } else {
+                        fregs[ins.r0] = nv;
                     }
                 },
                 I32AddBrIfNe => {
                     let nv = (fregs[ins.r0] as! u32) + (fregs[ins.r1] as! u32);
-                    fregs[ins.r0] = nv;
                     if nv != (fregs[ins.r2] as! u32) {
-                        if lfuel < 4 { pc = ins.imm; fp = cur_fp; csp = lcsp; fuel = lfuel; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < 4 { pc = lpc - 1; fp = cur_fp; csp = lcsp; fuel = lfuel; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= 4;
+                        fregs[ins.r0] = nv;
                         lpc = ins.imm;
+                    } else {
+                        fregs[ins.r0] = nv;
                     }
                 },
                 I32IncBrIfLtS => {
                     let nv = (fregs[ins.r0] as! u32) + 1;
-                    fregs[ins.r0] = nv;
                     if (nv as! i32) < ((fregs[ins.r1] as! u32) as! i32) {
                         let c: u64 = ins.r2;
-                        if lfuel < c { pc = ins.imm; fp = cur_fp; csp = lcsp; fuel = lfuel; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = cur_fp; csp = lcsp; fuel = lfuel; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
+                        fregs[ins.r0] = nv;
                         lpc = ins.imm;
+                    } else {
+                        fregs[ins.r0] = nv;
                     }
                 },
                 I32IncBrIfLeS => {
                     let nv = (fregs[ins.r0] as! u32) + 1;
-                    fregs[ins.r0] = nv;
                     if (nv as! i32) <= ((fregs[ins.r1] as! u32) as! i32) {
                         let c: u64 = ins.r2;
-                        if lfuel < c { pc = ins.imm; fp = cur_fp; csp = lcsp; fuel = lfuel; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = cur_fp; csp = lcsp; fuel = lfuel; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
+                        fregs[ins.r0] = nv;
                         lpc = ins.imm;
+                    } else {
+                        fregs[ins.r0] = nv;
                     }
                 },
                 I32IncBrIfLtU => {
                     let nv = (fregs[ins.r0] as! u32) + 1;
-                    fregs[ins.r0] = nv;
                     if nv < (fregs[ins.r1] as! u32) {
                         let c: u64 = ins.r2;
-                        if lfuel < c { pc = ins.imm; fp = cur_fp; csp = lcsp; fuel = lfuel; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = cur_fp; csp = lcsp; fuel = lfuel; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
+                        fregs[ins.r0] = nv;
                         lpc = ins.imm;
+                    } else {
+                        fregs[ins.r0] = nv;
                     }
                 },
                 I32IncBrIfLeU => {
                     let nv = (fregs[ins.r0] as! u32) + 1;
-                    fregs[ins.r0] = nv;
                     if nv <= (fregs[ins.r1] as! u32) {
                         let c: u64 = ins.r2;
-                        if lfuel < c { pc = ins.imm; fp = cur_fp; csp = lcsp; fuel = lfuel; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = cur_fp; csp = lcsp; fuel = lfuel; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
+                        fregs[ins.r0] = nv;
                         lpc = ins.imm;
+                    } else {
+                        fregs[ins.r0] = nv;
                     }
                 },
                 I32IncBrIfNe => {
                     let nv = (fregs[ins.r0] as! u32) + 1;
-                    fregs[ins.r0] = nv;
                     if nv != (fregs[ins.r1] as! u32) {
                         let c: u64 = ins.r2;
-                        if lfuel < c { pc = ins.imm; fp = cur_fp; csp = lcsp; fuel = lfuel; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = cur_fp; csp = lcsp; fuel = lfuel; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
+                        fregs[ins.r0] = nv;
                         lpc = ins.imm;
+                    } else {
+                        fregs[ins.r0] = nv;
                     }
                 },
                 I32AddImmBrIfNe => {
                     let step: u32 = ins.r2;
                     let nv = (fregs[ins.r0] as! u32) + step;
-                    fregs[ins.r0] = nv;
                     if nv != (fregs[ins.r1] as! u32) {
-                        if lfuel < 4 { pc = ins.imm; fp = cur_fp; csp = lcsp; fuel = lfuel; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < 4 { pc = lpc - 1; fp = cur_fp; csp = lcsp; fuel = lfuel; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= 4;
+                        fregs[ins.r0] = nv;
                         lpc = ins.imm;
+                    } else {
+                        fregs[ins.r0] = nv;
                     }
                 },
                 I32DecBrIf => {
                     let nv = (fregs[ins.r0] as! u32) - 1;
-                    fregs[ins.r0] = nv;
                     if nv != 0 {
                         let c: u64 = ins.r1;
-                        if lfuel < c { pc = ins.imm; fp = cur_fp; csp = lcsp; fuel = lfuel; return TrapCode.OutOfFuel, RUN_TRAP; }
+                        if lfuel < c { pc = lpc - 1; fp = cur_fp; csp = lcsp; fuel = lfuel; return TrapCode.OutOfFuel, RUN_TRAP; }
                         lfuel -= c;
+                        fregs[ins.r0] = nv;
                         lpc = ins.imm;
+                    } else {
+                        fregs[ins.r0] = nv;
                     }
                 },
                 F64AddBrIfGtConst => {
@@ -543,7 +567,6 @@ fn run_ir_loop(
                         pc = lpc - 1; fp = cur_fp; csp = lcsp; fuel = lfuel;
                         return TrapCode.OutOfFuel, RUN_TRAP;
                     }
-                    lfuel -= c;
                     guard lcsp >= 0 && lcsp < frames.len else {
                         pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; }
                         return TrapCode.CallStackExhausted, RUN_TRAP;
@@ -560,6 +583,7 @@ fn run_ir_loop(
                         pc = lpc - 1; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; }
                         return TrapCode.None, RUN_GROW_REGS;
                     }
+                    lfuel -= c;
                     frames[lcsp] = FastCallFrame {
                         return_pc: lpc as! u32,
                         prev_fp:   cur_fp as! u32,

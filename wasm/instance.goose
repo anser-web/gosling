@@ -67,6 +67,9 @@ fn instantiate_with_globals(
             } else {
                 mod.memories[mi].limits
             };
+            guard m.min64 <= limits.max_memory_pages && m.min64 < 0xFFFFFFFF else {
+                return TrapCode.MemoryOutOfBounds;
+            }
             guard inst_init_memory(inst, mi as! u32, m.min, m.max, m.has_max, limits.max_memory_pages) else {
                 return TrapCode.MemoryOutOfBounds;
             }
@@ -90,7 +93,9 @@ fn instantiate_with_globals(
             } else {
                 t.limits
             };
-            guard tl.min64 <= limits.max_table_elements else { return TrapCode.TableOutOfBounds; }
+            guard tl.min64 <= limits.max_table_elements && tl.min64 < 0xFFFFFFFF else {
+                return TrapCode.TableOutOfBounds;
+            }
             guard inst_init_table(
                 inst, ti as! u32, t.elem_type, tl.min, tl.max, tl.has_max, limits.max_table_elements,
             ) else {
@@ -281,10 +286,33 @@ inline fn remaining_fuel(inst: const Instance&) -> u64 {
 }
 
 // Computes a non-overlapping `base_fp` for a re-entrant `Wasm -> Host -> Wasm` call from `outer`,
-// accounting for callers with >192 locals (`ext_locals`).
+// accounting for callers with >192 locals (`ext_locals`) and tail-called host argument staging.
 fn next_reentrant_fp(mod: const Module&, outer: const ExecState&) -> i64 {
     let caller_slots = find_fn_frame_slots(mod, max(outer.pc - 1, 0));
-    return outer.base_fp + outer.fp + caller_slots;
+    return max(outer.base_fp + outer.fp + caller_slots, outer.reentrant_floor);
+}
+
+// Validates that an external caller argument matches parameter value type and Wasm 3.0 reference qualifier.
+checkfree fn check_call_arg_qual(mod: const Module&, arg: const Val&, vt: ValType, rq: u32) -> bool {
+    guard arg.kind == vt else { return false; }
+    if !is_ref_type(vt) { return true; }
+    if arg.bits == REF_NULL_BITS {
+        return (rq & REFQ_NON_NULL) == 0;
+    }
+    if vt == ValType.FuncRef && (rq & REFQ_CONCRETE) != 0 {
+        let f_idx = arg.bits as! u32;
+        let act_ti: i64 = if f_idx < mod.import_func_count {
+            let ii: i64 = f_idx;
+            guard ii >= 0 && ii < mod.import_funcs.len else { return false; }
+            mod.import_funcs[ii].type_idx
+        } else {
+            let fi: i64 = f_idx - mod.import_func_count;
+            guard fi >= 0 && fi < mod.funcs.len else { return false; }
+            mod.funcs[fi].type_idx
+        };
+        return type_is_subtype(mod.types[..], mod.type_vals[..], mod.type_quals[..], act_ti, rq & REFQ_IDX_MASK);
+    }
+    return true;
 }
 
 // Prepares a typed exported function call for caller-controlled Sans-IO `step()` execution.
@@ -321,13 +349,16 @@ fn begin_export_call(
     let ps: i64 = ft.param_start;
     let pl: i64 = ft.param_len;
     let pe = ps + pl;
-    guard ps >= 0 && pl >= 0 && ps <= pe && pe <= mod.type_vals.len else {
+    guard ps >= 0 && pl >= 0 && ps <= pe && pe <= mod.type_vals.len && pe <= mod.type_quals.len else {
         return FuncType { .. }, TrapCode.TypeMismatch;
     }
     let pvals = mod.type_vals[ps..pe];
-    guard pvals.len == args.len else { return FuncType { .. }, TrapCode.TypeMismatch; }
+    let pquals = mod.type_quals[ps..pe];
+    guard pvals.len == args.len && pquals.len == args.len else { return FuncType { .. }, TrapCode.TypeMismatch; }
     for i in args.len {
-        if args[i].kind != pvals[i] { return FuncType { .. }, TrapCode.TypeMismatch; }
+        guard check_call_arg_qual(mod, args[i], pvals[i], pquals[i]) else {
+            return FuncType { .. }, TrapCode.TypeMismatch;
+        }
     }
     let min_regs = base_fp + max(max(args.len, ft.result_len), 16);
     let tr_cap = ensure_reg_capacity(inst, mod, min_regs, base_fp);

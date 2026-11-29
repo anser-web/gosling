@@ -634,6 +634,9 @@ fn remap_ir_instr(
         BrIfI32GtUImm, BrIfI32LeSImm, BrIfI32LeUImm, BrIfI32GeSImm, BrIfI32GeUImm,
         BrIfF64Lt, BrIfF64Gt, BrIfF64Le, BrIfF64Ge,
         BrIfNotF64Lt, BrIfNotF64Gt, BrIfNotF64Le, BrIfNotF64Ge,
+        BrIfF64LtConst, BrIfF64GtConst, BrIfF64LeConst, BrIfF64GeConst,
+        BrIfNotF64LtConst, BrIfNotF64GtConst, BrIfNotF64LeConst, BrIfNotF64GeConst,
+        F64AddBrIfGtConst,
         I32AddBrIfLeS, I32AddBrIfLtS, I32AddBrIfLeU, I32AddBrIfLtU, I32AddBrIfNe,
         I32IncBrIfLtS, I32IncBrIfLeS, I32IncBrIfLtU, I32IncBrIfLeU, I32IncBrIfNe,
         I32AddImmBrIfNe, I32DecBrIf => {
@@ -778,6 +781,79 @@ inline fn remap_ref_qual(rq: u32, type_base: u32) -> u32 {
     return rq;
 }
 
+struct LinkerRollbackMark {
+    types:    i64 = 0,
+    tvals:    i64 = 0,
+    tquals:   i64 = 0,
+    mems:     i64 = 0,
+    tbls:     i64 = 0,
+    tags:     i64 = 0,
+    globals:  i64 = 0,
+    raw:      i64 = 0,
+    locals:   i64 = 0,
+    c64_used: i64 = 0,
+    ir:       i64 = 0,
+    bt:       i64 = 0,
+    btgt:     i64 = 0,
+    exnh:     i64 = 0,
+    funcs:    i64 = 0,
+    dseg:     i64 = 0,
+    eseg:     i64 = 0,
+    efn:      i64 = 0,
+    ig:       i64 = 0,
+    ighi:     i64 = 0,
+    emems:    i64 = 0,
+    embytes:  i64 = 0,
+    etbls:    i64 = 0,
+    etelems:  i64 = 0,
+    dd:       i64 = 0,
+    ed:       i64 = 0,
+    exps:     i64 = 0,
+}
+
+fn linker_rollback(linker: Linker&, mod: Module&, inst: Instance&, mark: const LinkerRollbackMark&) {
+    if mod.types.len > mark.types { mod.types.resize(mark.types, FuncType { .. }); }
+    if mod.type_vals.len > mark.tvals { mod.type_vals.resize(mark.tvals, ValType.I32); }
+    if mod.type_quals.len > mark.tquals { mod.type_quals.resize(mark.tquals, 0); }
+    if mod.memories.len > mark.mems { mod.memories.resize(mark.mems, MemoryType { .. }); }
+    if mod.tables.len > mark.tbls { mod.tables.resize(mark.tbls, TableType { .. }); }
+    if mod.tags.len > mark.tags { mod.tags.resize(mark.tags, TagItem { .. }); }
+    if mod.globals.len > mark.globals { mod.globals.resize(mark.globals, GlobalItem { .. }); }
+    if mod.raw_wasm.len > mark.raw { mod.raw_wasm.resize(mark.raw, 0); }
+    if mod.local_decls.len > mark.locals { mod.local_decls.resize(mark.locals, LocalDecl { .. }); }
+    linker.const64_used = mark.c64_used;
+    if mod.ir.len > mark.ir { mod.ir.resize(mark.ir); }
+    if mod.br_tables.len > mark.bt { mod.br_tables.resize(mark.bt, BrTableDesc { .. }); }
+    if mod.br_targets.len > mark.btgt { mod.br_targets.resize(mark.btgt, 0); }
+    if mod.exn_handlers.len > mark.exnh { mod.exn_handlers.resize(mark.exnh, ExnHandler { .. }); }
+    if mod.funcs.len > mark.funcs { mod.funcs.resize(mark.funcs, FunctionBody { .. }); }
+    if mod.data_segments.len > mark.dseg { mod.data_segments.resize(mark.dseg, DataSegment { .. }); }
+    if mod.elem_segments.len > mark.eseg { mod.elem_segments.resize(mark.eseg, ElementSegment { .. }); }
+    if mod.elem_funcs.len > mark.efn { mod.elem_funcs.resize(mark.efn, 0); }
+    if inst.globals.len > mark.ig { inst.globals.resize(mark.ig, 0); }
+    if inst.globals_hi.len > mark.ighi { inst.globals_hi.resize(mark.ighi, 0); }
+    if inst.ext_mems.len > mark.emems { inst.ext_mems.resize(mark.emems, ExtMemDesc { .. }); }
+    if inst.ext_mem_bytes.len > mark.embytes { inst.ext_mem_bytes.resize(mark.embytes, 0); }
+    if inst.ext_tbls.len > mark.etbls { inst.ext_tbls.resize(mark.etbls, ExtTableDesc { .. }); }
+    if inst.ext_tbl_elems.len > mark.etelems { inst.ext_tbl_elems.resize(mark.etelems, 0); }
+    if mark.mems < 4 {
+        for mi in mark.mems..4 {
+            let _ = inst_init_memory(inst, mi as! u32, 0, 0, false, linker.limits.max_memory_pages);
+        }
+    }
+    if mark.tbls < 4 {
+        for ti in mark.tbls..4 {
+            let _ = inst_init_table(
+                inst, ti as! u32, ValType.FuncRef, 0, 0, false, linker.limits.max_table_elements,
+            );
+        }
+    }
+    if inst.data_dropped.len > mark.dd { inst.data_dropped.resize(mark.dd, false); }
+    if inst.elem_dropped.len > mark.ed { inst.elem_dropped.resize(mark.ed, false); }
+    if linker.mod_exports.len > mark.exps { linker.mod_exports.resize(mark.exps, LinkedExport { .. }); }
+    linker.jit_dirty = true;
+}
+
 // Instantiates validated module `src` (parsed with `for_linking = true`) into `(linker, mod, inst, jit)`,
 // resolving all imports against `linker.reg_exports`, initializing active segments (Wasm 2.0 order),
 // and running the module's `start` function if present. Returns `(mod_slot, TrapCode)`.
@@ -790,7 +866,7 @@ fn linker_instantiate(
     inst_name: const u8[:] = "",
     use_jit:   bool        = false,
 ) -> i64, TrapCode {
-    guard src.validated else { return -1, TrapCode.InvalidCodeBody; }
+    guard src.validated && src.compiled_for_linking else { return -1, TrapCode.InvalidCodeBody; }
 
     var func_map:   u32[>..] = [];
     var tbl_map:    u32[>..] = [];
@@ -821,64 +897,37 @@ fn linker_instantiate(
     // 2. Append types, defined memories, defined tables, and function index mappings.
     // Save store lengths so any failure/trap rolls back this module's unexposed store allocations
     // (preserving side effects to pre-existing imported memories/tables/globals per W3C Section 4.5.4).
-    let saved_types = mod.types.len;
-    let saved_tvals = mod.type_vals.len;
-    let saved_tquals = mod.type_quals.len;
-    let saved_mems = mod.memories.len;
-    let saved_tbls = mod.tables.len;
-    let saved_tags = mod.tags.len;
-    let saved_globals = mod.globals.len;
-    let saved_raw = mod.raw_wasm.len;
-    let saved_locals = mod.local_decls.len;
-    let saved_c64_used = linker.const64_used;
-    let saved_ir = mod.ir.len;
-    let saved_bt = mod.br_tables.len;
-    let saved_btgt = mod.br_targets.len;
-    let saved_exnh = mod.exn_handlers.len;
-    let saved_funcs = mod.funcs.len;
-    let saved_dseg = mod.data_segments.len;
-    let saved_eseg = mod.elem_segments.len;
-    let saved_efn = mod.elem_funcs.len;
-    let saved_ig = inst.globals.len;
-    let saved_ighi = inst.globals_hi.len;
-    let saved_emems = inst.ext_mems.len;
-    let saved_embytes = inst.ext_mem_bytes.len;
-    let saved_etbls = inst.ext_tbls.len;
-    let saved_etelems = inst.ext_tbl_elems.len;
-    let saved_dd = inst.data_dropped.len;
-    let saved_ed = inst.elem_dropped.len;
-    let saved_exps = linker.mod_exports.len;
-    var committed = false;
-    defer if !committed {
-        if mod.types.len > saved_types { mod.types.resize(saved_types, FuncType { .. }); }
-        if mod.type_vals.len > saved_tvals { mod.type_vals.resize(saved_tvals, ValType.I32); }
-        if mod.type_quals.len > saved_tquals { mod.type_quals.resize(saved_tquals, 0); }
-        if mod.memories.len > saved_mems { mod.memories.resize(saved_mems, MemoryType { .. }); }
-        if mod.tables.len > saved_tbls { mod.tables.resize(saved_tbls, TableType { .. }); }
-        if mod.tags.len > saved_tags { mod.tags.resize(saved_tags, TagItem { .. }); }
-        if mod.globals.len > saved_globals { mod.globals.resize(saved_globals, GlobalItem { .. }); }
-        if mod.raw_wasm.len > saved_raw { mod.raw_wasm.resize(saved_raw, 0); }
-        if mod.local_decls.len > saved_locals { mod.local_decls.resize(saved_locals, LocalDecl { .. }); }
-        linker.const64_used = saved_c64_used;
-        if mod.ir.len > saved_ir { mod.ir.resize(saved_ir); }
-        if mod.br_tables.len > saved_bt { mod.br_tables.resize(saved_bt, BrTableDesc { .. }); }
-        if mod.br_targets.len > saved_btgt { mod.br_targets.resize(saved_btgt, 0); }
-        if mod.exn_handlers.len > saved_exnh { mod.exn_handlers.resize(saved_exnh, ExnHandler { .. }); }
-        if mod.funcs.len > saved_funcs { mod.funcs.resize(saved_funcs, FunctionBody { .. }); }
-        if mod.data_segments.len > saved_dseg { mod.data_segments.resize(saved_dseg, DataSegment { .. }); }
-        if mod.elem_segments.len > saved_eseg { mod.elem_segments.resize(saved_eseg, ElementSegment { .. }); }
-        if mod.elem_funcs.len > saved_efn { mod.elem_funcs.resize(saved_efn, 0); }
-        if inst.globals.len > saved_ig { inst.globals.resize(saved_ig, 0); }
-        if inst.globals_hi.len > saved_ighi { inst.globals_hi.resize(saved_ighi, 0); }
-        if inst.ext_mems.len > saved_emems { inst.ext_mems.resize(saved_emems, ExtMemDesc { .. }); }
-        if inst.ext_mem_bytes.len > saved_embytes { inst.ext_mem_bytes.resize(saved_embytes, 0); }
-        if inst.ext_tbls.len > saved_etbls { inst.ext_tbls.resize(saved_etbls, ExtTableDesc { .. }); }
-        if inst.ext_tbl_elems.len > saved_etelems { inst.ext_tbl_elems.resize(saved_etelems, 0); }
-        if inst.data_dropped.len > saved_dd { inst.data_dropped.resize(saved_dd, false); }
-        if inst.elem_dropped.len > saved_ed { inst.elem_dropped.resize(saved_ed, false); }
-        if linker.mod_exports.len > saved_exps { linker.mod_exports.resize(saved_exps, LinkedExport { .. }); }
-        linker.jit_dirty = true;
+    let mark = LinkerRollbackMark {
+        types:    mod.types.len,
+        tvals:    mod.type_vals.len,
+        tquals:   mod.type_quals.len,
+        mems:     mod.memories.len,
+        tbls:     mod.tables.len,
+        tags:     mod.tags.len,
+        globals:  mod.globals.len,
+        raw:      mod.raw_wasm.len,
+        locals:   mod.local_decls.len,
+        c64_used: linker.const64_used,
+        ir:       mod.ir.len,
+        bt:       mod.br_tables.len,
+        btgt:     mod.br_targets.len,
+        exnh:     mod.exn_handlers.len,
+        funcs:    mod.funcs.len,
+        dseg:     mod.data_segments.len,
+        eseg:     mod.elem_segments.len,
+        efn:      mod.elem_funcs.len,
+        ig:       inst.globals.len,
+        ighi:     inst.globals_hi.len,
+        emems:    inst.ext_mems.len,
+        embytes:  inst.ext_mem_bytes.len,
+        etbls:    inst.ext_tbls.len,
+        etelems:  inst.ext_tbl_elems.len,
+        dd:       inst.data_dropped.len,
+        ed:       inst.elem_dropped.len,
+        exps:     linker.mod_exports.len,
     };
+    var committed = false;
+    defer if !committed { linker_rollback(linker, mod, inst, mark); };
 
     let type_base = mod.types.len as! u32;
     for &ft in src.types {
@@ -923,6 +972,9 @@ fn linker_instantiate(
     }
     for &m in src.memories[im_s..] {
         let dst_mi = mod.memories.len as! u32;
+        guard m.limits.min64 <= linker.limits.max_memory_pages && m.limits.min64 < 0xFFFFFFFF else {
+            return -1, TrapCode.MemoryOutOfBounds;
+        }
         guard inst_init_memory(
             inst, dst_mi, m.limits.min, m.limits.max, m.limits.has_max, linker.limits.max_memory_pages,
         ) else {
@@ -935,6 +987,9 @@ fn linker_instantiate(
     guard it_s >= 0 && it_s <= src.tables.len else { return -1, TrapCode.InvalidCodeBody; }
     for &t in src.tables[it_s..] {
         let dst_ti = mod.tables.len as! u32;
+        guard t.limits.min64 <= linker.limits.max_table_elements && t.limits.min64 < 0xFFFFFFFF else {
+            return -1, TrapCode.TableOutOfBounds;
+        }
         guard inst_init_table(
             inst, dst_ti, t.elem_type, t.limits.min, t.limits.max, t.limits.has_max, linker.limits.max_table_elements,
         ) else {
@@ -1081,6 +1136,7 @@ fn linker_instantiate(
     for &es in src.elem_segments {
         var n_es = es;
         n_es.elem_start = mod.elem_funcs.len as! u32;
+        n_es.ref_qual = remap_ref_qual(es.ref_qual, type_base);
         if n_es.expr_len > 0 { n_es.expr_off += raw_base; }
         if !n_es.is_passive && !n_es.is_declarative {
             n_es.table_idx = map_u32(tbl_map[..], es.table_idx);
@@ -1278,11 +1334,14 @@ fn linker_call(
     guard args.len == ft.param_len else { return TrapCode.TypeMismatch; }
     let ps: i64 = ft.param_start;
     let pe = ps + ft.param_len;
-    guard ps >= 0 && ps <= pe && pe <= mod.type_vals.len else { return TrapCode.TypeMismatch; }
+    guard ps >= 0 && ps <= pe && pe <= mod.type_vals.len && pe <= mod.type_quals.len else {
+        return TrapCode.TypeMismatch;
+    }
     let pvals = mod.type_vals[ps..pe];
-    guard pvals.len == args.len else { return TrapCode.TypeMismatch; }
+    let pquals = mod.type_quals[ps..pe];
+    guard pvals.len == args.len && pquals.len == args.len else { return TrapCode.TypeMismatch; }
     for i in args.len {
-        if args[i].kind != pvals[i] { return TrapCode.TypeMismatch; }
+        guard check_call_arg_qual(mod, args[i], pvals[i], pquals[i]) else { return TrapCode.TypeMismatch; }
     }
     let min_regs = max(max(args.len, ft.result_len), 16);
     let tr_cap = ensure_reg_capacity(inst, mod, min_regs, 0);

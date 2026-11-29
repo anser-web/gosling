@@ -377,6 +377,18 @@ fn wasi_vfs_fd_read(vfs: WasiVfs&, mem: Memory&, fd: i32, iovs_ptr: i32, iovs_le
     let iov_start, iov_cnt, nread_addr, err_i = vfs_check_iovs(mem, iovs_ptr, iovs_len, nread_ptr);
     guard err_i == WASI_ERRNO_SUCCESS else { return err_i; }
 
+    // Pre-validate every iovec destination buffer before mutating guest memory.
+    for idx in iov_cnt {
+        let iov_off = iov_start + idx * 8;
+        let iov_len_off = iov_off + 4;
+        guard iov_off >= 0 && iov_off <= mem.bytes.len - 8 && iov_len_off >= 0 && iov_len_off <= mem.bytes.len - 4 else {
+            return WASI_ERRNO_FAULT;
+        }
+        let dst_s: i64 = core::read_le_u32(mem.bytes[..], iov_off);
+        let req_n: i64 = core::read_le_u32(mem.bytes[..], iov_len_off);
+        guard dst_s >= 0 && req_n >= 0 && dst_s <= mem.bytes.len - req_n else { return WASI_ERRNO_FAULT; }
+    }
+
     let f_off = vfs.files[fidx].data_off as i64;
     let f_len = vfs.files[fidx].data_len as i64;
     var cur_pos = vfs.open_fds[oidx].cursor as i64;

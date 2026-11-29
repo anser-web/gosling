@@ -60,6 +60,7 @@ struct ExecState {
     host_ret_src:    i64  = 0,
     host_ret_dst:    i64  = 0,
     host_ret_cnt:    i64  = 0,
+    reentrant_floor: i64  = 0,
     active:          bool = false,
 }
 

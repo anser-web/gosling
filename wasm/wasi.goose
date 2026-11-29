@@ -196,6 +196,17 @@ fn wasi_fd_read(
     let iov_bytes = (iovs_len as u64) * 8;
     guard check_bounds(mem, iov_base, iov_bytes) else { return WASI_ERRNO_FAULT; }
 
+    // Pre-validate every iovec destination buffer before mutating guest memory or stdin_cursor.
+    var chk_iov: i64 = iov_base as i64;
+    for _ in iovs_len as i64 {
+        let base_ptr, err_b = load_u32_le(mem, chk_iov as u64);
+        guard err_b == TrapCode.None else { return WASI_ERRNO_FAULT; }
+        let len_bytes, err_l = load_u32_le(mem, (chk_iov + 4) as u64);
+        guard err_l == TrapCode.None else { return WASI_ERRNO_FAULT; }
+        guard check_bounds(mem, base_ptr, len_bytes) else { return WASI_ERRNO_FAULT; }
+        chk_iov += 8;
+    }
+
     let saved_cursor = ctx.stdin_cursor;
     var committed = false;
     defer if !committed { ctx.stdin_cursor = saved_cursor; };

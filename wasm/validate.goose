@@ -197,13 +197,13 @@ fn validate_module(mod: Module&, for_linking: bool = false) -> WasmError {
     if mod.data_count >= 0 && mod.data_segments.len != mod.data_count { return WasmError.SectionSizeMismatch; }
     for &m, mi in mod.memories {
         if for_linking && mi < mod.import_mem_cnt { continue; }
-        if m.limits.min > mod.limits.max_memory_pages {
+        if mod.limits.max_memory_pages < 0xFFFFFFFF && m.limits.min64 > mod.limits.max_memory_pages {
             return WasmError.MemoryLimitExceeded;
         }
     }
     for &tbl, ti in mod.tables {
         if for_linking && ti < mod.import_table_cnt { continue; }
-        if tbl.limits.min > mod.limits.max_table_elements {
+        if mod.limits.max_table_elements < 0xFFFFFFFF && tbl.limits.min64 > mod.limits.max_table_elements {
             return WasmError.TableLimitExceeded;
         }
     }
@@ -230,6 +230,7 @@ fn validate_module(mod: Module&, for_linking: bool = false) -> WasmError {
         mod.const64.resize(256, 0);
     }
     mod.validated = true;
+    mod.compiled_for_linking = for_linking;
     return WasmError.Ok;
 }
 
