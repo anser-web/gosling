@@ -241,12 +241,14 @@ fn compile_branch(mod: Module&, st: CompState&, depth: u32, is_cond: bool) -> Wa
     guard ok_c else { return WasmError.TypeValidationFailed; }
     guard validate_ctrl_types(mod, st, tf, true, false) else { return WasmError.TypeValidationFailed; }
     if cur_dead(st) {
-        // W3C spec: `br_if` leaves its branch values (with target's concrete types) on the stack.
+        // W3C spec: `br_if` leaves its branch values (with target's concrete types/qualifiers) on the stack.
         for _ in arity {
             let _, _ = pop_any(st);
         }
         for k in arity {
-            guard push_vslot(st, VSlot { kind: VK_TEMP, vt: ctrl_branch_vt(mod, tf, k), .. }) else {
+            guard push_vslot(
+                st, VSlot { kind: VK_TEMP, vt: ctrl_branch_vt(mod, tf, k), rq: ctrl_branch_rq(mod, tf, k), .. },
+            ) else {
                 return WasmError.ValidationFailed;
             }
         }
@@ -284,6 +286,16 @@ fn compile_branch(mod: Module&, st: CompState&, depth: u32, is_cond: bool) -> Wa
         if tf.kind != CTRL_KIND_LOOP {
             guard add_fixup(mod, st, br_idx, t_idx) else { return WasmError.ValidationFailed; }
         }
+        if arity > 0 && st.vstack.len >= arity {
+            let w_start = st.vstack.len - arity;
+            for k in arity {
+                let wi = w_start + k;
+                if wi >= 0 && wi < st.vstack.len {
+                    st.vstack[wi].vt = ctrl_branch_vt(mod, tf, k);
+                    st.vstack[wi].rq = ctrl_branch_rq(mod, tf, k);
+                }
+            }
+        }
         return WasmError.Ok;
     }
 
@@ -304,6 +316,16 @@ fn compile_branch(mod: Module&, st: CompState&, depth: u32, is_cond: bool) -> Wa
     }
     if skip_idx >= 0 && skip_idx < mod.ir.len {
         mod.ir[skip_idx].imm = mod.ir.len as! u32;
+    }
+    if arity > 0 && st.vstack.len >= arity {
+        let w_start = st.vstack.len - arity;
+        for k in arity {
+            let wi = w_start + k;
+            if wi >= 0 && wi < st.vstack.len {
+                st.vstack[wi].vt = ctrl_branch_vt(mod, tf, k);
+                st.vstack[wi].rq = ctrl_branch_rq(mod, tf, k);
+            }
+        }
     }
     return WasmError.Ok;
 }
@@ -512,7 +534,8 @@ fn compile_br_on_null(mod: Module&, st: CompState&, depth: u32, on_non_null: boo
                 }
             }
         }
-        guard push_vslot(st, VSlot { kind: VK_TEMP, vt: ref_v.vt, rq: out_rq, poly: ref_v.poly, reg: r_ref, .. }) else {
+        let out_kind = if ref_v.kind == VK_LOCAL { VK_LOCAL } else { VK_TEMP };
+        guard push_vslot(st, VSlot { kind: out_kind, vt: ref_v.vt, rq: out_rq, poly: ref_v.poly, reg: r_ref, .. }) else {
             return WasmError.ValidationFailed;
         }
         return WasmError.Ok;
@@ -525,7 +548,9 @@ fn compile_br_on_null(mod: Module&, st: CompState&, depth: u32, on_non_null: boo
             return WasmError.ValidationFailed;
         }
     }
-    guard push_vslot(st, VSlot { kind: VK_TEMP, vt: ref_v.vt, rq: out_rq, poly: ref_v.poly, .. }) else {
+    let dead_out_rq = if ref_v.poly { out_rq | REFQ_POLY_REF } else { out_rq };
+    let dead_out_vt = if ref_v.poly { ValType.FuncRef } else { ref_v.vt };
+    guard push_vslot(st, VSlot { kind: VK_TEMP, vt: dead_out_vt, rq: dead_out_rq, poly: ref_v.poly, .. }) else {
         return WasmError.ValidationFailed;
     }
     return WasmError.Ok;
@@ -671,6 +696,7 @@ fn compile_try_table(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) 
     next_ctrl.handler_start = h_start;
     next_ctrl.handler_end = h_end;
     next_ctrl.saved_local_init = st.local_init;
+    next_ctrl.ext_init_log_mark = st.ext_init_undo.len as! u32;
     st.ctrl.push(next_ctrl);
     return WasmError.Ok;
 }
@@ -747,6 +773,7 @@ fn compile_block_open(mod: Module&, st: CompState&, code: const u8[:], ip: i64&,
     next_ctrl.unreachable = false;
     next_ctrl.dead = dead;
     next_ctrl.saved_local_init = st.local_init;
+    next_ctrl.ext_init_log_mark = st.ext_init_undo.len as! u32;
     st.ctrl.push(next_ctrl);
     return WasmError.Ok;
 }
@@ -782,7 +809,7 @@ fn compile_else(mod: Module&, st: CompState&) -> WasmError {
     guard cur_idx < st.ctrl.len else { return WasmError.ValidationFailed; }
     st.ctrl[cur_idx].unreachable = false;
     st.ctrl[cur_idx].dead = parent_dead;
-    st.local_init = f.saved_local_init;
+    restore_local_init(st, f);
     let f_bd: i64 = f.base_depth;
     if f_bd >= 0 && f_bd <= st.vstack.len {
         st.vstack.resize(f_bd);
@@ -871,7 +898,7 @@ fn compile_end(mod: Module&, st: CompState&, at_eof: bool) -> WasmError, bool {
         patch_fixups(mod, st, cur_idx, end_pc);
     }
     st.ctrl.pop();
-    st.local_init = closed.saved_local_init;
+    restore_local_init(st, closed);
     let c_bd: i64 = closed.base_depth;
     if c_bd >= 0 && c_bd <= st.vstack.len {
         st.vstack.resize(c_bd);

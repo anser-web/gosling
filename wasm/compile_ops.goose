@@ -449,7 +449,9 @@ fn compile_throw(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
             guard ai >= 0 && ai < st.vstack.len else { return WasmError.ValidationFailed; }
             emit_move_to(mod.ir, mod.const64, st, base + (j as! u8), st.vstack[ai]);
         }
-        let _ = emit_ir(mod.ir, st, IrInstr { op: IrOp.Throw, r0: base, r1: p_cnt as! u8, imm: tag_idx, .. });
+        let fuel = ir_fuel_byte(st.block_ops);
+        st.block_ops = 0;
+        let _ = emit_ir(mod.ir, st, IrInstr { op: IrOp.Throw, r0: base, r1: p_cnt as! u8, r2: fuel, imm: tag_idx });
     }
     mark_unreachable(st);
     return WasmError.Ok;
@@ -652,7 +654,9 @@ fn compile_non_ctrl_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&
             guard ok else { return WasmError.TypeValidationFailed; }
             if !cur_dead(st) {
                 let r_v = ensure_in_reg(mod.ir, mod.const64, st, v, st.vstack.len);
-                let _ = emit_ir(mod.ir, st, IrInstr { op: IrOp.ThrowRef, r1: r_v, .. });
+                let fuel = ir_fuel_byte(st.block_ops);
+                st.block_ops = 0;
+                let _ = emit_ir(mod.ir, st, IrInstr { op: IrOp.ThrowRef, r1: r_v, r2: fuel, .. });
             }
             mark_unreachable(st);
             return WasmError.Ok;
@@ -703,7 +707,7 @@ fn compile_non_ctrl_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&
             let li: i64 = l_idx;
             let lvt, lrq, ok_vt = lookup_local_type(mod.type_vals[..], mod.type_quals[..], mod.local_decls[..], st, li);
             guard ok_l && ok_vt else { return WasmError.ValidationFailed; }
-            guard local_is_init(st, li) else { return WasmError.TypeValidationFailed; }
+            guard local_is_init(st, li, lrq) else { return WasmError.TypeValidationFailed; }
             if st.ext_locals {
                 let dst = if cur_dead(st) { 0 } else { home_slot(st, st.vstack.len) };
                 let slot_off = (MAX_FRAME_SLOTS + li) as! u32;
@@ -818,7 +822,9 @@ fn compile_non_ctrl_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&
             let v, ok = pop_any(st);
             guard ok && (v.poly || is_ref_type(v.vt)) else { return WasmError.TypeValidationFailed; }
             if v.poly {
-                guard push_vslot(st, VSlot { kind: VK_TEMP, vt: ValType.FuncRef, rq: REFQ_NON_NULL, poly: true, .. }) else {
+                guard push_vslot(
+                    st, VSlot { kind: VK_TEMP, vt: ValType.FuncRef, rq: REFQ_NON_NULL | REFQ_POLY_REF, poly: true, .. },
+                ) else {
                     return WasmError.ValidationFailed;
                 }
                 return WasmError.Ok;

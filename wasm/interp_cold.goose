@@ -18,11 +18,76 @@ import .wasi;
 import .state;
 import .vfs;
 
+// Verifies that an imported function's declared Wasm signature matches exact expected parameter and result types.
+checkfree fn check_import_sig(
+    mod:         const Module&,
+    type_idx:    u32,
+    exp_params:  const ValType[:],
+    exp_results: const ValType[:],
+) -> bool {
+    let ti: i64 = type_idx;
+    guard ti >= 0 && ti < mod.types.len else { return false; }
+    let ft = mod.types[ti];
+    let p_len: i64 = ft.param_len;
+    let r_len: i64 = ft.result_len;
+    guard p_len == exp_params.len && r_len == exp_results.len else { return false; }
+    let ps: i64 = ft.param_start;
+    let pe = ps + p_len;
+    let rs: i64 = ft.result_start;
+    let re = rs + r_len;
+    guard ps >= 0 && ps <= pe && pe <= mod.type_vals.len && rs >= 0 && rs <= re && re <= mod.type_vals.len else {
+        return false;
+    }
+    return mod.type_vals[ps..pe] == exp_params && mod.type_vals[rs..re] == exp_results;
+}
+
+// Validates that `wasi_snapshot_preview1.<name>` matches the exact WASI Preview 1 ABI signature.
+checkfree fn check_wasi_import_sig(mod: const Module&, type_idx: u32, name: const u8[:]) -> bool {
+    let r_none: ValType[0] = [];
+    let r_i32:  ValType[1] = [ValType.I32];
+    let p_1i:   ValType[1] = [ValType.I32];
+    let p_2i:   ValType[2] = [ValType.I32, ValType.I32];
+    let p_3i:   ValType[3] = [ValType.I32, ValType.I32, ValType.I32];
+    let p_4i:   ValType[4] = [ValType.I32, ValType.I32, ValType.I32, ValType.I32];
+    let p_5i:   ValType[5] = [ValType.I32, ValType.I32, ValType.I32, ValType.I32, ValType.I32];
+    let p_6i:   ValType[6] = [ValType.I32, ValType.I32, ValType.I32, ValType.I32, ValType.I32, ValType.I32];
+    let p_seek: ValType[4] = [ValType.I32, ValType.I64, ValType.I32, ValType.I32];
+    let p_clk:  ValType[3] = [ValType.I32, ValType.I64, ValType.I32];
+    let p_rdir: ValType[5] = [ValType.I32, ValType.I32, ValType.I32, ValType.I64, ValType.I32];
+    let p_open: ValType[9] = [
+        ValType.I32, ValType.I32, ValType.I32, ValType.I32, ValType.I32,
+        ValType.I64, ValType.I64, ValType.I32, ValType.I32,
+    ];
+    if name == "proc_exit" { return check_import_sig(mod, type_idx, p_1i[..], r_none[..]); }
+    if name == "fd_close" { return check_import_sig(mod, type_idx, p_1i[..], r_i32[..]); }
+    if name == "fd_fdstat_get" || name == "fd_prestat_get" || name == "fd_filestat_get"
+        || name == "random_get" || name == "environ_sizes_get" || name == "environ_get"
+        || name == "args_sizes_get" || name == "args_get" || name == "sock_shutdown"
+    {
+        return check_import_sig(mod, type_idx, p_2i[..], r_i32[..]);
+    }
+    if name == "fd_prestat_dir_name" { return check_import_sig(mod, type_idx, p_3i[..], r_i32[..]); }
+    if name == "fd_write" || name == "fd_read" || name == "poll_oneoff" {
+        return check_import_sig(mod, type_idx, p_4i[..], r_i32[..]);
+    }
+    if name == "fd_seek" { return check_import_sig(mod, type_idx, p_seek[..], r_i32[..]); }
+    if name == "clock_time_get" { return check_import_sig(mod, type_idx, p_clk[..], r_i32[..]); }
+    if name == "path_filestat_get" || name == "sock_send" {
+        return check_import_sig(mod, type_idx, p_5i[..], r_i32[..]);
+    }
+    if name == "fd_readdir" { return check_import_sig(mod, type_idx, p_rdir[..], r_i32[..]); }
+    if name == "sock_recv" { return check_import_sig(mod, type_idx, p_6i[..], r_i32[..]); }
+    if name == "path_open" { return check_import_sig(mod, type_idx, p_open[..], r_i32[..]); }
+    return false;
+}
+
 // Dispatches an imported WASI Preview 1 host function directly from/to register slots.
 fn dispatch_import_regs(inst: Instance&, mod: const Module&, imp_idx: u32, base: i64) -> TrapCode {
     guard imp_idx < mod.import_funcs.len else { return TrapCode.InvalidFunctionIndex; }
     let imp = mod.import_funcs[imp_idx as i64];
     guard imp.module_name[..] == "wasi_snapshot_preview1" else { return TrapCode.HostTrap; }
+    let name = imp.field_name[..];
+    guard check_wasi_import_sig(mod, imp.type_idx, name) else { return TrapCode.IncompatibleImportType; }
     guard base >= 0 && base <= inst.regs.len - 9 else { return TrapCode.ValueStackExhausted; }
     let r = inst.regs[base..base + 9];
 
@@ -32,7 +97,6 @@ fn dispatch_import_regs(inst: Instance&, mod: const Module&, imp_idx: u32, base:
     let a3 = (r[3] as! u32) as! i32;
     let a4 = (r[4] as! u32) as! i32;
     let a5 = (r[5] as! u32) as! i32;
-    let name = imp.field_name[..];
 
     if name == "proc_exit" {
         wasi_proc_exit(inst.wasi, a0);
@@ -167,7 +231,7 @@ fn find_fn_frame_slots(mod: const Module&, pc: i64) -> i64 {
         let f = mod.funcs[i];
         let st: i64 = f.ir_start;
         let ln: i64 = f.ir_len;
-        if pc >= st && pc <= st + ln {
+        if pc >= st && pc < st + ln {
             return max(f.frame_slots as i64, MAX_FRAME_SLOTS);
         }
     }
@@ -217,7 +281,6 @@ fn charge_bulk_fuel(exec: ExecState&, count: u32) -> bool {
     let cost: u64 = (count as u64) >> 6;
     if cost == 0 { return true; }
     if exec.fuel < cost {
-        exec.fuel = 0;
         return false;
     }
     exec.fuel -= cost;
@@ -391,8 +454,16 @@ fn exec_cold_bulk(inst: Instance&, mod: const Module&, exec: ExecState&, fp: i64
             guard base >= 0 && base <= end && end <= mod.elem_funcs.len else {
                 return TrapCode.TableOutOfBounds;
             }
-            for fn_idx, i in mod.elem_funcs[base..end] {
-                let t_set = inst_table_set(inst, tbl_idx, dst + (i as! u32), fn_idx);
+            guard charge_bulk_fuel(exec, count) else { return TrapCode.OutOfFuel; }
+            for raw, i in mod.elem_funcs[base..end] {
+                let resolved = if raw != (REF_NULL_BITS as! u32) && (raw & ELEM_GLOBAL_FLAG) != 0 {
+                    let gi: i64 = raw & 0x7FFFFFFF;
+                    guard gi >= 0 && gi < inst.globals.len else { return TrapCode.InvalidGlobalIndex; }
+                    inst.globals[gi] as! u32
+                } else {
+                    raw
+                };
+                let t_set = inst_table_set(inst, tbl_idx, dst + (i as! u32), resolved);
                 guard t_set == TrapCode.None else { return t_set; }
             }
             return TrapCode.None;
@@ -412,9 +483,16 @@ fn exec_cold_bulk(inst: Instance&, mod: const Module&, exec: ExecState&, fp: i64
             if dt64 { guard fregs[ins.r0] <= 0xFFFFFFFF else { return TrapCode.TableOutOfBounds; } }
             if st64 { guard fregs[ins.r1] <= 0xFFFFFFFF else { return TrapCode.TableOutOfBounds; } }
             if dt64 && st64 { guard fregs[ins.r2] <= 0xFFFFFFFF else { return TrapCode.TableOutOfBounds; } }
-            return inst_table_copy(
-                inst, dst_t, src_t, fregs[ins.r0] as! u32, fregs[ins.r1] as! u32, fregs[ins.r2] as! u32,
-            );
+            let dst = fregs[ins.r0] as! u32;
+            let src = fregs[ins.r1] as! u32;
+            let cnt = fregs[ins.r2] as! u32;
+            guard (dst as u64) + cnt <= inst_table_size(inst, dst_t)
+                && (src as u64) + cnt <= inst_table_size(inst, src_t)
+            else {
+                return TrapCode.TableOutOfBounds;
+            }
+            guard charge_bulk_fuel(exec, cnt) else { return TrapCode.OutOfFuel; }
+            return inst_table_copy(inst, dst_t, src_t, dst, src, cnt);
         },
         OP_FC_TABLE_GROW => {
             let ti: i64 = seg_idx;
@@ -443,7 +521,11 @@ fn exec_cold_bulk(inst: Instance&, mod: const Module&, exec: ExecState&, fp: i64
                     return TrapCode.TableOutOfBounds;
                 }
             }
-            return inst_table_fill(inst, seg_idx, fregs[ins.r0] as! u32, fregs[ins.r1] as! u32, fregs[ins.r2] as! u32);
+            let dst = fregs[ins.r0] as! u32;
+            let cnt = fregs[ins.r2] as! u32;
+            guard (dst as u64) + cnt <= inst_table_size(inst, seg_idx) else { return TrapCode.TableOutOfBounds; }
+            guard charge_bulk_fuel(exec, cnt) else { return TrapCode.OutOfFuel; }
+            return inst_table_fill(inst, seg_idx, dst, fregs[ins.r1] as! u32, cnt);
         },
         _ => { return TrapCode.UnsupportedOpcode; },
     }
@@ -531,6 +613,7 @@ fn enter_tail_callee(
         let need_slots = max(max(p_cnt, r_cnt), 6);
 
         var target_base: i64 = exec.base_fp;
+        exec.host_ret_cnt = 0;
         if exec.csp <= 0 {
             exec.active = false;
         } else {
@@ -541,7 +624,16 @@ fn enter_tail_callee(
             }
             let cf = inst.fast_frames[abs_csp];
             let prev_abs_fp = exec.base_fp + cf.prev_fp;
-            target_base = prev_abs_fp + cf.ret_slot;
+            let caller_slots = find_fn_frame_slots(mod, max((cf.return_pc as i64) - 1, 0));
+            let ret_slot_i: i64 = cf.ret_slot;
+            if caller_slots > MAX_FRAME_SLOTS && ret_slot_i + need_slots > MAX_FRAME_SLOTS {
+                target_base = prev_abs_fp + caller_slots;
+                exec.host_ret_src = target_base;
+                exec.host_ret_dst = prev_abs_fp + ret_slot_i;
+                exec.host_ret_cnt = r_cnt;
+            } else {
+                target_base = prev_abs_fp + ret_slot_i;
+            }
             exec.fp = cf.prev_fp;
             exec.pc = cf.return_pc;
         }
@@ -562,6 +654,7 @@ fn enter_tail_callee(
             }
         }
         inst.fuel_remaining = exec.fuel;
+        exec.last_inst_fuel = exec.fuel;
         return true, StepEvent {
             kind:       StepKind.HostCall,
             import_idx: target_func,

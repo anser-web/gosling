@@ -295,11 +295,13 @@ fn linker_init(
 }
 
 checkfree fn cross_qual_equals(
-    a_vals:  const ValType[:],
     a_types: const FuncType[:],
+    a_vals:  const ValType[:],
+    a_quals: const u32[:],
     a_rq:    u32,
-    b_vals:  const ValType[:],
     b_types: const FuncType[:],
+    b_vals:  const ValType[:],
+    b_quals: const u32[:],
     b_rq:    u32,
 ) -> bool {
     guard (a_rq & REFQ_NON_NULL) == (b_rq & REFQ_NON_NULL)
@@ -310,77 +312,7 @@ checkfree fn cross_qual_equals(
     if (a_rq & REFQ_CONCRETE) == 0 { return true; }
     let ai: i64 = a_rq & REFQ_IDX_MASK;
     let bi: i64 = b_rq & REFQ_IDX_MASK;
-    guard ai >= 0 && ai < a_types.len && bi >= 0 && bi < b_types.len else { return false; }
-    let at = a_types[ai];
-    let bt = b_types[bi];
-    guard at.param_len == bt.param_len && at.result_len == bt.result_len
-        && at.rec_size == bt.rec_size && at.rec_pos == bt.rec_pos
-    else {
-        return false;
-    }
-    let ap_s: i64 = at.param_start;
-    let bp_s: i64 = bt.param_start;
-    let ap_e = ap_s + at.param_len;
-    let bp_e = bp_s + bt.param_len;
-    guard ap_s >= 0 && ap_s <= ap_e && ap_e <= a_vals.len && bp_s >= 0 && bp_s <= bp_e && bp_e <= b_vals.len else {
-        return false;
-    }
-    guard a_vals[ap_s..ap_e] == b_vals[bp_s..bp_e] else { return false; }
-    let ar_s: i64 = at.result_start;
-    let br_s: i64 = bt.result_start;
-    let ar_e = ar_s + at.result_len;
-    let br_e = br_s + bt.result_len;
-    guard ar_s >= 0 && ar_s <= ar_e && ar_e <= a_vals.len && br_s >= 0 && br_s <= br_e && br_e <= b_vals.len else {
-        return false;
-    }
-    return a_vals[ar_s..ar_e] == b_vals[br_s..br_e];
-}
-
-checkfree fn cross_func_type_equals(
-    a_vals:  const ValType[:],
-    a_quals: const u32[:],
-    a_types: const FuncType[:],
-    a:       const FuncType&,
-    b_vals:  const ValType[:],
-    b_quals: const u32[:],
-    b_types: const FuncType[:],
-    b:       const FuncType&,
-) -> bool {
-    guard a.param_len == b.param_len && a.result_len == b.result_len
-        && a.rec_size == b.rec_size && a.rec_pos == b.rec_pos
-    else {
-        return false;
-    }
-    let ap_s:  i64 = a.param_start;
-    let bp_s:  i64 = b.param_start;
-    let p_len: i64 = a.param_len;
-    let ap_e = ap_s + p_len;
-    let bp_e = bp_s + p_len;
-    guard ap_s >= 0 && ap_s <= ap_e && ap_e <= a_vals.len && ap_e <= a_quals.len else { return false; }
-    guard bp_s >= 0 && bp_s <= bp_e && bp_e <= b_vals.len && bp_e <= b_quals.len else { return false; }
-    guard a_vals[ap_s..ap_e] == b_vals[bp_s..bp_e] else { return false; }
-    let aq_p = a_quals[ap_s..ap_e];
-    let bq_p = b_quals[bp_s..bp_e];
-    guard aq_p.len == p_len && bq_p.len == p_len else { return false; }
-    for k in p_len {
-        guard cross_qual_equals(a_vals, a_types, aq_p[k], b_vals, b_types, bq_p[k]) else { return false; }
-    }
-
-    let ar_s:  i64 = a.result_start;
-    let br_s:  i64 = b.result_start;
-    let r_len: i64 = a.result_len;
-    let ar_e = ar_s + r_len;
-    let br_e = br_s + r_len;
-    guard ar_s >= 0 && ar_s <= ar_e && ar_e <= a_vals.len && ar_e <= a_quals.len else { return false; }
-    guard br_s >= 0 && br_s <= br_e && br_e <= b_vals.len && br_e <= b_quals.len else { return false; }
-    guard a_vals[ar_s..ar_e] == b_vals[br_s..br_e] else { return false; }
-    let aq_r = a_quals[ar_s..ar_e];
-    let bq_r = b_quals[br_s..br_e];
-    guard aq_r.len == r_len && bq_r.len == r_len else { return false; }
-    for k in r_len {
-        guard cross_qual_equals(a_vals, a_types, aq_r[k], b_vals, b_types, bq_r[k]) else { return false; }
-    }
-    return true;
+    return types_iso_equal(a_types, a_vals, a_quals, ai, b_types, b_vals, b_quals, bi, false, 0);
 }
 
 fn linker_lookup_reg(linker: const Linker&, mod_name: const u8[:], field_name: const u8[:]) -> LinkedExport, bool {
@@ -474,9 +406,10 @@ fn linker_resolve_imports(
                 guard src_ti >= 0 && src_ti < src.types.len && exp_ti >= 0 && exp_ti < mod.types.len else {
                     return TrapCode.IncompatibleImportType;
                 }
-                guard cross_func_type_equals(
-                    src.type_vals[..], src.type_quals[..], src.types[..], src.types[src_ti],
-                    mod.type_vals[..], mod.type_quals[..], mod.types[..], mod.types[exp_ti],
+                guard type_is_subtype_cross(
+                    mod.types[..], mod.type_vals[..], mod.type_quals[..], exp_ti,
+                    src.types[..], src.type_vals[..], src.type_quals[..], src_ti,
+                    false,
                 ) else {
                     return TrapCode.IncompatibleImportType;
                 }
@@ -490,8 +423,8 @@ fn linker_resolve_imports(
                     return TrapCode.IncompatibleImportType;
                 }
                 guard cross_qual_equals(
-                    src.type_vals[..], src.types[..], imp.ref_qual,
-                    mod.type_vals[..], mod.types[..], exp_tt.ref_qual,
+                    src.types[..], src.type_vals[..], src.type_quals[..], imp.ref_qual,
+                    mod.types[..], mod.type_vals[..], mod.type_quals[..], exp_tt.ref_qual,
                 ) else {
                     return TrapCode.IncompatibleImportType;
                 }
@@ -528,8 +461,8 @@ fn linker_resolve_imports(
                 if is_ref_type(exp_gt.val_type) {
                     if exp_gt.is_mut {
                         guard cross_qual_equals(
-                            src.type_vals[..], src.types[..], imp.global_type.ref_qual,
-                            mod.type_vals[..], mod.types[..], exp_gt.ref_qual,
+                            src.types[..], src.type_vals[..], src.type_quals[..], imp.global_type.ref_qual,
+                            mod.types[..], mod.type_vals[..], mod.type_quals[..], exp_gt.ref_qual,
                         ) else {
                             return TrapCode.IncompatibleImportType;
                         }
@@ -541,9 +474,10 @@ fn linker_resolve_imports(
                         }
                         if (ir & REFQ_CONCRETE) != 0 {
                             guard (er & REFQ_CONCRETE) != 0
-                                && cross_qual_equals(
-                                    src.type_vals[..], src.types[..], ir & (~REFQ_NON_NULL),
-                                    mod.type_vals[..], mod.types[..], er & (~REFQ_NON_NULL),
+                                && type_is_subtype_cross(
+                                    mod.types[..], mod.type_vals[..], mod.type_quals[..], er & REFQ_IDX_MASK,
+                                    src.types[..], src.type_vals[..], src.type_quals[..], ir & REFQ_IDX_MASK,
+                                    false,
                                 )
                             else {
                                 return TrapCode.IncompatibleImportType;
@@ -561,9 +495,10 @@ fn linker_resolve_imports(
                 guard src_ti >= 0 && src_ti < src.types.len && exp_ti >= 0 && exp_ti < mod.types.len else {
                     return TrapCode.IncompatibleImportType;
                 }
-                guard cross_func_type_equals(
-                    src.type_vals[..], src.type_quals[..], src.types[..], src.types[src_ti],
-                    mod.type_vals[..], mod.type_quals[..], mod.types[..], mod.types[exp_ti],
+                guard types_iso_equal(
+                    src.types[..], src.type_vals[..], src.type_quals[..], src_ti,
+                    mod.types[..], mod.type_vals[..], mod.type_quals[..], exp_ti,
+                    false, 0,
                 ) else {
                     return TrapCode.IncompatibleImportType;
                 }
@@ -830,16 +765,17 @@ fn linker_drive_exec(
                 let tr_i = linker_dispatch_host(mod, inst, ev.import_idx, ev.args_base);
                 guard tr_i == TrapCode.None else { return tr_i; }
             },
-            MemoryGrow => {
-                let prev = inst_memory_grow(inst, ev.grow_mem_idx, ev.grow_delta);
-                let gdst = ev.grow_dst;
-                if gdst >= 0 && gdst < inst.regs.len {
-                    inst.regs[gdst] = prev as! u32;
-                }
-            },
+            MemoryGrow => { complete_memory_grow_event(inst, ev); },
         }
     }
     return TrapCode.None;
+}
+
+inline fn remap_ref_qual(rq: u32, type_base: u32) -> u32 {
+    if (rq & REFQ_CONCRETE) != 0 {
+        return (rq & (~REFQ_IDX_MASK)) | (((rq & REFQ_IDX_MASK) + type_base) & REFQ_IDX_MASK);
+    }
+    return rq;
 }
 
 // Instantiates validated module `src` (parsed with `for_linking = true`) into `(linker, mod, inst, jit)`,
@@ -883,6 +819,67 @@ fn linker_instantiate(
     }
 
     // 2. Append types, defined memories, defined tables, and function index mappings.
+    // Save store lengths so any failure/trap rolls back this module's unexposed store allocations
+    // (preserving side effects to pre-existing imported memories/tables/globals per W3C Section 4.5.4).
+    let saved_types = mod.types.len;
+    let saved_tvals = mod.type_vals.len;
+    let saved_tquals = mod.type_quals.len;
+    let saved_mems = mod.memories.len;
+    let saved_tbls = mod.tables.len;
+    let saved_tags = mod.tags.len;
+    let saved_globals = mod.globals.len;
+    let saved_raw = mod.raw_wasm.len;
+    let saved_locals = mod.local_decls.len;
+    let saved_c64_used = linker.const64_used;
+    let saved_ir = mod.ir.len;
+    let saved_bt = mod.br_tables.len;
+    let saved_btgt = mod.br_targets.len;
+    let saved_exnh = mod.exn_handlers.len;
+    let saved_funcs = mod.funcs.len;
+    let saved_dseg = mod.data_segments.len;
+    let saved_eseg = mod.elem_segments.len;
+    let saved_efn = mod.elem_funcs.len;
+    let saved_ig = inst.globals.len;
+    let saved_ighi = inst.globals_hi.len;
+    let saved_emems = inst.ext_mems.len;
+    let saved_embytes = inst.ext_mem_bytes.len;
+    let saved_etbls = inst.ext_tbls.len;
+    let saved_etelems = inst.ext_tbl_elems.len;
+    let saved_dd = inst.data_dropped.len;
+    let saved_ed = inst.elem_dropped.len;
+    let saved_exps = linker.mod_exports.len;
+    var committed = false;
+    defer if !committed {
+        if mod.types.len > saved_types { mod.types.resize(saved_types, FuncType { .. }); }
+        if mod.type_vals.len > saved_tvals { mod.type_vals.resize(saved_tvals, ValType.I32); }
+        if mod.type_quals.len > saved_tquals { mod.type_quals.resize(saved_tquals, 0); }
+        if mod.memories.len > saved_mems { mod.memories.resize(saved_mems, MemoryType { .. }); }
+        if mod.tables.len > saved_tbls { mod.tables.resize(saved_tbls, TableType { .. }); }
+        if mod.tags.len > saved_tags { mod.tags.resize(saved_tags, TagItem { .. }); }
+        if mod.globals.len > saved_globals { mod.globals.resize(saved_globals, GlobalItem { .. }); }
+        if mod.raw_wasm.len > saved_raw { mod.raw_wasm.resize(saved_raw, 0); }
+        if mod.local_decls.len > saved_locals { mod.local_decls.resize(saved_locals, LocalDecl { .. }); }
+        linker.const64_used = saved_c64_used;
+        if mod.ir.len > saved_ir { mod.ir.resize(saved_ir); }
+        if mod.br_tables.len > saved_bt { mod.br_tables.resize(saved_bt, BrTableDesc { .. }); }
+        if mod.br_targets.len > saved_btgt { mod.br_targets.resize(saved_btgt, 0); }
+        if mod.exn_handlers.len > saved_exnh { mod.exn_handlers.resize(saved_exnh, ExnHandler { .. }); }
+        if mod.funcs.len > saved_funcs { mod.funcs.resize(saved_funcs, FunctionBody { .. }); }
+        if mod.data_segments.len > saved_dseg { mod.data_segments.resize(saved_dseg, DataSegment { .. }); }
+        if mod.elem_segments.len > saved_eseg { mod.elem_segments.resize(saved_eseg, ElementSegment { .. }); }
+        if mod.elem_funcs.len > saved_efn { mod.elem_funcs.resize(saved_efn, 0); }
+        if inst.globals.len > saved_ig { inst.globals.resize(saved_ig, 0); }
+        if inst.globals_hi.len > saved_ighi { inst.globals_hi.resize(saved_ighi, 0); }
+        if inst.ext_mems.len > saved_emems { inst.ext_mems.resize(saved_emems, ExtMemDesc { .. }); }
+        if inst.ext_mem_bytes.len > saved_embytes { inst.ext_mem_bytes.resize(saved_embytes, 0); }
+        if inst.ext_tbls.len > saved_etbls { inst.ext_tbls.resize(saved_etbls, ExtTableDesc { .. }); }
+        if inst.ext_tbl_elems.len > saved_etelems { inst.ext_tbl_elems.resize(saved_etelems, 0); }
+        if inst.data_dropped.len > saved_dd { inst.data_dropped.resize(saved_dd, false); }
+        if inst.elem_dropped.len > saved_ed { inst.elem_dropped.resize(saved_ed, false); }
+        if linker.mod_exports.len > saved_exps { linker.mod_exports.resize(saved_exps, LinkedExport { .. }); }
+        linker.jit_dirty = true;
+    };
+
     let type_base = mod.types.len as! u32;
     for &ft in src.types {
         let ps = mod.type_vals.len as! u32;
@@ -893,13 +890,7 @@ fn linker_instantiate(
         }
         for k in s_ps..s_pe {
             mod.type_vals.push(src.type_vals[k]);
-            let rq = src.type_quals[k];
-            let mrq = if (rq & REFQ_CONCRETE) != 0 {
-                (rq & (~REFQ_IDX_MASK)) | (((rq & REFQ_IDX_MASK) + type_base) & REFQ_IDX_MASK)
-            } else {
-                rq
-            };
-            mod.type_quals.push(mrq);
+            mod.type_quals.push(remap_ref_qual(src.type_quals[k], type_base));
         }
         let rs = mod.type_vals.len as! u32;
         let s_rs: i64 = ft.result_start;
@@ -909,15 +900,10 @@ fn linker_instantiate(
         }
         for k in s_rs..s_re {
             mod.type_vals.push(src.type_vals[k]);
-            let rq = src.type_quals[k];
-            let mrq = if (rq & REFQ_CONCRETE) != 0 {
-                (rq & (~REFQ_IDX_MASK)) | (((rq & REFQ_IDX_MASK) + type_base) & REFQ_IDX_MASK)
-            } else {
-                rq
-            };
-            mod.type_quals.push(mrq);
+            mod.type_quals.push(remap_ref_qual(src.type_quals[k], type_base));
         }
         type_map.push(mod.types.len as! u32);
+        let mapped_sup: i32 = if ft.super_idx >= 0 { ft.super_idx + (type_base as! i32) } else { -1 };
         mod.types.push(FuncType {
             param_start:  ps,
             param_len:    ft.param_len,
@@ -925,6 +911,8 @@ fn linker_instantiate(
             result_len:   ft.result_len,
             rec_size:     ft.rec_size,
             rec_pos:      ft.rec_pos,
+            super_idx:    mapped_sup,
+            is_final:     ft.is_final,
         });
     }
 
@@ -952,7 +940,9 @@ fn linker_instantiate(
         ) else {
             return -1, TrapCode.TableOutOfBounds;
         }
-        mod.tables.push(t);
+        var mt = t;
+        mt.ref_qual = remap_ref_qual(t.ref_qual, type_base);
+        mod.tables.push(mt);
         tbl_map.push(dst_ti);
     }
 
@@ -1004,8 +994,10 @@ fn linker_instantiate(
         }
         let dst_gi = mod.globals.len as! u32;
         global_map.push(dst_gi);
+        var mgt = g.global_type;
+        mgt.ref_qual = remap_ref_qual(g.global_type.ref_qual, type_base);
         mod.globals.push(GlobalItem {
-            global_type:     g.global_type,
+            global_type:     mgt,
             init_val:        Val { kind: g.global_type.val_type, bits: val_bits, bits_hi: val_hi },
             init_global_idx: -1,
             is_import:       false,
@@ -1015,11 +1007,34 @@ fn linker_instantiate(
         inst.globals_hi.push(val_hi);
     }
 
+    // Apply Wasm 3.0 table init expressions on defined tables now that func_map & globals are ready.
+    guard it_s >= 0 && it_s <= src.tables.len else { return -1, TrapCode.InvalidCodeBody; }
+    for &t, off in src.tables[it_s..] {
+        if t.has_init && t.limits.min > 0 {
+            let dst_ti = map_u32(tbl_map[..], (it_s + off) as! u32);
+            let iv: u32 = if t.init_global_idx >= 0 {
+                let mg = map_u32(global_map[..], t.init_global_idx as! u32) as i64;
+                guard mg >= 0 && mg < inst.globals.len else { return -1, TrapCode.InvalidGlobalIndex; }
+                inst.globals[mg] as! u32
+            } else if t.init_is_func {
+                map_u32(func_map[..], t.init_val)
+            } else {
+                t.init_val
+            };
+            let tr_tf = inst_table_fill(inst, dst_ti, 0, iv, t.limits.min);
+            guard tr_tf == TrapCode.None else { return -1, tr_tf; }
+        }
+    }
+
     // 4. Merge raw_wasm, local_decls, const64, br_tables, br_targets, segments, funcs, and remapped IR.
     let raw_base = mod.raw_wasm.len as! u32;
     mod.raw_wasm.append(src.raw_wasm[..]);
     let local_base = mod.local_decls.len as! u32;
-    for &ld in src.local_decls { mod.local_decls.push(ld); }
+    for &ld in src.local_decls {
+        var mld = ld;
+        mld.ref_qual = remap_ref_qual(ld.ref_qual, type_base);
+        mod.local_decls.push(mld);
+    }
 
     let const64_base = linker.const64_used as! u32;
     for cv in src.const64 { let _ = linker_push_const64(linker, mod, cv); }
@@ -1117,7 +1132,12 @@ fn linker_instantiate(
     }
     linker.jit_dirty = true;
 
-    // 5. Initialize active elem segments first, then active data segments (W3C Wasm 2.0 Section 4.5.4).
+    // 5. Commit store allocations before active elem/data writes and `start` (W3C Section 4.5.4):
+    // once active elem writes publish function indices into imported tables, those store functions must stay live
+    // even if a later segment or `start` traps. Pre-Step-5 failures (imports, limits, const exprs) still roll back.
+    committed = true;
+
+    // Initialize active elem segments first, then active data segments (W3C Wasm 2.0 Section 4.5.4).
     let eb_i: i64 = elem_seg_base;
     guard eb_i >= 0 && eb_i <= mod.elem_segments.len else { return -1, TrapCode.TableOutOfBounds; }
     for &seg in mod.elem_segments[eb_i..] {

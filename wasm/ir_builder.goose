@@ -33,26 +33,27 @@ struct VSlot {
 }
 
 struct CompCtrl {
-    kind:             u8      = CTRL_KIND_FUNC,
-    single_res:       ValType = ValType.EmptyBlock,
-    single_res_rq:    u32     = 0,
-    has_single_res:   bool    = false,
-    has_else:         bool    = false,
-    unreachable:      bool    = false,
-    dead:             bool    = false,
-    start_pc:         u32     = 0,
-    if_br_idx:        i32     = -1,
-    base_depth:       i32     = 0,
-    param_start:      u32     = 0,
-    params_arity:     u32     = 0,
-    res_start:        u32     = 0,
-    results_arity:    u32     = 0,
-    ir_fixup_head:    i32     = -1,
-    tbl_fixup_head:   i32     = -1,
-    catch_fixup_head: i32     = -1,
-    handler_start:    u32     = 0,
-    handler_end:      u32     = 0,
-    saved_local_init: u64[4]  = [0, 0, 0, 0],
+    kind:              u8      = CTRL_KIND_FUNC,
+    single_res:        ValType = ValType.EmptyBlock,
+    single_res_rq:     u32     = 0,
+    has_single_res:    bool    = false,
+    has_else:          bool    = false,
+    unreachable:       bool    = false,
+    dead:              bool    = false,
+    start_pc:          u32     = 0,
+    if_br_idx:         i32     = -1,
+    base_depth:        i32     = 0,
+    param_start:       u32     = 0,
+    params_arity:      u32     = 0,
+    res_start:         u32     = 0,
+    results_arity:     u32     = 0,
+    ir_fixup_head:     i32     = -1,
+    tbl_fixup_head:    i32     = -1,
+    catch_fixup_head:  i32     = -1,
+    handler_start:     u32     = 0,
+    handler_end:       u32     = 0,
+    saved_local_init:  u64[4]  = [0, 0, 0, 0],
+    ext_init_log_mark: u32     = 0,
 }
 
 struct CompState {
@@ -75,6 +76,8 @@ struct CompState {
     local_fast:        ValType[64]    = default<ValType[64]>(),
     local_fast_rq:     u32[64]        = default<u32[64]>(),
     local_init:        u64[4]         = [0, 0, 0, 0],
+    ext_init:          u64[60]        = default<u64[60]>(),
+    ext_init_undo:     u16[..512]     = [],
     vstack:            VSlot[..256]   = [],
     ctrl:              CompCtrl[>..<] = [],
 }
@@ -106,22 +109,66 @@ fn reset_comp_state(
     st.slot_overflow = false;
     st.ext_locals = ext_locals;
     st.local_init = [0, 0, 0, 0];
+    if st.ext_init_undo.len > 0 { st.ext_init_undo.clear(); }
+    if num_locals > 256 { st.ext_init = default<u64[60]>(); }
     st.vstack.clear();
     if st.ctrl.len > 0 { st.ctrl.clear(); }
 }
 
-checkfree inline fn local_is_init(st: const CompState&, li: i64) -> bool {
-    guard li >= 0 && li < 256 else { return true; }
-    let w = li >> 6;
-    guard w >= 0 && w < st.local_init.len else { return true; }
-    return (st.local_init[w] & ((1 as u64) << ((li & 63) as! u64))) != 0;
+checkfree inline fn local_is_init(st: const CompState&, li: i64, rq: u32 = 0) -> bool {
+    guard li >= 0 else { return false; }
+    if li < 256 {
+        let w = li >> 6;
+        guard w >= 0 && w < st.local_init.len else { return false; }
+        return (st.local_init[w] & ((1 as u64) << ((li & 63) as! u64))) != 0;
+    }
+    if li < 4096 {
+        let ei = li - 256;
+        let ew = ei >> 6;
+        guard ew >= 0 && ew < st.ext_init.len else { return false; }
+        return (st.ext_init[ew] & ((1 as u64) << ((ei & 63) as! u64))) != 0;
+    }
+    return (rq & REFQ_NON_NULL) == 0;
 }
 
-checkfree inline fn local_mark_init(st: CompState&, li: i64) {
-    guard li >= 0 && li < 256 else { return; }
-    let w = li >> 6;
-    guard w >= 0 && w < st.local_init.len else { return; }
-    st.local_init[w] |= (1 as u64) << ((li & 63) as! u64);
+checkfree inline fn local_mark_init(st: CompState&, li: i64, record_undo: bool = true) {
+    guard li >= 0 else { return; }
+    if li < 256 {
+        let w = li >> 6;
+        guard w >= 0 && w < st.local_init.len else { return; }
+        st.local_init[w] |= (1 as u64) << ((li & 63) as! u64);
+        return;
+    }
+    if li < 4096 {
+        let ei = li - 256;
+        let ew = ei >> 6;
+        guard ew >= 0 && ew < st.ext_init.len else { return; }
+        let mask = (1 as u64) << ((ei & 63) as! u64);
+        if (st.ext_init[ew] & mask) == 0 {
+            if record_undo {
+                guard st.ext_init_undo.len < st.ext_init_undo.cap else { return; }
+                st.ext_init_undo.push(li as! u16);
+            }
+            st.ext_init[ew] |= mask;
+        }
+    }
+}
+
+checkfree fn restore_local_init(st: CompState&, cf: const CompCtrl&) {
+    st.local_init = cf.saved_local_init;
+    let mark: i64 = cf.ext_init_log_mark;
+    while st.ext_init_undo.len > mark && st.ext_init_undo.len > 0 {
+        let top_i = st.ext_init_undo.len - 1;
+        let li: i64 = st.ext_init_undo[top_i];
+        st.ext_init_undo.pop();
+        if li >= 256 && li < 4096 {
+            let ei = li - 256;
+            let ew = ei >> 6;
+            if ew >= 0 && ew < st.ext_init.len {
+                st.ext_init[ew] &= ~((1 as u64) << ((ei & 63) as! u64));
+            }
+        }
+    }
 }
 
 // Resolves local `li`'s `(ValType, RefQual)` in O(1) via inline 64-slot cache, falling back to `local_decls`.
@@ -388,7 +435,10 @@ fn pop_any(st: CompState&) -> VSlot, bool {
 fn pop_typed(st: CompState&, expected: ValType) -> VSlot, bool {
     let v, ok = pop_any(st);
     guard ok else { return VSlot { .. }, false; }
-    if v.poly { return VSlot { kind: v.kind, vt: expected, poly: true, reg: v.reg, .. }, true; }
+    if v.poly {
+        if (v.rq & REFQ_POLY_REF) != 0 && !is_ref_type(expected) { return VSlot { .. }, false; }
+        return VSlot { kind: v.kind, vt: expected, poly: true, reg: v.reg, .. }, true;
+    }
     guard v.vt == expected else { return VSlot { .. }, false; }
     return v, true;
 }
@@ -397,7 +447,10 @@ fn pop_typed(st: CompState&, expected: ValType) -> VSlot, bool {
 fn pop_typed_rq(mod: const Module&, st: CompState&, expected: ValType, exp_rq: u32) -> VSlot, bool {
     let v, ok = pop_any(st);
     guard ok else { return VSlot { .. }, false; }
-    if v.poly { return VSlot { kind: v.kind, vt: expected, rq: exp_rq, poly: true, reg: v.reg, .. }, true; }
+    if v.poly {
+        if (v.rq & REFQ_POLY_REF) != 0 && !is_ref_type(expected) { return VSlot { .. }, false; }
+        return VSlot { kind: v.kind, vt: expected, rq: exp_rq, poly: true, reg: v.reg, .. }, true;
+    }
     guard ref_type_matches(mod, v.vt, v.rq, expected, exp_rq) else { return VSlot { .. }, false; }
     return v, true;
 }
@@ -549,7 +602,11 @@ checkfree fn validate_ctrl_types(
         for &v, j in st.vstack[start..vlen] {
             let expected = if is_branch { ctrl_branch_vt(mod, cf, j) } else { ctrl_result_vt(mod, cf, j) };
             let exp_rq = if is_branch { ctrl_branch_rq(mod, cf, j) } else { ctrl_result_rq(mod, cf, j) };
-            if !v.poly && !ref_type_matches(mod, v.vt, v.rq, expected, exp_rq) { return false; }
+            if v.poly {
+                if (v.rq & REFQ_POLY_REF) != 0 && !is_ref_type(expected) { return false; }
+            } else if !ref_type_matches(mod, v.vt, v.rq, expected, exp_rq) {
+                return false;
+            }
         }
         return true;
     }
@@ -562,7 +619,11 @@ checkfree fn validate_ctrl_types(
             let expected = if is_branch { ctrl_branch_vt(mod, cf, j) } else { ctrl_result_vt(mod, cf, j) };
             let exp_rq = if is_branch { ctrl_branch_rq(mod, cf, j) } else { ctrl_result_rq(mod, cf, j) };
             let v = st.vstack[top];
-            if !v.poly && !ref_type_matches(mod, v.vt, v.rq, expected, exp_rq) { return false; }
+            if v.poly {
+                if (v.rq & REFQ_POLY_REF) != 0 && !is_ref_type(expected) { return false; }
+            } else if !ref_type_matches(mod, v.vt, v.rq, expected, exp_rq) {
+                return false;
+            }
         }
     }
     if require_exact_height && top != base { return false; }
@@ -676,6 +737,7 @@ fn add_catch_fixup(mod: Module&, st: CompState&, h_idx: i64, ctrl_idx: i64) -> b
 
 // Patches only the intrusive fixup chains targeting `ctrl_idx` in O(fixups_for_block), zero scratch memory.
 fn patch_fixups(mod: Module&, st: CompState&, ctrl_idx: i64, target_pc: u32) {
+    clear_peephole(st);
     guard ctrl_idx >= 0 && ctrl_idx < st.ctrl.len else { return; }
     let cf .= st.ctrl[ctrl_idx];
     var cur_ir = cf.ir_fixup_head;

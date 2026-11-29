@@ -61,7 +61,7 @@ fn validate_function(mod: Module&, st: CompState&, fn_idx: i64) -> WasmError {
         let vt = pvs[j];
         let rq = pqs[j];
         if vt == ValType.V128 { mod.uses_v128 = true; }
-        local_mark_init(st, loc_pos);
+        local_mark_init(st, loc_pos, false);
         loc_pos += 1;
         if fast_i < st.local_fast.len && fast_i < st.local_fast_rq.len {
             st.local_fast[fast_i] = vt;
@@ -81,9 +81,9 @@ fn validate_function(mod: Module&, st: CompState&, fn_idx: i64) -> WasmError {
         if decl.val_type == ValType.V128 { mod.uses_v128 = true; }
         let is_defaultable = (decl.ref_qual & REFQ_NON_NULL) == 0;
         let cnt_i: i64 = decl.count;
-        if is_defaultable && loc_pos < 256 {
-            let init_take = min(cnt_i, 256 - loc_pos);
-            for k in init_take { local_mark_init(st, loc_pos + k); }
+        if is_defaultable && loc_pos < 4096 {
+            let init_take = min(cnt_i, 4096 - loc_pos);
+            for k in init_take { local_mark_init(st, loc_pos + k, false); }
         }
         loc_pos += cnt_i;
         let take = min(cnt_i, st.local_fast.len - fast_i);
@@ -124,7 +124,7 @@ fn validate_function(mod: Module&, st: CompState&, fn_idx: i64) -> WasmError {
             let li: i64 = l_idx;
             let lvt, lrq, ok_vt = lookup_local_type(type_vals_s, type_quals_s, local_decls_s, st, li);
             guard ok_l && ok_vt else { return WasmError.ValidationFailed; }
-            guard local_is_init(st, li) else { return WasmError.TypeValidationFailed; }
+            guard local_is_init(st, li, lrq) else { return WasmError.TypeValidationFailed; }
             if st.ext_locals {
                 let dst = if cur_dead(st) { 0 } else { home_slot(st, st.vstack.len) };
                 let slot_off = (MAX_FRAME_SLOTS + li) as! u32;

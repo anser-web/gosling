@@ -97,8 +97,13 @@ fn instantiate_with_globals(
                 return TrapCode.TableOutOfBounds;
             }
         }
-    } else if inst.tbl.size > 0 || inst.tbl.elements.len > 0 {
-        let _ = inst_init_table(inst, 0, ValType.FuncRef, 0, 0, false, limits.max_table_elements);
+        for clear_ti in mod.tables.len..4 {
+            let _ = inst_init_table(inst, clear_ti as! u32, ValType.FuncRef, 0, 0, false, limits.max_table_elements);
+        }
+    } else {
+        for clear_ti in 4 {
+            let _ = inst_init_table(inst, clear_ti as! u32, ValType.FuncRef, 0, 0, false, limits.max_table_elements);
+        }
     }
 
     if inst.globals.len > 0 { inst.globals.clear(); }
@@ -142,41 +147,24 @@ fn instantiate_with_globals(
         if mod.uses_v128 { inst.globals_hi.push(val_hi); }
     }
 
-    // Active/declarative segments become dropped after instantiation; passive segments stay live.
-    let empty_gmap: u32[..1] = [];
-    if inst.data_dropped.len > 0 { inst.data_dropped.clear(); }
-    for &seg in mod.data_segments {
-        if !seg.is_passive {
-            let off64: u64 = if seg.expr_len > 0 {
-                let es: i64 = seg.expr_off;
-                let ee = es + seg.expr_len;
-                guard es >= 0 && es <= ee && ee <= mod.raw_wasm.len else { return TrapCode.InvalidCodeBody; }
-                let lo_e, _, ok_e = eval_const_expr_runtime(
-                    mod.raw_wasm[es..ee], inst.globals[..], inst.globals_hi[..], empty_gmap[..],
-                );
-                guard ok_e else { return TrapCode.InvalidCodeBody; }
-                lo_e
-            } else if seg.offset_global_idx >= 0 {
-                let gi: i64 = seg.offset_global_idx;
-                guard gi >= 0 && gi < inst.globals.len else {
-                    return TrapCode.InvalidGlobalIndex;
-                }
-                inst.globals[gi]
+    // Apply Wasm 3.0 table init expressions (`0x40 0x00`) now that globals are initialized.
+    for &t, ti in mod.tables {
+        if t.has_init && t.limits.min > 0 {
+            let iv: u32 = if t.init_global_idx >= 0 {
+                let gi: i64 = t.init_global_idx;
+                guard gi >= 0 && gi < inst.globals.len else { return TrapCode.InvalidGlobalIndex; }
+                inst.globals[gi] as! u32
             } else {
-                seg.offset64
+                t.init_val
             };
-            let seg_mi: i64 = seg.mem_idx;
-            let is_m64 = seg_mi >= 0 && seg_mi < mod.memories.len && mod.memories[seg_mi].limits.is_mem64;
-            let eff_off: u64 = if is_m64 { off64 } else { off64 as! u32 };
-            guard eff_off <= 0xFFFFFFFF else { return TrapCode.MemoryOutOfBounds; }
-            let trap_d = inst_memory_init(inst, seg.mem_idx, eff_off as! u32, data_segment_slice(mod, seg));
-            guard trap_d == TrapCode.None else { return trap_d; }
-            inst.data_dropped.push(true);
-        } else {
-            inst.data_dropped.push(false);
+            let tr_tf = inst_table_fill(inst, ti as! u32, 0, iv, t.limits.min);
+            guard tr_tf == TrapCode.None else { return tr_tf; }
         }
     }
 
+    // Active elem segments run before active data segments (W3C Wasm 2.0 Section 4.5.4).
+    // Active/declarative segments become dropped after instantiation; passive segments stay live.
+    let empty_gmap: u32[..1] = [];
     if inst.elem_dropped.len > 0 { inst.elem_dropped.clear(); }
     for &seg in mod.elem_segments {
         if !seg.is_passive && !seg.is_declarative {
@@ -231,6 +219,39 @@ fn instantiate_with_globals(
         }
     }
 
+    if inst.data_dropped.len > 0 { inst.data_dropped.clear(); }
+    for &seg in mod.data_segments {
+        if !seg.is_passive {
+            let off64: u64 = if seg.expr_len > 0 {
+                let es: i64 = seg.expr_off;
+                let ee = es + seg.expr_len;
+                guard es >= 0 && es <= ee && ee <= mod.raw_wasm.len else { return TrapCode.InvalidCodeBody; }
+                let lo_e, _, ok_e = eval_const_expr_runtime(
+                    mod.raw_wasm[es..ee], inst.globals[..], inst.globals_hi[..], empty_gmap[..],
+                );
+                guard ok_e else { return TrapCode.InvalidCodeBody; }
+                lo_e
+            } else if seg.offset_global_idx >= 0 {
+                let gi: i64 = seg.offset_global_idx;
+                guard gi >= 0 && gi < inst.globals.len else {
+                    return TrapCode.InvalidGlobalIndex;
+                }
+                inst.globals[gi]
+            } else {
+                seg.offset64
+            };
+            let seg_mi: i64 = seg.mem_idx;
+            let is_m64 = seg_mi >= 0 && seg_mi < mod.memories.len && mod.memories[seg_mi].limits.is_mem64;
+            let eff_off: u64 = if is_m64 { off64 } else { off64 as! u32 };
+            guard eff_off <= 0xFFFFFFFF else { return TrapCode.MemoryOutOfBounds; }
+            let trap_d = inst_memory_init(inst, seg.mem_idx, eff_off as! u32, data_segment_slice(mod, seg));
+            guard trap_d == TrapCode.None else { return trap_d; }
+            inst.data_dropped.push(true);
+        } else {
+            inst.data_dropped.push(false);
+        }
+    }
+
     if overrides.run_start && mod.start_func_idx >= 0 {
         let trap_s = execute_ir_entry(inst, mod, mod.start_func_idx as! u32);
         guard trap_s == TrapCode.None else { return trap_s; }
@@ -259,8 +280,15 @@ inline fn remaining_fuel(inst: const Instance&) -> u64 {
     return inst.fuel_remaining;
 }
 
+// Computes a non-overlapping `base_fp` for a re-entrant `Wasm -> Host -> Wasm` call from `outer`,
+// accounting for callers with >192 locals (`ext_locals`).
+fn next_reentrant_fp(mod: const Module&, outer: const ExecState&) -> i64 {
+    let caller_slots = find_fn_frame_slots(mod, max(outer.pc - 1, 0));
+    return outer.base_fp + outer.fp + caller_slots;
+}
+
 // Prepares a typed exported function call for caller-controlled Sans-IO `step()` execution.
-// Pass `base_fp = outer.base_fp + outer.fp + MAX_FRAME_SLOTS` and `base_csp = outer.base_csp + outer.csp`
+// Pass `base_fp = next_reentrant_fp(mod, outer)` and `base_csp = outer.base_csp + outer.csp`
 // for re-entrant `Wasm -> Host -> Wasm` calls on the same `Instance`.
 fn begin_export_call(
     inst:           Instance&,
@@ -376,13 +404,7 @@ fn call(
                 let tr_i = dispatch_import_regs(inst, mod, ev.import_idx, ev.args_base);
                 guard tr_i == TrapCode.None else { return results, tr_i; }
             },
-            MemoryGrow => {
-                let prev = inst_memory_grow(inst, ev.grow_mem_idx, ev.grow_delta);
-                let gdst = ev.grow_dst;
-                if gdst >= 0 && gdst < inst.regs.len {
-                    inst.regs[gdst] = prev as! u32;
-                }
-            },
+            MemoryGrow => { complete_memory_grow_event(inst, ev); },
         }
     }
     return finish_export_call(inst, mod, ft, 0);

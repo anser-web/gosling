@@ -15,7 +15,8 @@ const REF_NULL_BITS: u64 = 0xFFFFFFFF;
 //   bit 30: concrete type index in bits 0..29 (`(ref [null] $t)`)
 const REFQ_NON_NULL: u32 = 0x80000000;
 const REFQ_CONCRETE: u32 = 0x40000000;
-const REFQ_IDX_MASK: u32 = 0x3FFFFFFF;
+const REFQ_POLY_REF: u32 = 0x20000000;
+const REFQ_IDX_MASK: u32 = 0x1FFFFFFF;
 
 enum ValType {
     I32,
@@ -83,9 +84,13 @@ struct MemoryType {
 }
 
 struct TableType {
-    elem_type: ValType = ValType.FuncRef,
-    ref_qual:  u32     = 0,
-    limits:    Limits  = Limits { .. },
+    elem_type:       ValType = ValType.FuncRef,
+    ref_qual:        u32     = 0,
+    limits:          Limits  = Limits { .. },
+    has_init:        bool    = false,
+    init_val:        u32     = 0xFFFFFFFF,
+    init_global_idx: i32     = -1,
+    init_is_func:    bool    = false,
 }
 
 struct GlobalType {
@@ -96,17 +101,20 @@ struct GlobalType {
 
 // Compact function signature referencing spans inside `Module.type_vals` / `Module.type_quals`.
 struct FuncType {
-    param_start:  u32 = 0,
-    param_len:    u16 = 0,
-    result_start: u32 = 0,
-    result_len:   u16 = 0,
-    rec_size:     u16 = 1,
-    rec_pos:      u16 = 0,
+    param_start:  u32  = 0,
+    param_len:    u16  = 0,
+    result_start: u32  = 0,
+    result_len:   u16  = 0,
+    rec_size:     u16  = 1,
+    rec_pos:      u16  = 0,
+    super_idx:    i32  = -1,
+    is_final:     bool = true,
 }
 
 checkfree fn func_type_equals(type_vals: const ValType[:], a: const FuncType&, b: const FuncType&) -> bool {
     guard a.param_len == b.param_len && a.result_len == b.result_len
         && a.rec_size == b.rec_size && a.rec_pos == b.rec_pos
+        && a.is_final == b.is_final && (a.super_idx < 0) == (b.super_idx < 0)
     else {
         return false;
     }
@@ -129,30 +137,203 @@ checkfree fn func_type_equals(type_vals: const ValType[:], a: const FuncType&, b
     return type_vals[ar_s..ar_e] == type_vals[br_s..br_e];
 }
 
-checkfree fn func_type_equals_full(
+// Compares two concrete type indices referenced inside rec-groups `(a_rec..a_rec+rsize)` and `(b_rec..b_rec+rsize)`
+// per W3C Wasm 3.0 iso-recursive type equivalence (normalizing intra-group back/forward indices).
+checkfree recursive fn rec_ref_idx_equal(
+    a_types:  const FuncType[:],
+    a_vals:   const ValType[:],
+    a_quals:  const u32[:],
+    a_rec:    i64,
+    ta:       i64,
+    b_types:  const FuncType[:],
+    b_vals:   const ValType[:],
+    b_quals:  const u32[:],
+    b_rec:    i64,
+    tb:       i64,
+    rsize:    i64,
+    same_mod: bool,
+    depth:    i64,
+) -> bool {
+    let a_in = ta >= a_rec && ta < a_rec + rsize;
+    let b_in = tb >= b_rec && tb < b_rec + rsize;
+    if a_in || b_in {
+        return a_in && b_in && (ta - a_rec) == (tb - b_rec);
+    }
+    return types_iso_equal(a_types, a_vals, a_quals, ta, b_types, b_vals, b_quals, tb, same_mod, depth + 1);
+}
+
+// Compares two qualifier slices inside rec-group siblings for W3C Wasm 3.0 iso-recursive equivalence.
+checkfree recursive fn rec_quals_equal(
+    a_types:  const FuncType[:],
+    a_vals:   const ValType[:],
+    a_quals:  const u32[:],
+    a_rec:    i64,
+    a_start:  i64,
+    b_types:  const FuncType[:],
+    b_vals:   const ValType[:],
+    b_quals:  const u32[:],
+    b_rec:    i64,
+    b_start:  i64,
+    cnt:      i64,
+    rsize:    i64,
+    same_mod: bool,
+    depth:    i64,
+) -> bool {
+    let a_end = a_start + cnt;
+    let b_end = b_start + cnt;
+    guard a_start >= 0 && a_start <= a_end && a_end <= a_vals.len && a_end <= a_quals.len else { return false; }
+    guard b_start >= 0 && b_start <= b_end && b_end <= b_vals.len && b_end <= b_quals.len else { return false; }
+    guard a_vals[a_start..a_end] == b_vals[b_start..b_end] else { return false; }
+    let aqs = a_quals[a_start..a_end];
+    let bqs = b_quals[b_start..b_end];
+    guard aqs.len == cnt && bqs.len == cnt else { return false; }
+    for k in cnt {
+        let aq = aqs[k];
+        let bq = bqs[k];
+        guard (aq & REFQ_NON_NULL) == (bq & REFQ_NON_NULL)
+            && (aq & REFQ_CONCRETE) == (bq & REFQ_CONCRETE)
+        else {
+            return false;
+        }
+        if (aq & REFQ_CONCRETE) != 0 {
+            let ta: i64 = aq & REFQ_IDX_MASK;
+            let tb: i64 = bq & REFQ_IDX_MASK;
+            guard rec_ref_idx_equal(
+                a_types, a_vals, a_quals, a_rec, ta,
+                b_types, b_vals, b_quals, b_rec, tb,
+                rsize, same_mod, depth,
+            ) else {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// W3C Wasm 3.0 iso-recursive equivalence between `a_types[ai]` and `b_types[bi]` (intra-module or cross-module).
+// Compares rec-group size, position, finality, supertypes, and every sibling member in both rec groups.
+checkfree recursive fn types_iso_equal(
+    a_types:  const FuncType[:],
+    a_vals:   const ValType[:],
+    a_quals:  const u32[:],
+    ai:       i64,
+    b_types:  const FuncType[:],
+    b_vals:   const ValType[:],
+    b_quals:  const u32[:],
+    bi:       i64,
+    same_mod: bool,
+    depth:    i64 = 0,
+) -> bool {
+    guard depth < 64 && ai >= 0 && ai < a_types.len && bi >= 0 && bi < b_types.len else { return false; }
+    if same_mod && ai == bi { return true; }
+    let at = a_types[ai];
+    let bt = b_types[bi];
+    guard at.rec_size == bt.rec_size && at.rec_pos == bt.rec_pos else { return false; }
+    let rsize: i64 = at.rec_size;
+    let a_rec = ai - at.rec_pos;
+    let b_rec = bi - bt.rec_pos;
+    let a_end = a_rec + rsize;
+    let b_end = b_rec + rsize;
+    guard rsize >= 1 && a_rec >= 0 && a_rec <= a_end && a_end <= a_types.len
+        && b_rec >= 0 && b_rec <= b_end && b_end <= b_types.len
+    else {
+        return false;
+    }
+    let a_grp = a_types[a_rec..a_end];
+    let b_grp = b_types[b_rec..b_end];
+    guard a_grp.len == rsize && b_grp.len == rsize else { return false; }
+    for s in rsize {
+        let sa = a_grp[s];
+        let sb = b_grp[s];
+        guard sa.is_final == sb.is_final
+            && sa.param_len == sb.param_len
+            && sa.result_len == sb.result_len
+            && (sa.super_idx < 0) == (sb.super_idx < 0)
+        else {
+            return false;
+        }
+        if sa.super_idx >= 0 {
+            guard rec_ref_idx_equal(
+                a_types, a_vals, a_quals, a_rec, sa.super_idx,
+                b_types, b_vals, b_quals, b_rec, sb.super_idx,
+                rsize, same_mod, depth,
+            ) else {
+                return false;
+            }
+        }
+        guard rec_quals_equal(
+            a_types, a_vals, a_quals, a_rec, sa.param_start,
+            b_types, b_vals, b_quals, b_rec, sb.param_start,
+            sa.param_len, rsize, same_mod, depth,
+        ) else {
+            return false;
+        }
+        guard rec_quals_equal(
+            a_types, a_vals, a_quals, a_rec, sa.result_start,
+            b_types, b_vals, b_quals, b_rec, sb.result_start,
+            sa.result_len, rsize, same_mod, depth,
+        ) else {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Checks Wasm 3.0 nominal subtyping `a_types[ai] <: b_types[bi]` by walking `super_idx` up to iso-recursive equality.
+checkfree fn type_is_subtype_cross(
+    a_types:  const FuncType[:],
+    a_vals:   const ValType[:],
+    a_quals:  const u32[:],
+    ai:       i64,
+    b_types:  const FuncType[:],
+    b_vals:   const ValType[:],
+    b_quals:  const u32[:],
+    bi:       i64,
+    same_mod: bool,
+) -> bool {
+    var cur = ai;
+    for _ in 32 {
+        guard cur >= 0 && cur < a_types.len else { return false; }
+        if types_iso_equal(a_types, a_vals, a_quals, cur, b_types, b_vals, b_quals, bi, same_mod, 0) {
+            return true;
+        }
+        let sup: i64 = a_types[cur].super_idx;
+        if sup < 0 { return false; }
+        cur = sup;
+    }
+    return false;
+}
+
+checkfree inline fn type_is_subtype(
+    types:      const FuncType[:],
     type_vals:  const ValType[:],
     type_quals: const u32[:],
-    a:          const FuncType&,
-    b:          const FuncType&,
+    ai:         i64,
+    ei:         i64,
 ) -> bool {
-    guard func_type_equals(type_vals, a, b) else { return false; }
-    let ap_s:  i64 = a.param_start;
-    let bp_s:  i64 = b.param_start;
-    let p_len: i64 = a.param_len;
-    let ap_e = ap_s + p_len;
-    let bp_e = bp_s + p_len;
-    guard ap_s >= 0 && ap_s <= ap_e && ap_e <= type_quals.len else { return false; }
-    guard bp_s >= 0 && bp_s <= bp_e && bp_e <= type_quals.len else { return false; }
-    guard type_quals[ap_s..ap_e] == type_quals[bp_s..bp_e] else { return false; }
+    return type_is_subtype_cross(types, type_vals, type_quals, ai, types, type_vals, type_quals, ei, true);
+}
 
-    let ar_s:  i64 = a.result_start;
-    let br_s:  i64 = b.result_start;
-    let r_len: i64 = a.result_len;
-    let ar_e = ar_s + r_len;
-    let br_e = br_s + r_len;
-    guard ar_s >= 0 && ar_s <= ar_e && ar_e <= type_quals.len else { return false; }
-    guard br_s >= 0 && br_s <= br_e && br_e <= type_quals.len else { return false; }
-    return type_quals[ar_s..ar_e] == type_quals[br_s..br_e];
+// Intra-module value-type subtyping on plain type slices (used by decoder, validator, and subtype verification).
+checkfree fn val_type_matches_slices(
+    types:      const FuncType[:],
+    type_vals:  const ValType[:],
+    type_quals: const u32[:],
+    act_vt:     ValType,
+    act_rq:     u32,
+    exp_vt:     ValType,
+    exp_rq:     u32,
+) -> bool {
+    guard act_vt == exp_vt else { return false; }
+    if !is_ref_type(act_vt) { return true; }
+    if (exp_rq & REFQ_NON_NULL) != 0 && (act_rq & REFQ_NON_NULL) == 0 { return false; }
+    if (exp_rq & REFQ_CONCRETE) != 0 {
+        guard (act_rq & REFQ_CONCRETE) != 0 else { return false; }
+        let ai: i64 = act_rq & REFQ_IDX_MASK;
+        let ei: i64 = exp_rq & REFQ_IDX_MASK;
+        return type_is_subtype(types, type_vals, type_quals, ai, ei);
+    }
+    return true;
 }
 
 // Bounded runtime value representation.

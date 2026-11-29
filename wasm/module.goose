@@ -119,6 +119,7 @@ struct ElementSegment {
     elem_start:        u32     = 0,
     elem_len:          u32     = 0,
     elem_type:         ValType = ValType.FuncRef,
+    ref_qual:          u32     = 0,
     is_passive:        bool    = false,
     is_declarative:    bool    = false,
 }
@@ -246,21 +247,26 @@ fn find_export(mod: const Module&, name: const u8[:]) -> ExportItem, bool {
     return ExportItem { .. }, false;
 }
 
-// Decodes a Wasm 3.0 heaptype (abstract `0x70`/`0x6F`/`0x69` or concrete type index `s33`).
+// Decodes a Wasm 3.0 heaptype (1-byte `s7` abstract `0x70`/`0x6F`/`0x69` or non-negative `s33` type index).
 fn decode_heap_type(data: const u8[:], cursor: i64&, num_types: i64) -> ValType, i32, bool {
     let saved = cursor;
     var ok = false;
     defer if !ok { cursor = saved; };
-    let ht, ok_ht = decode_i64_leb(data, cursor);
-    guard ok_ht else { return ValType.EmptyBlock, -1, false; }
-    if ht == -16 { ok = true; return ValType.FuncRef, -1, true; }
-    if ht == -17 { ok = true; return ValType.ExternRef, -1, true; }
-    if ht == -23 { ok = true; return ValType.ExnRef, -1, true; }
-    if ht >= 0 && ht < num_types {
-        ok = true;
-        return ValType.FuncRef, ht as! i32, true;
+    guard saved >= 0 && saved < data.len else { return ValType.EmptyBlock, -1, false; }
+    let first = data[saved];
+    if (first & 0x80) == 0 && (first & 0x40) != 0 {
+        cursor = saved + 1;
+        if first == 0x70 { ok = true; return ValType.FuncRef, -1, true; }
+        if first == 0x6F { ok = true; return ValType.ExternRef, -1, true; }
+        if first == 0x69 { ok = true; return ValType.ExnRef, -1, true; }
+        return ValType.EmptyBlock, -1, false;
     }
-    return ValType.EmptyBlock, -1, false;
+    let ht, ok_ht = decode_i64_leb(data, cursor);
+    guard ok_ht && (cursor - saved) <= 5 && ht >= 0 && ht < num_types else {
+        return ValType.EmptyBlock, -1, false;
+    }
+    ok = true;
+    return ValType.FuncRef, ht as! i32, true;
 }
 
 // Decodes a Wasm 1.0/2.0/3.0 value type, including `(ref null ht)` (`0x63`) and `(ref ht)` (`0x64`).
@@ -295,18 +301,7 @@ checkfree fn ref_type_matches(
     exp_vt: ValType,
     exp_rq: u32,
 ) -> bool {
-    guard act_vt == exp_vt else { return false; }
-    if !is_ref_type(act_vt) { return true; }
-    if (exp_rq & REFQ_NON_NULL) != 0 && (act_rq & REFQ_NON_NULL) == 0 { return false; }
-    if (exp_rq & REFQ_CONCRETE) != 0 {
-        guard (act_rq & REFQ_CONCRETE) != 0 else { return false; }
-        let ai: i64 = act_rq & REFQ_IDX_MASK;
-        let ei: i64 = exp_rq & REFQ_IDX_MASK;
-        if ai == ei { return true; }
-        guard ai >= 0 && ai < mod.types.len && ei >= 0 && ei < mod.types.len else { return false; }
-        return func_type_equals_full(mod.type_vals[..], mod.type_quals[..], mod.types[ai], mod.types[ei]);
-    }
-    return true;
+    return val_type_matches_slices(mod.types[..], mod.type_vals[..], mod.type_quals[..], act_vt, act_rq, exp_vt, exp_rq);
 }
 
 // Parses Wasm limits (0x00/0x01 32-bit; 0x04/0x05 Memory64 when `allow_mem64` is true).
@@ -352,6 +347,8 @@ fn parse_limits(data: const u8[:], cursor: i64&, allow_mem64: bool = false) -> L
 
 struct ConstExprInfo {
     val:          Val  = Val { .. },
+    ref_qual:     u32  = 0,
+    is_ref_func:  bool = false,
     global_idx:   i32  = -1,
     expr_rel_off: u32  = 0,
     expr_len:     u32  = 0,
@@ -370,8 +367,10 @@ fn evaluate_constant_expr_ext(
     var ok = false;
     defer if !ok { cursor = saved_cursor; };
 
-    var stk:      Val[..64] = [];
-    var op_count: u32       = 0;
+    var stk:      Val[..64]  = [];
+    var rq_stk:   u32[..64]  = [];
+    var rf_stk:   bool[..64] = [];
+    var op_count: u32        = 0;
     var uses_global = false;
     var first_glob: i32 = -1;
 
@@ -381,9 +380,15 @@ fn evaluate_constant_expr_ext(
         let op = data[p];
         cursor = p + 1;
         if op == 0x0B {
-            guard stk.len == 1 else { return ConstExprInfo { .. }, false; }
+            guard stk.len == 1 && rq_stk.len == 1 && rf_stk.len == 1 else { return ConstExprInfo { .. }, false; }
             let end_pos = cursor;
-            var info = ConstExprInfo { val: stk[0], global_idx: -1, .. };
+            var info = ConstExprInfo {
+                val:         stk[0],
+                ref_qual:    rq_stk[0],
+                is_ref_func: rf_stk[0],
+                global_idx:  -1,
+                ..
+            };
             if uses_global {
                 if op_count == 1 && first_glob >= 0 {
                     info.global_idx = first_glob;
@@ -400,29 +405,47 @@ fn evaluate_constant_expr_ext(
         match op {
             0x41 => {
                 let v, ok_v = decode_i32_leb(data, cursor);
-                guard ok_v && stk.len < stk.cap else { return ConstExprInfo { .. }, false; }
-                stk.push(val_i32(v));
+                guard ok_v && stk.len < stk.cap && rq_stk.len < rq_stk.cap && rf_stk.len < rf_stk.cap else {
+                    return ConstExprInfo { .. }, false;
+                }
+                stk.push(val_i32(v)); rq_stk.push(0); rf_stk.push(false);
             },
             0x42 => {
                 let v, ok_v = decode_i64_leb(data, cursor);
-                guard ok_v && stk.len < stk.cap else { return ConstExprInfo { .. }, false; }
-                stk.push(val_i64(v));
+                guard ok_v && stk.len < stk.cap && rq_stk.len < rq_stk.cap && rf_stk.len < rf_stk.cap else {
+                    return ConstExprInfo { .. }, false;
+                }
+                stk.push(val_i64(v)); rq_stk.push(0); rf_stk.push(false);
             },
             0x43 => {
                 let p = cursor;
-                guard p >= 0 && p <= data.len - 4 && stk.len < stk.cap else { return ConstExprInfo { .. }, false; }
+                guard p >= 0 && p <= data.len - 4 && stk.len < stk.cap
+                    && rq_stk.len < rq_stk.cap && rf_stk.len < rf_stk.cap
+                else {
+                    return ConstExprInfo { .. }, false;
+                }
                 stk.push(Val { kind: ValType.F32, bits: core::read_le_u32(data, p), bits_hi: 0 });
+                rq_stk.push(0); rf_stk.push(false);
                 cursor = p + 4;
             },
             0x44 => {
                 let p = cursor;
-                guard p >= 0 && p <= data.len - 8 && stk.len < stk.cap else { return ConstExprInfo { .. }, false; }
+                guard p >= 0 && p <= data.len - 8 && stk.len < stk.cap
+                    && rq_stk.len < rq_stk.cap && rf_stk.len < rf_stk.cap
+                else {
+                    return ConstExprInfo { .. }, false;
+                }
                 stk.push(Val { kind: ValType.F64, bits: core::read_le_u64(data, p), bits_hi: 0 });
+                rq_stk.push(0); rf_stk.push(false);
                 cursor = p + 8;
             },
             0x23 => {
                 let g, ok_g = decode_u32_leb(data, cursor);
-                guard ok_g && g <= 0x7FFFFFFF && stk.len < stk.cap else { return ConstExprInfo { .. }, false; }
+                guard ok_g && g <= 0x7FFFFFFF && stk.len < stk.cap
+                    && rq_stk.len < rq_stk.cap && rf_stk.len < rf_stk.cap
+                else {
+                    return ConstExprInfo { .. }, false;
+                }
                 let gi: i64 = g;
                 guard gi >= 0 && gi < mod_globals.len && mod_globals[gi].is_import
                     && !mod_globals[gi].global_type.is_mut
@@ -432,47 +455,63 @@ fn evaluate_constant_expr_ext(
                 uses_global = true;
                 if op_count == 1 { first_glob = g as! i32; }
                 stk.push(Val { kind: mod_globals[gi].global_type.val_type, bits: 0, bits_hi: 0 });
+                rq_stk.push(mod_globals[gi].global_type.ref_qual);
+                rf_stk.push(false);
             },
             0xD0 => {
-                let vt, _, ok_vt = decode_heap_type(data, cursor, num_types);
-                guard ok_vt && is_ref_type(vt) && stk.len < stk.cap else { return ConstExprInfo { .. }, false; }
+                let vt, ti, ok_vt = decode_heap_type(data, cursor, num_types);
+                guard ok_vt && is_ref_type(vt) && stk.len < stk.cap
+                    && rq_stk.len < rq_stk.cap && rf_stk.len < rf_stk.cap
+                else {
+                    return ConstExprInfo { .. }, false;
+                }
+                let rq: u32 = if ti >= 0 { REFQ_CONCRETE | ((ti as! u32) & REFQ_IDX_MASK) } else { 0 };
                 stk.push(val_null_ref(vt));
+                rq_stk.push(rq);
+                rf_stk.push(false);
             },
             0xD2 => {
                 let f, ok_f = decode_u32_leb(data, cursor);
-                guard ok_f && stk.len < stk.cap else { return ConstExprInfo { .. }, false; }
+                guard ok_f && stk.len < stk.cap && rq_stk.len < rq_stk.cap && rf_stk.len < rf_stk.cap else {
+                    return ConstExprInfo { .. }, false;
+                }
                 stk.push(val_funcref(f));
+                rq_stk.push(REFQ_NON_NULL);
+                rf_stk.push(true);
             },
             0xFD => {
                 let sub_op, ok_s = decode_u32_leb(data, cursor);
                 let p = cursor;
-                guard ok_s && sub_op == 0x0C && p >= 0 && p <= data.len - 16 && stk.len < stk.cap else {
+                guard ok_s && sub_op == 0x0C && p >= 0 && p <= data.len - 16 && stk.len < stk.cap
+                    && rq_stk.len < rq_stk.cap && rf_stk.len < rf_stk.cap
+                else {
                     return ConstExprInfo { .. }, false;
                 }
                 let lo = core::read_le_u64(data, p);
                 let hi = core::read_le_u64(data, p + 8);
                 cursor = p + 16;
                 stk.push(Val { kind: ValType.V128, bits: lo, bits_hi: hi });
+                rq_stk.push(0); rf_stk.push(false);
             },
             0x6A, 0x6B, 0x6C => {
-                guard stk.len >= 2 else { return ConstExprInfo { .. }, false; }
+                guard stk.len >= 2 && rq_stk.len >= 2 && rf_stk.len >= 2 else { return ConstExprInfo { .. }, false; }
                 let b = stk[stk.len - 1];
                 let a = stk[stk.len - 2];
                 guard a.kind == ValType.I32 && b.kind == ValType.I32 else { return ConstExprInfo { .. }, false; }
                 let au = a.bits as! u32;
                 let bu = b.bits as! u32;
                 let r: u32 = if op == 0x6A { au + bu } else if op == 0x6B { au - bu } else { au * bu };
-                stk.resize(stk.len - 2);
-                stk.push(val_u32(r));
+                stk.resize(stk.len - 2); rq_stk.resize(rq_stk.len - 2); rf_stk.resize(rf_stk.len - 2);
+                stk.push(val_u32(r)); rq_stk.push(0); rf_stk.push(false);
             },
             0x7C, 0x7D, 0x7E => {
-                guard stk.len >= 2 else { return ConstExprInfo { .. }, false; }
+                guard stk.len >= 2 && rq_stk.len >= 2 && rf_stk.len >= 2 else { return ConstExprInfo { .. }, false; }
                 let b = stk[stk.len - 1];
                 let a = stk[stk.len - 2];
                 guard a.kind == ValType.I64 && b.kind == ValType.I64 else { return ConstExprInfo { .. }, false; }
                 let r: u64 = if op == 0x7C { a.bits + b.bits } else if op == 0x7D { a.bits - b.bits } else { a.bits * b.bits };
-                stk.resize(stk.len - 2);
-                stk.push(val_u64(r));
+                stk.resize(stk.len - 2); rq_stk.resize(rq_stk.len - 2); rf_stk.resize(rf_stk.len - 2);
+                stk.push(val_u64(r)); rq_stk.push(0); rf_stk.push(false);
             },
             _ => { return ConstExprInfo { .. }, false; },
         }

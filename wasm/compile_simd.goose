@@ -176,7 +176,13 @@ fn compile_fc_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
             else {
                 return WasmError.ValidationFailed;
             }
-            guard mod.elem_segments[ei_i].elem_type == mod.tables[ti_i].elem_type else {
+            guard ref_type_matches(
+                mod,
+                mod.elem_segments[ei_i].elem_type,
+                mod.elem_segments[ei_i].ref_qual,
+                mod.tables[ti_i].elem_type,
+                mod.tables[ti_i].ref_qual,
+            ) else {
                 return WasmError.TypeValidationFailed;
             }
             let dst_vt = if mod.tables[ti_i].limits.is_mem64 { ValType.I64 } else { ValType.I32 };
@@ -202,7 +208,13 @@ fn compile_fc_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&) -> W
             else {
                 return WasmError.ValidationFailed;
             }
-            guard mod.tables[dt_i].elem_type == mod.tables[st_i].elem_type else {
+            guard ref_type_matches(
+                mod,
+                mod.tables[st_i].elem_type,
+                mod.tables[st_i].ref_qual,
+                mod.tables[dt_i].elem_type,
+                mod.tables[dt_i].ref_qual,
+            ) else {
                 return WasmError.TypeValidationFailed;
             }
             let dt64 = mod.tables[dt_i].limits.is_mem64;

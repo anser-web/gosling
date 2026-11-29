@@ -62,6 +62,7 @@ fn begin_call(
     base_csp:       i64  = 0,
     intercept_grow: bool = false,
 ) -> TrapCode {
+    guard base_csp >= 0 && base_csp < inst.limits.max_call_depth else { return TrapCode.CallStackExhausted; }
     if raw_func_idx < mod.import_func_count {
         guard raw_func_idx < mod.import_funcs.len else { return TrapCode.InvalidFunctionIndex; }
         let tr_cap = ensure_reg_capacity(inst, mod, base_fp + 16, base_fp);
@@ -70,6 +71,7 @@ fn begin_call(
             base_fp:         base_fp,
             base_csp:        base_csp,
             fuel:            inst.fuel_remaining,
+            last_inst_fuel:  inst.fuel_remaining,
             fuel_on:         inst.fuel_enabled,
             intercept_grow:  intercept_grow,
             pending_import:  true,
@@ -85,7 +87,7 @@ fn begin_call(
     let fs_i: i64 = entry_fn.frame_slots;
     let tr_cap = ensure_reg_capacity(inst, mod, base_fp + fs_i, base_fp);
     guard tr_cap == TrapCode.None else { return tr_cap; }
-    let need_frames = base_csp + inst.limits.max_call_depth;
+    let need_frames = inst.limits.max_call_depth;
     if inst.fast_frames.len < need_frames {
         inst.fast_frames.resize(need_frames, FastCallFrame { .. });
     }
@@ -116,6 +118,7 @@ fn begin_call(
         base_fp:        base_fp,
         base_csp:       base_csp,
         fuel:           inst.fuel_remaining,
+        last_inst_fuel: inst.fuel_remaining,
         fuel_on:        inst.fuel_enabled,
         intercept_grow: intercept_grow,
         active:         true,
@@ -198,7 +201,8 @@ fn exec_cold_call_indirect(
 ) -> bool, StepEvent {
     if !charge_fuel(exec.fuel, ins.r2, exec.fuel_on) {
         exec.pc -= 1;
-        inst.fuel_remaining = 0;
+        inst.fuel_remaining = exec.fuel;
+        exec.last_inst_fuel = exec.fuel;
         return true, StepEvent { kind: StepKind.OutOfFuel, trap: TrapCode.OutOfFuel, .. };
     }
     let f_end = abs_fp + MAX_FRAME_SLOTS;
@@ -229,7 +233,7 @@ fn exec_cold_call_indirect(
         mod.funcs[fidx].type_idx
     };
     guard actual_tidx >= 0 && actual_tidx < mod.types.len else { return true, fail_exec(exec, TrapCode.InvalidTypeIndex); }
-    guard func_type_equals_full(mod.type_vals[..], mod.type_quals[..], expected_type, mod.types[actual_tidx]) else {
+    guard type_is_subtype(mod.types[..], mod.type_vals[..], mod.type_quals[..], actual_tidx, type_idx) else {
         return true, fail_exec(exec, TrapCode.IndirectCallTypeMismatch);
     }
 
@@ -238,6 +242,7 @@ fn exec_cold_call_indirect(
     }
     if target_func < mod.import_func_count {
         inst.fuel_remaining = exec.fuel;
+        exec.last_inst_fuel = exec.fuel;
         return true, StepEvent {
             kind:       StepKind.HostCall,
             import_idx: target_func,
@@ -263,7 +268,8 @@ fn exec_cold_call_ref(
 ) -> bool, StepEvent {
     if !charge_fuel(exec.fuel, ins.r2, exec.fuel_on) {
         exec.pc -= 1;
-        inst.fuel_remaining = 0;
+        inst.fuel_remaining = exec.fuel;
+        exec.last_inst_fuel = exec.fuel;
         return true, StepEvent { kind: StepKind.OutOfFuel, trap: TrapCode.OutOfFuel, .. };
     }
     let f_end = abs_fp + MAX_FRAME_SLOTS;
@@ -289,7 +295,7 @@ fn exec_cold_call_ref(
         mod.funcs[fidx].type_idx
     };
     guard actual_tidx >= 0 && actual_tidx < mod.types.len else { return true, fail_exec(exec, TrapCode.InvalidTypeIndex); }
-    guard func_type_equals_full(mod.type_vals[..], mod.type_quals[..], expected_type, mod.types[actual_tidx]) else {
+    guard type_is_subtype(mod.types[..], mod.type_vals[..], mod.type_quals[..], actual_tidx, type_idx) else {
         return true, fail_exec(exec, TrapCode.IndirectCallTypeMismatch);
     }
 
@@ -298,6 +304,7 @@ fn exec_cold_call_ref(
     }
     if target_func < mod.import_func_count {
         inst.fuel_remaining = exec.fuel;
+        exec.last_inst_fuel = exec.fuel;
         return true, StepEvent {
             kind:       StepKind.HostCall,
             import_idx: target_func,
@@ -322,15 +329,29 @@ fn exec_cold_throw(
     ins:        IrInstr,
     is_rethrow: bool,
 ) -> TrapCode {
+    if !charge_fuel(exec.fuel, max(ins.r2, 1), exec.fuel_on) {
+        exec.pc -= 1;
+        inst.fuel_remaining = exec.fuel;
+        exec.last_inst_fuel = exec.fuel;
+        return TrapCode.OutOfFuel;
+    }
     var exn_idx: u32 = 0;
     if !is_rethrow {
         let base_slot = abs_fp + ins.r0;
-        let cnt: i64 = ins.r1;
+        let tgi: i64 = ins.imm;
+        guard tgi >= 0 && tgi < mod.tags.len else { return TrapCode.InvalidTypeIndex; }
+        let tag_ti: i64 = mod.tags[tgi].type_idx;
+        guard tag_ti >= 0 && tag_ti < mod.types.len else { return TrapCode.InvalidTypeIndex; }
+        let cnt: i64 = mod.types[tag_ti].param_len;
         let val_end = base_slot + cnt;
         guard base_slot >= 0 && base_slot <= val_end && val_end <= inst.regs.len else {
             return TrapCode.ValueStackExhausted;
         }
-        guard inst.exn_objs.len < 0xFFFFFFFE else { return TrapCode.HostTrap; }
+        let max_exns = max((inst.limits.max_table_elements as i64) * 16, 65536);
+        let max_exn_vals = max(inst.limits.max_value_stack * 64, 262144);
+        guard inst.exn_objs.len < max_exns && inst.exn_vals.len + cnt <= max_exn_vals else {
+            return TrapCode.HostTrap;
+        }
         let val_start = inst.exn_vals.len as! u32;
         for j in cnt {
             let s = base_slot + j;
@@ -447,9 +468,34 @@ fn step_exec(
     jit_pc_table: const u32[:],
 ) -> StepEvent {
     guard exec.active else { return StepEvent { kind: StepKind.Done, .. }; }
+    if exec.host_ret_cnt > 0 {
+        let cnt = exec.host_ret_cnt;
+        let src = exec.host_ret_src;
+        let dst = exec.host_ret_dst;
+        exec.host_ret_cnt = 0;
+        let s_end = src + cnt;
+        let d_end = dst + cnt;
+        guard src >= 0 && src <= s_end && s_end <= inst.regs.len
+            && dst >= 0 && dst <= d_end && d_end <= inst.regs.len
+        else {
+            return fail_exec(exec, TrapCode.ValueStackExhausted);
+        }
+        if src != dst {
+            inst.regs[dst..d_end].move_from(inst.regs[src..s_end]);
+            if mod.uses_v128 && s_end <= inst.v128_hi.len && d_end <= inst.v128_hi.len {
+                inst.v128_hi[dst..d_end].move_from(inst.v128_hi[src..s_end]);
+            }
+        }
+    }
+    if exec.fuel_on && inst.fuel_remaining != exec.last_inst_fuel {
+        exec.fuel = inst.fuel_remaining;
+        exec.last_inst_fuel = exec.fuel;
+    }
     if exec.pending_import {
         exec.pending_import = false;
         exec.active = false;
+        inst.fuel_remaining = exec.fuel;
+        exec.last_inst_fuel = exec.fuel;
         return StepEvent {
             kind:       StepKind.HostCall,
             import_idx: exec.pending_imp_idx,
@@ -490,6 +536,7 @@ fn step_exec(
             status = s_i;
         }
         inst.fuel_remaining = exec.fuel;
+        exec.last_inst_fuel = exec.fuel;
         if status == RUN_DONE {
             exec.active = false;
             return StepEvent { kind: StepKind.Done, .. };
@@ -550,10 +597,12 @@ fn step_exec(
             CallImport => {
                 if !charge_fuel(exec.fuel, ins.r1, exec.fuel_on) {
                     exec.pc -= 1;
-                    inst.fuel_remaining = 0;
+                    inst.fuel_remaining = exec.fuel;
+                    exec.last_inst_fuel = exec.fuel;
                     return StepEvent { kind: StepKind.OutOfFuel, trap: TrapCode.OutOfFuel, .. };
                 }
                 inst.fuel_remaining = exec.fuel;
+                exec.last_inst_fuel = exec.fuel;
                 return StepEvent {
                     kind:       StepKind.HostCall,
                     import_idx: ins.imm,
@@ -568,7 +617,8 @@ fn step_exec(
             ReturnCall => {
                 if !charge_fuel(exec.fuel, ins.r1, exec.fuel_on) {
                     exec.pc -= 1;
-                    inst.fuel_remaining = 0;
+                    inst.fuel_remaining = exec.fuel;
+                    exec.last_inst_fuel = exec.fuel;
                     return StepEvent { kind: StepKind.OutOfFuel, trap: TrapCode.OutOfFuel, .. };
                 }
                 let stop, ev = enter_tail_callee(inst, mod, exec, abs_fp, ins.imm, ins.r0);
@@ -598,12 +648,16 @@ fn step_exec(
             },
             Throw, ThrowRef => {
                 let tr_e = exec_cold_throw(inst, mod, exec, abs_fp, ins, ins.op == IrOp.ThrowRef);
+                if tr_e == TrapCode.OutOfFuel {
+                    return StepEvent { kind: StepKind.OutOfFuel, trap: TrapCode.OutOfFuel, .. };
+                }
                 guard tr_e == TrapCode.None else { return fail_exec(exec, tr_e); }
             },
             CallExt => {
                 if !charge_fuel(exec.fuel, ins.r1, exec.fuel_on) {
                     exec.pc -= 1;
-                    inst.fuel_remaining = 0;
+                    inst.fuel_remaining = exec.fuel;
+                    exec.last_inst_fuel = exec.fuel;
                     return StepEvent { kind: StepKind.OutOfFuel, trap: TrapCode.OutOfFuel, .. };
                 }
                 let ci: i64 = ins.imm;
@@ -625,10 +679,12 @@ fn step_exec(
                 let mem_idx: u32 = if ins.op == IrOp.MemoryGrowIdx { ins.imm } else { 0 };
                 if exec.intercept_grow {
                     return StepEvent {
-                        kind:         StepKind.MemoryGrow,
-                        grow_delta:   delta,
-                        grow_dst:     abs_fp + ins.r0,
-                        grow_mem_idx: mem_idx,
+                        kind:          StepKind.MemoryGrow,
+                        grow_delta:    delta,
+                        grow_delta64:  delta,
+                        grow_is_mem64: false,
+                        grow_dst:      abs_fp + ins.r0,
+                        grow_mem_idx:  mem_idx,
                         ..
                     };
                 }
@@ -641,6 +697,17 @@ fn step_exec(
                 let fregs = inst.regs[abs_fp..f_end];
                 guard fregs.len == MAX_FRAME_SLOTS else { return fail_exec(exec, TrapCode.ValueStackExhausted); }
                 let delta64 = fregs[ins.r1];
+                if exec.intercept_grow {
+                    return StepEvent {
+                        kind:          StepKind.MemoryGrow,
+                        grow_delta:    if delta64 <= 0xFFFFFFFF { delta64 as! u32 } else { 0xFFFFFFFF },
+                        grow_delta64:  delta64,
+                        grow_is_mem64: true,
+                        grow_dst:      abs_fp + ins.r0,
+                        grow_mem_idx:  ins.imm,
+                        ..
+                    };
+                }
                 if delta64 > 0xFFFFFFFF {
                     fregs[ins.r0] = 0xFFFFFFFFFFFFFFFF;
                 } else {
@@ -707,7 +774,8 @@ fn step_exec(
                 let tr_b = exec_cold_bulk(inst, mod, exec, abs_fp, ins);
                 if tr_b == TrapCode.OutOfFuel {
                     exec.pc -= 1;
-                    inst.fuel_remaining = 0;
+                    inst.fuel_remaining = exec.fuel;
+                    exec.last_inst_fuel = exec.fuel;
                     return StepEvent { kind: StepKind.OutOfFuel, trap: TrapCode.OutOfFuel, .. };
                 }
                 guard tr_b == TrapCode.None else { return fail_exec(exec, tr_b); }
@@ -724,7 +792,8 @@ fn step_exec(
             RetV128 => {
                 if !charge_fuel(exec.fuel, ins.r2, exec.fuel_on) {
                     exec.pc -= 1;
-                    inst.fuel_remaining = 0;
+                    inst.fuel_remaining = exec.fuel;
+                    exec.last_inst_fuel = exec.fuel;
                     return StepEvent { kind: StepKind.OutOfFuel, trap: TrapCode.OutOfFuel, .. };
                 }
                 let cnt: i64 = ins.r0;
@@ -734,6 +803,7 @@ fn step_exec(
                         return fail_exec(exec, TrapCode.ValueStackExhausted);
                     }
                     inst.fuel_remaining = exec.fuel;
+                    exec.last_inst_fuel = exec.fuel;
                     exec.active = false;
                     return StepEvent { kind: StepKind.Done, .. };
                 }
@@ -810,13 +880,7 @@ fn execute_ir_entry(inst: Instance&, mod: const Module&, raw_func_idx: u32) -> T
                 let tr_i = dispatch_import_regs(inst, mod, ev.import_idx, ev.args_base);
                 guard tr_i == TrapCode.None else { return tr_i; }
             },
-            MemoryGrow => {
-                let prev = inst_memory_grow(inst, ev.grow_mem_idx, ev.grow_delta);
-                let gdst = ev.grow_dst;
-                if gdst >= 0 && gdst < inst.regs.len {
-                    inst.regs[gdst] = prev as! u32;
-                }
-            },
+            MemoryGrow => { complete_memory_grow_event(inst, ev); },
         }
     }
     return TrapCode.None;
