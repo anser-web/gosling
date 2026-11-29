@@ -28,33 +28,47 @@ model.
 
 ## Conformance and platform support
 
-- **W3C WebAssembly 1.0 & 2.0 Core Specification**: **217/217 binary suites
-  passed, 71,717/71,717 assertions passed, 0 failed, `parity_diffs=0`** across
-  both the register-IR interpreter and x86-64 baseline JIT (the 4 skipped suites
-  out of 221 are pure WAT text-lexer tests: `v1`/`v2` `comments` and `token`).
-  Covers all 58 `simd_*.wast` suites (all 236 Fixed-Width 128-bit SIMD opcodes)
-  and all 15 multi-module linking and named-module suites.
-- **Wasm 3.0 zero-GC proposals** (verified in `tests/wasm23_features_test.goose`
-  and `tests/wasm3_proposals_test.goose` across both interpreter and JIT):
-  - Tail Calls (`return_call`, `return_call_indirect`)
-  - Multi-Memory (bit-6 `0x40` memarg, up to 16 memories, cross-memory
-    `memory.copy`)
-  - Wide Arithmetic (`i64.add128`, `i64.sub128`, `i64.mul_wide_s/u`)
-  - Extended Constant Expressions (`i32/i64` `add`/`sub`/`mul` + runtime
-    `global.get`)
-  - Relaxed SIMD (all 20 opcodes `0xFD 0x100..0x113`)
-  - Memory64 (`limits` `0x04`/`0x05`, 64-bit addressing, `memory.size`/`grow`/
-    `fill`/`copy`/`init`, SIMD loads/stores, overflow-checked `base + offset`)
-  - Exception Handling (`try_table`, `throw`, `throw_ref`, `exnref`, Section 13
-    `Tag`, cross-frame unwinding, cross-module `Linker` tag catch)
-  - Typed Function References (`call_ref`, `return_call_ref`, `ref.as_non_null`,
-    `br_on_null`, `br_on_non_null`, `(ref [null] $t)`)
-  - **Non-goal**: WasmGC (`struct`/`array`/`i31` managed heap objects) is
-    intentionally out of scope for a zero-GC runtime.
-- **CPU / OS support**:
+- **302/302 official W3C WebAssembly binary suites passed (`81,673/81,673`
+  assertions, `0 failed`, `parity_diffs=0` across interpreter and x86-64 JIT)**:
+  - **W3C WebAssembly 1.0 & 2.0 Core Specification**: **217/217 binary suites
+    passed, 71,717/71,717 assertions passed, 0 failed, `parity_diffs=0`** (the
+    4 skipped suites out of 221 are pure WAT text-lexer tests: `v1`/`v2`
+    `comments` and `token`). Covers all 58 `simd_*.wast` suites (all 236
+    Fixed-Width 128-bit SIMD opcodes) and all 15 multi-module linking and
+    named-module suites.
+  - **W3C WebAssembly 3.0 zero-GC proposals**: **85/85 official W3C Wasm 3.0
+    zero-GC binary suites passed, 9,956/9,956 assertions passed, 0 failed,
+    `parity_diffs=0`** (plus targeted regression suites in
+    `tests/wasm23_features_test.goose` and `tests/wasm3_proposals_test.goose`):
+    - Tail Calls (`return_call`, `return_call_indirect`)
+    - Multi-Memory (bit-6 `0x40` memarg, up to 16 memories, cross-memory
+      `memory.copy`)
+    - Wide Arithmetic (`i64.add128`, `i64.sub128`, `i64.mul_wide_s/u`)
+    - Extended Constant Expressions (`i32/i64` `add`/`sub`/`mul` + runtime
+      `global.get`)
+    - Relaxed SIMD (all 20 opcodes `0xFD 0x100..0x113`)
+    - Memory64 & Table64 (`limits` `0x04`/`0x05`, 64-bit memory and table
+      indexing, `memory.size`/`grow`/`fill`/`copy`/`init`, `table.size`/`grow`/
+      `get`/`set`/`init`/`copy`/`fill`/`call_indirect`, `offset64` active
+      segments, SIMD loads/stores, overflow-checked `base + offset`)
+    - Exception Handling (`try_table`, `throw`, `throw_ref`, `exnref`, Section
+      13 `Tag`, cross-frame unwinding, cross-module `Linker` tag catch)
+    - Typed Function References & `rec` groups (`call_ref`, `return_call_ref`,
+      `ref.as_non_null`, `br_on_null`, `br_on_non_null`, `(ref [null] $t)`
+      strict nullability and concrete index subtyping, lexical local definite
+      assignment, `0x4E` `rec` group and `0x4F`/`0x50` `sub` type decoding and
+      cross-module equivalence)
+    - **Non-goal**: WasmGC (`struct`/`array`/`i31`/`anyref`/`nullref` managed
+      heap objects, including WasmGC-only spec files like `ref_null.wast`) is
+      intentionally out of scope for a zero-GC runtime.
+- **CPU / OS support & CI**:
   - **Windows x86-64 (Win64 ABI)** and **Linux x86-64 (System V AMD64 ABI)**:
-    both verified on the full 217-suite W3C testsuite (`71,717/71,717`
-    assertions, `parity_diffs=0`) and all native JIT/Linker/Wasm 3.0 tests.
+    both verified on the official W3C spec suites (`parity_diffs=0`) and all 18
+    native JIT, Linker, WASI, and Wasm 3.0 test suites. GitHub Actions CI
+    (`.github/workflows/ci.yml`) builds and runs the full `goose-linux-x64`
+    format, 0-kept-library-BCE, `goose-lit check .`, and SysV JIT test matrix
+    on `ubuntu-latest` using released `aardappel/goose v2026.4` and
+    `Lemon4ksan/goose-lit v0.1.0`, alongside Windows/Linux C11 shim checks.
   - **ARM64 and other architectures**: `gosling_jit_is_supported()` returns `0`
     and execution falls back transparently to the register-IR interpreter.
 
@@ -128,21 +142,21 @@ goose build -O2 -o gosling_cli examples/gosling_cli.goose
 
 Median execution latency on Windows x86-64
 (`python bench/run_all.py --with-bun`, identical checksums verified across all
-runtimes, 608 KB `gosling` binary, 0 kept compile-time BCE checks across all 45
+runtimes, 647 KB `gosling` binary, 0 kept compile-time BCE checks across all 45
 library files):
 
 | Runtime | `fib_rec` | `sieve` | `mandelbrot` | `arx_mem` | `cold_start` | Peak RSS | Binary |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `gosling` (interp) | 8.72 ms | 759.3 us | 3.61 ms | 2.40 ms | **29.4 us** | 6.1 MB | 608 KB |
-| `gosling-fuel` | 8.68 ms | 752.4 us | 3.88 ms | 2.52 ms | 31.5 us | 6.1 MB | 608 KB |
-| `gosling-jit` | 1.19 ms | **92.6 us** | 918.4 us | **289.9 us** | 61.1 us | 6.2 MB | 608 KB |
-| `gosling-jit-fl` | 1.79 ms | 137.8 us | 995.1 us | 301.7 us | 56.3 us | 6.2 MB | 608 KB |
-| `wasm3` | 9.70 ms | 920.2 us | 3.70 ms | 2.05 ms | 356.0 us | 7.0 MB | 471 KB |
-| `wasm3-gas` | 11.68 ms | 1.11 ms | 4.47 ms | 2.24 ms | 371.6 us | 7.0 MB | 471 KB |
-| `wamr-fast` | 9.08 ms | 1.14 ms | 5.11 ms | 2.81 ms | 52.4 us | 5.0 MB | 499 KB |
-| `wazero-interp` | 67.79 ms | 11.87 ms | 56.07 ms | 30.31 ms | 234.7 us | 18.2 MB | 7.4 MB |
-| `wazero-jit` | **1.09 ms** | <0.5 ms\* | 1.07 ms | 520.0 us | 870.6 us | 17.0 MB | 7.4 MB |
-| `bun-jsc-jit`\*\* | 1.31 ms | 97.3 us | **870.9 us** | 299.1 us | 358.6 us | 27.1 MB | n/a |
+| `gosling` (interp) | 8.65 ms | 773.9 us | 4.08 ms | 2.59 ms | **32.7 us** | 6.1 MB | 647 KB |
+| `gosling-fuel` | 8.94 ms | 786.0 us | 4.16 ms | 2.62 ms | 33.5 us | 6.1 MB | 647 KB |
+| `gosling-jit` | **999.7 us** | **92.6 us** | 900.4 us | **287.5 us** | 64.8 us | 6.2 MB | 647 KB |
+| `gosling-jit-fl` | 1.01 ms | 104.0 us | 904.2 us | 287.6 us | 67.2 us | 6.2 MB | 647 KB |
+| `wasm3` | 9.78 ms | 962.5 us | 3.88 ms | 2.22 ms | 334.3 us | 7.0 MB | 471 KB |
+| `wasm3-gas` | 11.91 ms | 1.13 ms | 4.86 ms | 2.26 ms | 415.9 us | 7.0 MB | 471 KB |
+| `wamr-fast` | 8.94 ms | 1.02 ms | 5.02 ms | 2.69 ms | 60.8 us | 5.0 MB | 499 KB |
+| `wazero-interp` | 71.63 ms | 12.35 ms | 58.11 ms | 30.50 ms | 254.2 us | 15.9 MB | 7.4 MB |
+| `wazero-jit` | 1.08 ms | <0.5 ms\* | 1.09 ms | 512.8 us | 857.9 us | 16.9 MB | 7.4 MB |
+| `bun-jsc-jit`\*\* | 1.30 ms | 97.2 us | **881.4 us** | 310.3 us | 342.4 us | 27.0 MB | n/a |
 
 \* `wazero-jit` reports `0.0 us` on `sieve` because Go's Windows timer tick is
 coarser than the run duration.
@@ -166,6 +180,9 @@ goose-lit tests
 
 # Run the official W3C WebAssembly 1.0/2.0 spec testsuite (217 binary suites, 71,717 assertions)
 python tools/run_spec_tests.py --mode both --summary
+
+# Run the official W3C WebAssembly 3.0 zero-GC spec testsuite (85 binary suites, 9,956 assertions)
+python tools/run_spec_tests.py --spec-dir vendor/wasm3_spec_json --mode both --summary
 
 # Verify reproducible clang/rustc .wasm workloads
 python tools/build_workloads.py --check

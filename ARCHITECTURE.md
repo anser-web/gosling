@@ -7,14 +7,17 @@ W^X shims. It defines two top-level namespaces: `core` (`core.goose`) and
 `gosling` (`gosling.goose`).
 
 **Scope boundary (zero-GC)**: `gosling` implements the full W3C WebAssembly 1.0
-and 2.0 core specifications (including all 236 Fixed-Width 128-bit SIMD opcodes
-and multi-module linking) plus all 8 Wasm 3.0 zero-GC proposals: Tail Calls,
-Multi-Memory, Wide Arithmetic, Extended Constant Expressions, Relaxed SIMD (all
-20 opcodes), Memory64, Exception Handling (`try_table`/`throw`/`throw_ref`/
-`exnref`/Section 13 `Tag`), and Typed Function References (`call_ref`/
-`return_call_ref`/`ref.as_non_null`/`br_on_null`/`br_on_non_null`). WasmGC
-(`struct`/`array`/`i31` managed heap types) is an explicit non-goal for a
-zero-GC, data-stack-allocated runtime.
+and 2.0 core specifications (217/217 binary suites, 71,717/71,717 assertions,
+including all 236 Fixed-Width 128-bit SIMD opcodes and multi-module linking)
+plus all Wasm 3.0 zero-GC proposals (85/85 official W3C zero-GC binary suites,
+9,956/9,956 assertions): Tail Calls, Multi-Memory, Wide Arithmetic, Extended
+Constant Expressions, Relaxed SIMD (all 20 opcodes), Memory64 & Table64,
+Exception Handling (`try_table`/`throw`/`throw_ref`/`exnref`/Section 13 `Tag`),
+and Typed Function References (`call_ref`/`return_call_ref`/`ref.as_non_null`/
+`br_on_null`/`br_on_non_null`, strict `(ref [null] $t)` subtyping, lexical
+local definite assignment, and `0x4E` `rec` groups). WasmGC
+(`struct`/`array`/`i31`/`anyref`/`nullref` managed heap types) is an explicit
+non-goal for a zero-GC, data-stack-allocated runtime.
 
 ## Memory and execution model
 
@@ -106,16 +109,20 @@ Raw WebAssembly bytes pass through two ingress gates before execution:
 O(N) pass into strict W^X (`RW -> RX`) x86-64 machine code with runtime CPUID
 feature detection (`SSE4.1`, `POPCNT`, and OS-enabled `AVX` via `OSXSAVE` +
 `XGETBV` in `shim/jit.c`). Both **Windows x86-64 (Win64 ABI)** and **Linux
-x86-64 (System V AMD64 ABI)** are verified against the full 217-suite W3C
-testsuite (`71,717/71,717` assertions, `parity_diffs=0`). Non-x86-64 targets
-(such as ARM64) report `gosling_jit_is_supported() == 0` and fall back
-transparently to the register-IR interpreter.
+x86-64 (System V AMD64 ABI)** are verified against the official W3C spec suites
+(**302/302 binary suites, 81,673/81,673 assertions**, `parity_diffs=0`).
+Non-x86-64 targets (such as ARM64) report `gosling_jit_is_supported() == 0` and
+fall back transparently to the register-IR interpreter.
 
-- **Native hardware RSB call/ret fast path** (`wasm/jit_emit.goose`): internal
-  Wasm calls execute native `call rel32` / `ret` with a single-compare combined
-  call-stack and native-depth guard (`min(frames_len, base_csp + 512)`). The
-  prologue pushes a `&slow_ret1` sentinel return address (`rsp % 16 == 0` on
-  both Win64 and SysV), making `Ret1` and `RetI32Add` branch-free. Deeper
+- **Native hardware RSB call/ret and inline branch-to-return fast path**
+  (`wasm/jit_emit.goose`, `wasm/jit_branch.goose`): internal Wasm calls execute
+  native `call rel32` / `ret` with a single-compare combined call-stack and
+  native-depth guard (`min(frames_len, base_csp + 512)`). The prologue pushes a
+  `&slow_ret1` sentinel return address (`rsp % 16 == 0` on both Win64 and
+  SysV), making `Ret1` and `RetI32Add` branch-free. Conditional branches
+  targeting `Ret1`/`RetI32Add` emit inline tail-duplicated returns directly
+  from cached registers (avoiding dirty-register flushes and store-to-load
+  forwarding stalls while preserving bit-exact `OutOfFuel` semantics). Deeper
   recursion or any `RUN_COLD`/`OutOfFuel` exit (including `Throw`/`ThrowRef`)
   lazily materializes native frames into `Instance.fast_frames` via
   `flush_native_stub`.
@@ -135,11 +142,13 @@ transparently to the register-IR interpreter.
   IEEE-754 semantics (no hardware FMA). Also emits native `popcnt` (CPUID
   `POPCNT`), `abs`/`neg`/`sqrt`/`copysign` (SSE2/AVX), and
   `ceil`/`floor`/`trunc`/`nearest` (`roundss`/`roundsd`, CPUID `SSE4.1`).
-- **Single-entry inner-loop promotion and bounds hoisting**
-  (`wasm/jit_loop.goose`): O(N) loop detector that pins hot loop-resident GPR
-  and XMM registers in a preheader, hoists monotonic linear-memory bounds checks
-  out of counted loops, emits out-of-line loop exit stubs, and branches directly
-  to `hot_off` on back-edges.
+- **Single-entry inner-loop promotion, 32-byte alignment, and bounds hoisting**
+  (`wasm/jit_loop.goose`, `wasm/jit_x64.goose`): O(N) loop detector that pins
+  hot loop-resident GPR and XMM registers in a preheader, aligns promoted loop
+  headers (`hot_off`) to 32-byte boundaries with canonical Intel SDM multi-byte
+  NOPs, hoists monotonic linear-memory bounds checks out of counted loops,
+  emits out-of-line loop exit stubs, and branches directly to `hot_off` on
+  back-edges.
 - **Full Sans-IO parity**: `jit_step` shares `step_exec` (`wasm/exec.goose`)
   with the interpreter, yielding identical `HostCall`, `OutOfFuel`,
   `MemoryGrow`, `Trap`, and `Done` events with bit-exact result and fuel parity.
@@ -278,9 +287,10 @@ Execution is decoupled from WASI, OS filesystems, and host policies via
   edge filter host running a real `clang -O2` `.wasm` module with `HostRouter`,
   `MemoryGrow` interception, and `OutOfFuel` DoS isolation.
 - `tools/run_spec_tests.py` + `tests/spec_runner.goose`: official W3C
-  WebAssembly 1.0/2.0 JSON+Wasm conformance harness running all 217 binary
-  suites (including all 58 SIMD suites and all 15 multi-module linking suites)
-  in both Interpreter and JIT with bit-exact parity checking.
+  WebAssembly 1.0, 2.0, and 3.0 (zero-GC) JSON+Wasm conformance harness running
+  all 302 binary suites (217 Wasm 1.0+2.0 + 85 Wasm 3.0 zero-GC, including all
+  58 SIMD suites and all 15 multi-module linking suites) in both Interpreter
+  and JIT with bit-exact parity checking.
 - `tools/build_workloads.py`: reproducible C (`clang --target=wasm32 -O2`) and
   Rust (`rustc --target wasm32-wasip1`) workload builder embedded in
   `examples/workloads_data.goose`.
