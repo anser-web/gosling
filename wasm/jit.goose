@@ -216,7 +216,7 @@ fn jit_emit_ir_instr(
         return false;
     }
     let handled = match jit_op_category(ins.op) {
-        JIT_CAT_BRANCH => jit_emit_branch_op(b, rc, pc_offsets, lp, mv.br_tables, cur_pc, ins, cur_is_leader, next_is_leader),
+        JIT_CAT_BRANCH => jit_emit_branch_op(b, rc, pc_offsets, lp, ir, mv.br_tables, cur_pc, ins, cur_is_leader, next_is_leader),
         JIT_CAT_MISC => jit_emit_misc_op(b, rc, mv.const64, cur_pc, ins),
         JIT_CAT_MEM => jit_emit_mem_op(b, rc, cur_pc, ins),
         JIT_CAT_I32 => jit_emit_i32_op(b, rc, cur_pc, ins),

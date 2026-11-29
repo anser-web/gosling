@@ -14,6 +14,81 @@ import .jit_regcache;
 import .jit_emit;
 import .jit_loop;
 
+// Emits an inline hardware `ret` directly from live GPR cache when jumping or falling into `Ret1` / `RetI32Add`,
+// eliminating dirty register flushes, unconditional jumps, and Store-To-Load Forwarding stalls.
+// Preserves 100% bit-exact `OutOfFuel` semantics by falling back to the flushed path on fuel underflow.
+fn jit_try_emit_inline_ret(
+    b:             JitBuilder&,
+    rc:            const RegCache&,
+    pc_offsets:    u32[>..]&,
+    cur_pc:        u32,
+    cost:          u8,
+    target_pc:     u32,
+    t_ins:         IrInstr,
+    cur_is_leader: bool,
+    is_taken:      bool,
+) -> bool {
+    guard t_ins.op == IrOp.Ret1 || t_ins.op == IrOp.RetI32Add else { return false; }
+    let total_cost = (cost as i32) + t_ins.r2;
+    guard total_cost <= 255 else { return false; }
+    if t_ins.op == IrOp.Ret1 {
+        guard rc_find_xmm(rc, t_ins.r1) < 0 else { return false; }
+    } else {
+        guard rc_find_xmm(rc, t_ins.r0) < 0 && rc_find_xmm(rc, t_ins.r1) < 0 else { return false; }
+    }
+
+    let c .= b.code;
+    var slow_j: i64 = -1;
+    if total_cost > 0 {
+        x64_alu_ri(c, true, 5, R15, total_cost);
+        slow_j = x64_jcc_rel32(c, CC_B);
+    }
+
+    if t_ins.op == IrOp.Ret1 {
+        let s1 = rc_find_gpr(rc, t_ins.r1);
+        if s1 >= 0 {
+            let p1 = rc_gpr_phys(s1);
+            if t_ins.r1 != 0 || (rc.g_dirty & rc_bit(s1)) != 0 {
+                x64_store_disp(c, true, R12, 0, p1);
+            }
+        } else if t_ins.r1 != 0 {
+            x64_load_disp(c, true, RAX, R12, jit_reg_off(t_ins.r1));
+            x64_store_disp(c, true, R12, 0, RAX);
+        }
+    } else {
+        let s0 = rc_find_gpr(rc, t_ins.r0);
+        let s1 = rc_find_gpr(rc, t_ins.r1);
+        if s0 >= 0 && s1 >= 0 {
+            x64_lea_sib32(c, RAX, rc_gpr_phys(s0), rc_gpr_phys(s1), 0);
+        } else if s0 >= 0 {
+            x64_mov_rr(c, false, RAX, rc_gpr_phys(s0));
+            x64_alu_rm_disp(c, false, 0x03, RAX, R12, jit_reg_off(t_ins.r1));
+        } else if s1 >= 0 {
+            x64_mov_rr(c, false, RAX, rc_gpr_phys(s1));
+            x64_alu_rm_disp(c, false, 0x03, RAX, R12, jit_reg_off(t_ins.r0));
+        } else {
+            x64_load_disp(c, false, RAX, R12, jit_reg_off(t_ins.r0));
+            x64_alu_rm_disp(c, false, 0x03, RAX, R12, jit_reg_off(t_ins.r1));
+        }
+        x64_store_disp(c, true, R12, 0, RAX);
+    }
+    x64_alu_ri(c, true, 5, RBP, 1);
+    x64_ret(c);
+
+    if slow_j >= 0 {
+        patch_rel32(c, slow_j, c.len);
+        x64_alu_ri(c, true, 0, R15, total_cost);
+        rc_flush_dirty_keep(c, rc);
+        if is_taken {
+            if !cur_is_leader && cur_pc < pc_offsets.len {
+                pc_offsets[cur_pc] = c.len as! u32;
+            }
+            jit_emit_fuel_jump(b, cost, cur_pc, target_pc);
+        }
+    }
+    return true;
+}
+
 // Emits a conditional fuel-checked branch with live cache preservation across non-leader fallthrough,
 // or a zero-reload back-edge jump when closing a promoted inner loop.
 fn jit_emit_cond_branch_rc(
@@ -21,6 +96,7 @@ fn jit_emit_cond_branch_rc(
     rc:             RegCache&,
     pc_offsets:     u32[>..]&,
     loop_plan:      const JitLoopPlan&,
+    ir:             const IrInstr[:],
     cur_pc:         u32,
     inv_cc:         u8,
     cost:           u8,
@@ -53,14 +129,26 @@ fn jit_emit_cond_branch_rc(
     }
 
     let skip = x64_jcc_rel32(c, inv_cc);
-    rc_flush_dirty_keep(c, rc);
-    if !cur_is_leader && cur_pc < pc_offsets.len {
-        pc_offsets[cur_pc] = c.len as! u32;
+    let t_i: i64 = target_pc;
+    let inlined_taken = !loop_plan.active && t_i >= 0 && t_i < ir.len
+        && jit_try_emit_inline_ret(b, rc, pc_offsets, cur_pc, cost, target_pc, ir[t_i], cur_is_leader, true);
+    if !inlined_taken {
+        rc_flush_dirty_keep(c, rc);
+        if !cur_is_leader && cur_pc < pc_offsets.len {
+            pc_offsets[cur_pc] = c.len as! u32;
+        }
+        jit_emit_fuel_jump(b, cost, cur_pc, target_pc);
     }
-    jit_emit_fuel_jump(b, cost, cur_pc, target_pc);
     patch_rel32(c, skip, c.len);
     if next_is_leader {
-        rc_flush_all_and_clear(c, rc);
+        let next_i: i64 = (cur_pc as i64) + 1;
+        if !loop_plan.active && next_i >= 0 && next_i < ir.len
+            && jit_try_emit_inline_ret(b, rc, pc_offsets, cur_pc, 0, (cur_pc + 1), ir[next_i], cur_is_leader, false)
+        {
+            rc_clear_no_flush(rc);
+        } else {
+            rc_flush_all_and_clear(c, rc);
+        }
     }
 }
 
@@ -106,6 +194,7 @@ inline fn jit_emit_i32_br(
     rc:             RegCache&,
     pc_offsets:     u32[>..]&,
     lp:             const JitLoopPlan&,
+    ir:             const IrInstr[:],
     cur_pc:         u32,
     ins:            IrInstr,
     inv_cc:         u8,
@@ -116,7 +205,7 @@ inline fn jit_emit_i32_br(
     let p1 = rc_get_gpr(c, rc, ins.r1);
     let p2 = rc_get_gpr(c, rc, ins.r2, p1);
     x64_alu_rr(c, false, 0x39, p1, p2);
-    jit_emit_cond_branch_rc(b, rc, pc_offsets, lp, cur_pc, inv_cc, ins.r0, ins.imm, cur_is_leader, next_is_leader);
+    jit_emit_cond_branch_rc(b, rc, pc_offsets, lp, ir, cur_pc, inv_cc, ins.r0, ins.imm, cur_is_leader, next_is_leader);
 }
 
 inline fn jit_emit_i32_br_imm(
@@ -124,6 +213,7 @@ inline fn jit_emit_i32_br_imm(
     rc:             RegCache&,
     pc_offsets:     u32[>..]&,
     lp:             const JitLoopPlan&,
+    ir:             const IrInstr[:],
     cur_pc:         u32,
     ins:            IrInstr,
     inv_cc:         u8,
@@ -135,7 +225,7 @@ inline fn jit_emit_i32_br_imm(
     let imm_v: i32 = if signed_imm { ins.r2 as! i8 } else { ins.r2 };
     let p1 = rc_get_gpr(c, rc, ins.r1);
     x64_alu_ri(c, false, 7, p1, imm_v);
-    jit_emit_cond_branch_rc(b, rc, pc_offsets, lp, cur_pc, inv_cc, ins.r0, ins.imm, cur_is_leader, next_is_leader);
+    jit_emit_cond_branch_rc(b, rc, pc_offsets, lp, ir, cur_pc, inv_cc, ins.r0, ins.imm, cur_is_leader, next_is_leader);
 }
 
 inline fn jit_emit_f64_br(
@@ -143,6 +233,7 @@ inline fn jit_emit_f64_br(
     rc:             RegCache&,
     pc_offsets:     u32[>..]&,
     lp:             const JitLoopPlan&,
+    ir:             const IrInstr[:],
     cur_pc:         u32,
     ins:            IrInstr,
     swap:           bool,
@@ -165,7 +256,7 @@ inline fn jit_emit_f64_br(
         let x2 = rc_get_xmm(c, rc, ins.r2, true, x1);
         x64_ucomi(c, true, if swap { x2 } else { x1 }, if swap { x1 } else { x2 });
     }
-    jit_emit_cond_branch_rc(b, rc, pc_offsets, lp, cur_pc, inv_cc, ins.r0, ins.imm, cur_is_leader, next_is_leader);
+    jit_emit_cond_branch_rc(b, rc, pc_offsets, lp, ir, cur_pc, inv_cc, ins.r0, ins.imm, cur_is_leader, next_is_leader);
 }
 
 inline fn jit_emit_add_br(
@@ -210,6 +301,7 @@ fn jit_emit_branch_op(
     rc:             RegCache&,
     pc_offsets:     u32[>..]&,
     lp:             const JitLoopPlan&,
+    ir:             const IrInstr[:],
     br_tables:      const BrTableDesc[:],
     cur_pc:         u32,
     ins:            IrInstr,
@@ -227,44 +319,44 @@ fn jit_emit_branch_op(
             let p1 = rc_get_gpr(c, rc, ins.r1);
             x64_test_rr(c, false, p1, p1);
             let inv = if ins.op == IrOp.BrIf { CC_E } else { CC_NE };
-            jit_emit_cond_branch_rc(b, rc, pc_offsets, lp, cur_pc, inv, ins.r0, ins.imm, cur_is_leader, next_is_leader);
+            jit_emit_cond_branch_rc(b, rc, pc_offsets, lp, ir, cur_pc, inv, ins.r0, ins.imm, cur_is_leader, next_is_leader);
         },
-        BrIfI32Eq => { jit_emit_i32_br(b, rc, pc_offsets, lp, cur_pc, ins, CC_NE, cur_is_leader, next_is_leader); },
-        BrIfI32Ne => { jit_emit_i32_br(b, rc, pc_offsets, lp, cur_pc, ins, CC_E, cur_is_leader, next_is_leader); },
-        BrIfI32LtS => { jit_emit_i32_br(b, rc, pc_offsets, lp, cur_pc, ins, CC_GE, cur_is_leader, next_is_leader); },
-        BrIfI32LtU => { jit_emit_i32_br(b, rc, pc_offsets, lp, cur_pc, ins, CC_AE, cur_is_leader, next_is_leader); },
-        BrIfI32GtS => { jit_emit_i32_br(b, rc, pc_offsets, lp, cur_pc, ins, CC_LE, cur_is_leader, next_is_leader); },
-        BrIfI32GtU => { jit_emit_i32_br(b, rc, pc_offsets, lp, cur_pc, ins, CC_BE, cur_is_leader, next_is_leader); },
-        BrIfI32LeS => { jit_emit_i32_br(b, rc, pc_offsets, lp, cur_pc, ins, CC_G, cur_is_leader, next_is_leader); },
-        BrIfI32LeU => { jit_emit_i32_br(b, rc, pc_offsets, lp, cur_pc, ins, CC_A, cur_is_leader, next_is_leader); },
-        BrIfI32GeS => { jit_emit_i32_br(b, rc, pc_offsets, lp, cur_pc, ins, CC_L, cur_is_leader, next_is_leader); },
-        BrIfI32GeU => { jit_emit_i32_br(b, rc, pc_offsets, lp, cur_pc, ins, CC_B, cur_is_leader, next_is_leader); },
-        BrIfI32EqImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, cur_pc, ins, CC_NE, true, cur_is_leader, next_is_leader); },
-        BrIfI32NeImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, cur_pc, ins, CC_E, true, cur_is_leader, next_is_leader); },
-        BrIfI32LtSImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, cur_pc, ins, CC_GE, true, cur_is_leader, next_is_leader); },
-        BrIfI32LtUImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, cur_pc, ins, CC_AE, false, cur_is_leader, next_is_leader); },
-        BrIfI32GtSImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, cur_pc, ins, CC_LE, true, cur_is_leader, next_is_leader); },
-        BrIfI32GtUImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, cur_pc, ins, CC_BE, false, cur_is_leader, next_is_leader); },
-        BrIfI32LeSImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, cur_pc, ins, CC_G, true, cur_is_leader, next_is_leader); },
-        BrIfI32LeUImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, cur_pc, ins, CC_A, false, cur_is_leader, next_is_leader); },
-        BrIfI32GeSImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, cur_pc, ins, CC_L, true, cur_is_leader, next_is_leader); },
-        BrIfI32GeUImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, cur_pc, ins, CC_B, false, cur_is_leader, next_is_leader); },
-        BrIfF64Lt => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, true, CC_BE, false, cur_is_leader, next_is_leader); },
-        BrIfF64Gt => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, false, CC_BE, false, cur_is_leader, next_is_leader); },
-        BrIfF64Le => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, true, CC_B, false, cur_is_leader, next_is_leader); },
-        BrIfF64Ge => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, false, CC_B, false, cur_is_leader, next_is_leader); },
-        BrIfNotF64Lt => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, true, CC_A, false, cur_is_leader, next_is_leader); },
-        BrIfNotF64Gt => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, false, CC_A, false, cur_is_leader, next_is_leader); },
-        BrIfNotF64Le => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, true, CC_AE, false, cur_is_leader, next_is_leader); },
-        BrIfNotF64Ge => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, false, CC_AE, false, cur_is_leader, next_is_leader); },
-        BrIfF64LtConst => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, true, CC_BE, true, cur_is_leader, next_is_leader); },
-        BrIfF64GtConst => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, false, CC_BE, true, cur_is_leader, next_is_leader); },
-        BrIfF64LeConst => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, true, CC_B, true, cur_is_leader, next_is_leader); },
-        BrIfF64GeConst => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, false, CC_B, true, cur_is_leader, next_is_leader); },
-        BrIfNotF64LtConst => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, true, CC_A, true, cur_is_leader, next_is_leader); },
-        BrIfNotF64GtConst => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, false, CC_A, true, cur_is_leader, next_is_leader); },
-        BrIfNotF64LeConst => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, true, CC_AE, true, cur_is_leader, next_is_leader); },
-        BrIfNotF64GeConst => { jit_emit_f64_br(b, rc, pc_offsets, lp, cur_pc, ins, false, CC_AE, true, cur_is_leader, next_is_leader); },
+        BrIfI32Eq => { jit_emit_i32_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, CC_NE, cur_is_leader, next_is_leader); },
+        BrIfI32Ne => { jit_emit_i32_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, CC_E, cur_is_leader, next_is_leader); },
+        BrIfI32LtS => { jit_emit_i32_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, CC_GE, cur_is_leader, next_is_leader); },
+        BrIfI32LtU => { jit_emit_i32_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, CC_AE, cur_is_leader, next_is_leader); },
+        BrIfI32GtS => { jit_emit_i32_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, CC_LE, cur_is_leader, next_is_leader); },
+        BrIfI32GtU => { jit_emit_i32_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, CC_BE, cur_is_leader, next_is_leader); },
+        BrIfI32LeS => { jit_emit_i32_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, CC_G, cur_is_leader, next_is_leader); },
+        BrIfI32LeU => { jit_emit_i32_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, CC_A, cur_is_leader, next_is_leader); },
+        BrIfI32GeS => { jit_emit_i32_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, CC_L, cur_is_leader, next_is_leader); },
+        BrIfI32GeU => { jit_emit_i32_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, CC_B, cur_is_leader, next_is_leader); },
+        BrIfI32EqImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, ir, cur_pc, ins, CC_NE, true, cur_is_leader, next_is_leader); },
+        BrIfI32NeImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, ir, cur_pc, ins, CC_E, true, cur_is_leader, next_is_leader); },
+        BrIfI32LtSImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, ir, cur_pc, ins, CC_GE, true, cur_is_leader, next_is_leader); },
+        BrIfI32LtUImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, ir, cur_pc, ins, CC_AE, false, cur_is_leader, next_is_leader); },
+        BrIfI32GtSImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, ir, cur_pc, ins, CC_LE, true, cur_is_leader, next_is_leader); },
+        BrIfI32GtUImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, ir, cur_pc, ins, CC_BE, false, cur_is_leader, next_is_leader); },
+        BrIfI32LeSImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, ir, cur_pc, ins, CC_G, true, cur_is_leader, next_is_leader); },
+        BrIfI32LeUImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, ir, cur_pc, ins, CC_A, false, cur_is_leader, next_is_leader); },
+        BrIfI32GeSImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, ir, cur_pc, ins, CC_L, true, cur_is_leader, next_is_leader); },
+        BrIfI32GeUImm => { jit_emit_i32_br_imm(b, rc, pc_offsets, lp, ir, cur_pc, ins, CC_B, false, cur_is_leader, next_is_leader); },
+        BrIfF64Lt => { jit_emit_f64_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, true, CC_BE, false, cur_is_leader, next_is_leader); },
+        BrIfF64Gt => { jit_emit_f64_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, false, CC_BE, false, cur_is_leader, next_is_leader); },
+        BrIfF64Le => { jit_emit_f64_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, true, CC_B, false, cur_is_leader, next_is_leader); },
+        BrIfF64Ge => { jit_emit_f64_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, false, CC_B, false, cur_is_leader, next_is_leader); },
+        BrIfNotF64Lt => { jit_emit_f64_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, true, CC_A, false, cur_is_leader, next_is_leader); },
+        BrIfNotF64Gt => { jit_emit_f64_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, false, CC_A, false, cur_is_leader, next_is_leader); },
+        BrIfNotF64Le => { jit_emit_f64_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, true, CC_AE, false, cur_is_leader, next_is_leader); },
+        BrIfNotF64Ge => { jit_emit_f64_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, false, CC_AE, false, cur_is_leader, next_is_leader); },
+        BrIfF64LtConst => { jit_emit_f64_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, true, CC_BE, true, cur_is_leader, next_is_leader); },
+        BrIfF64GtConst => { jit_emit_f64_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, false, CC_BE, true, cur_is_leader, next_is_leader); },
+        BrIfF64LeConst => { jit_emit_f64_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, true, CC_B, true, cur_is_leader, next_is_leader); },
+        BrIfF64GeConst => { jit_emit_f64_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, false, CC_B, true, cur_is_leader, next_is_leader); },
+        BrIfNotF64LtConst => { jit_emit_f64_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, true, CC_A, true, cur_is_leader, next_is_leader); },
+        BrIfNotF64GtConst => { jit_emit_f64_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, false, CC_A, true, cur_is_leader, next_is_leader); },
+        BrIfNotF64LeConst => { jit_emit_f64_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, true, CC_AE, true, cur_is_leader, next_is_leader); },
+        BrIfNotF64GeConst => { jit_emit_f64_br(b, rc, pc_offsets, lp, ir, cur_pc, ins, false, CC_AE, true, cur_is_leader, next_is_leader); },
         I32AddBrIfLeS => { jit_emit_add_br(b, rc, lp, cur_pc, ins, CC_G, next_is_leader); },
         I32AddBrIfLtS => { jit_emit_add_br(b, rc, lp, cur_pc, ins, CC_GE, next_is_leader); },
         I32AddBrIfLeU => { jit_emit_add_br(b, rc, lp, cur_pc, ins, CC_A, next_is_leader); },
@@ -307,7 +399,7 @@ fn jit_emit_branch_op(
                 x64_xmm_alu(c, true, 0x58, 0, x1);
                 x64_ucomi_mem(c, true, 0, base, (ins.r2 as i32) * 8);
             }
-            jit_emit_cond_branch_rc(b, rc, pc_offsets, lp, cur_pc, CC_BE, 2, ins.imm, cur_is_leader, next_is_leader);
+            jit_emit_cond_branch_rc(b, rc, pc_offsets, lp, ir, cur_pc, CC_BE, 2, ins.imm, cur_is_leader, next_is_leader);
         },
         BrTable => {
             let bi: i64 = ins.imm;
