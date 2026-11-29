@@ -816,12 +816,399 @@ fn test_sandbox_wasi_and_math_regressions(t: lit::T&) {
     };
 }
 
+// ---- 5. Wave 2 Deep Security, Fuel, Re-entrancy, Linker & Atomic VFS -------
+
+// W2-J2 / W2-B6: Recursive CallInternal crossing 512-slot `regs` capacity (RUN_GROW_REGS).
+fn build_w2_grow_regs_wasm(out: u8[>..]&) {
+    push_wasm_hdr(out);
+    let types: u8[6] = [1, 0x60, 1, 0x7F, 1, 0x7F];
+    append_sec(out, 1, types[..]);
+    let funcs: u8[2] = [1, 0];
+    append_sec(out, 3, funcs[..]);
+    var exps: u8[>..] = [1];
+    push_name(exps, "rec"); exps.push(0x00); exps.push(0);
+    append_sec(out, 7, exps[..]);
+    // 20 extra locals -> ~24 slots/frame; n=40 exceeds initial 512 regs twice
+    let body: u8[19] = [
+        1, 20, 0x7F,
+        0x20, 0, 0x45, 0x04, 0x40, 0x41, 0, 0x0F, 0x0B,
+        0x20, 0, 0x20, 0, 0x41, 1, 0x6B,
+    ];
+    var fb: u8[>..] = [];
+    fb.append(body[..]);
+    fb.push(0x10); fb.push(0); fb.push(0x6A); fb.push(0x0B);
+    var csec: u8[>..] = [1];
+    append_body(csec, fb[..]);
+    append_sec(out, 10, csec[..]);
+}
+
+// W2-B1: Tail-call to host import from a 300-local caller + re-entrant helper call.
+fn build_w2_reentrant_tail_host_wasm(out: u8[>..]&) {
+    push_wasm_hdr(out);
+    let types: u8[6] = [1, 0x60, 1, 0x7F, 1, 0x7F];
+    append_sec(out, 1, types[..]);
+    // func 0 = import env.cb (i32)->i32
+    var imp: u8[>..] = [1];
+    push_name(imp, "env"); push_name(imp, "cb");
+    imp.push(0x00); imp.push(0);
+    append_sec(out, 2, imp[..]);
+    // func 1 = helper, func 2 = mid (tail-calls env.cb), func 3 = caller (300 locals)
+    let funcs: u8[4] = [3, 0, 0, 0];
+    append_sec(out, 3, funcs[..]);
+    var exps: u8[>..] = [2];
+    push_name(exps, "helper"); exps.push(0x00); exps.push(1);
+    push_name(exps, "caller"); exps.push(0x00); exps.push(3);
+    append_sec(out, 7, exps[..]);
+
+    // f1 helper(x): x + 1
+    let f1: u8[7] = [0, 0x20, 0, 0x41, 1, 0x6A, 0x0B];
+    // f2 mid(x): return_call 0 (env.cb)
+    let f2: u8[6] = [0, 0x20, 0, 0x12, 0, 0x0B];
+    // f3 caller(x): 300 i32 locals; local 290 = 10000; mid(x) + local.get 290
+    var f3: u8[>..] = [1];
+    gosling::encode_u32_leb(300, f3); f3.push(0x7F);
+    f3.push(0x41); push_sleb32(f3, 10000);
+    f3.push(0x21); gosling::encode_u32_leb(290, f3);
+    f3.push(0x20); f3.push(0);
+    f3.push(0x10); f3.push(2); // call mid
+    f3.push(0x20); gosling::encode_u32_leb(290, f3);
+    f3.push(0x6A); f3.push(0x0B);
+
+    var csec: u8[>..] = [3];
+    append_body(csec, f1[..]);
+    append_body(csec, f2[..]);
+    append_body(csec, f3[..]);
+    append_sec(out, 10, csec[..]);
+}
+
+// W2-B4 & W2-B13: Simple infinite loop + 10-step-then-trap module.
+fn build_w2_fuel_trap_wasm(out: u8[>..]&) {
+    push_wasm_hdr(out);
+    let types: u8[4] = [1, 0x60, 0, 0];
+    append_sec(out, 1, types[..]);
+    let funcs: u8[3] = [2, 0, 0];
+    append_sec(out, 3, funcs[..]);
+    var exps: u8[>..] = [2];
+    push_name(exps, "spin"); exps.push(0x00); exps.push(0);
+    push_name(exps, "boom"); exps.push(0x00); exps.push(1);
+    append_sec(out, 7, exps[..]);
+    // f0: loop { br 0 }
+    let f0: u8[7] = [0, 0x03, 0x40, 0x0C, 0, 0x0B, 0x0B];
+    // f1: 10 adds then unreachable
+    var f1: u8[>..] = [1, 1, 0x7F];
+    for _ in 10 {
+        f1.push(0x20); f1.push(0);
+        f1.push(0x41); f1.push(1);
+        f1.push(0x6A); f1.push(0x21); f1.push(0);
+    }
+    f1.push(0x00); f1.push(0x0B);
+    var csec: u8[>..] = [2];
+    append_body(csec, f0[..]);
+    append_body(csec, f1[..]);
+    append_sec(out, 10, csec[..]);
+}
+
+fn test_wave2_security_regressions(t: lit::T&) {
+    let lim = gosling::SandboxLimits { max_memory_pages: 4, initial_fuel: 200000, enable_fuel: true, .. };
+
+    t.run("W2-J2/B6/B7: RUN_GROW_REGS & loop superop fuel parity (single vs slice=1, Interp vs JIT)") { sub =>
+        var wasm: u8[>..] = [];
+        build_w2_grow_regs_wasm(wasm);
+        var mod = gosling::Module { .. };
+        sub.assert_eq(gosling::parse_module(mod, wasm[..], lim), gosling::WasmError.Ok, "parse rec");
+        var jit = gosling::JitModule { .. };
+        defer gosling::jit_free(jit);
+        sub.assert_true(gosling::jit_compile_module(jit, mod), "jit rec");
+
+        let a40: gosling::Val[1] = [gosling::val_i32(40)];
+        var inst_i = gosling::Instance { .. };
+        var inst_j = gosling::Instance { .. };
+        sub.assert_eq(gosling::instantiate(inst_i, mod, lim), gosling::TrapCode.None, "inst i");
+        sub.assert_eq(gosling::instantiate(inst_j, mod, lim), gosling::TrapCode.None, "inst j");
+        let ri, ti = gosling::call(inst_i, mod, "rec", a40[..]);
+        let rj, tj = gosling::jit_call(inst_j, mod, jit, "rec", a40[..]);
+        sub.assert_true(ti == gosling::TrapCode.None && tj == gosling::TrapCode.None, "rec ok");
+        sub.assert_true(gosling::as_i32(ri[0]) == 820 && gosling::as_i32(rj[0]) == 820, "sum(1..40)==820");
+        sub.assert_eq(inst_i.fuel_remaining, inst_j.fuel_remaining, "exact Interp==JIT fuel across RUN_GROW_REGS");
+
+        // Loop superinstruction (`I32IncBrIfLtS`) single-shot vs slice=1 fuel consumption must match!
+        var w_loop: u8[>..] = [];
+        build_promoted_loop_fuel_wasm(w_loop);
+        var m_lp = gosling::Module { .. };
+        sub.assert_eq(gosling::parse_module(m_lp, w_loop[..], lim), gosling::WasmError.Ok, "parse loop");
+        var j_lp = gosling::JitModule { .. };
+        defer gosling::jit_free(j_lp);
+        sub.assert_true(gosling::jit_compile_module(j_lp, m_lp), "jit loop");
+
+        let a50: gosling::Val[1] = [gosling::val_i32(50)];
+        var ii0 = gosling::Instance { .. };
+        sub.assert_eq(gosling::instantiate(ii0, m_lp, lim), gosling::TrapCode.None, "inst lp");
+        let rl0, tl0 = gosling::call(ii0, m_lp, "sum", a50[..]);
+        sub.assert_true(tl0 == gosling::TrapCode.None && gosling::as_i32(rl0[0]) == 1225, "single sum(50)==1225");
+        let single_used = lim.initial_fuel - ii0.fuel_remaining;
+
+        for mode in 2 {
+            var inst_s = gosling::Instance { .. };
+            let sl_lim = gosling::SandboxLimits { initial_fuel: 1, enable_fuel: true, .. };
+            sub.assert_eq(gosling::instantiate(inst_s, m_lp, sl_lim), gosling::TrapCode.None, "inst sl=1");
+            var ex = gosling::ExecState { .. };
+            let ft, btr = gosling::begin_export_call(inst_s, m_lp, "sum", a50[..], ex);
+            sub.assert_eq(btr, gosling::TrapCode.None, "begin sl=1");
+            var granted: u64 = 1;
+            var done = false;
+            while granted < 50000 {
+                let ev = if mode == 0 { gosling::step(inst_s, m_lp, ex) } else { gosling::jit_step(inst_s, m_lp, j_lp, ex) };
+                if ev.kind == gosling::StepKind.Done { done = true; break; }
+                sub.assert_eq(ev.kind, gosling::StepKind.OutOfFuel, "yield OutOfFuel");
+                gosling::set_fuel(inst_s, inst_s.fuel_remaining + 1);
+                granted += 1;
+            }
+            sub.assert_true(done, "slice=1 finished");
+            let r_s, ftr = gosling::finish_export_call(inst_s, m_lp, ft, 0);
+            sub.assert_true(ftr == gosling::TrapCode.None && gosling::as_i32(r_s[0]) == 1225, "slice=1 sum==1225");
+            let sliced_used = granted - inst_s.fuel_remaining;
+            sub.assert_eq(sliced_used, single_used, "zero skipped or double-charged fuel on slice=1");
+        }
+    };
+
+    t.run("W2-B1: return_call to host import + re-entrant call preserves 300-local caller canary") { sub =>
+        var wasm: u8[>..] = [];
+        build_w2_reentrant_tail_host_wasm(wasm);
+        var mod = gosling::Module { .. };
+        sub.assert_eq(gosling::parse_module(mod, wasm[..], lim), gosling::WasmError.Ok, "parse reent");
+        var jit = gosling::JitModule { .. };
+        defer gosling::jit_free(jit);
+        sub.assert_true(gosling::jit_compile_module(jit, mod), "jit reent");
+
+        for mode in 2 {
+            var inst = gosling::Instance { .. };
+            sub.assert_eq(gosling::instantiate(inst, mod, lim), gosling::TrapCode.None, "inst reent");
+            var ex = gosling::ExecState { .. };
+            let a41: gosling::Val[1] = [gosling::val_i32(41)];
+            let ft, btr = gosling::begin_export_call(inst, mod, "caller", a41[..], ex);
+            sub.assert_eq(btr, gosling::TrapCode.None, "begin caller");
+            var saw_host = false;
+            var done = false;
+            for _ in 100 {
+                let ev = if mode == 0 { gosling::step(inst, mod, ex) } else { gosling::jit_step(inst, mod, jit, ex) };
+                if ev.kind == gosling::StepKind.Done { done = true; break; }
+                sub.assert_eq(ev.kind, gosling::StepKind.HostCall, "expected HostCall");
+                saw_host = true;
+                let arg0, ok_arg = gosling::host_arg_i32(inst, ev.args_base, 0);
+                sub.assert_true(ok_arg, "read host arg0");
+                // Perform a re-entrant call to `helper(arg0)` at `next_reentrant_fp`!
+                let rfp = gosling::next_reentrant_fp(mod, ex);
+                let rcsp = ex.base_csp + ex.csp;
+                var inner = gosling::ExecState { .. };
+                let ia: gosling::Val[1] = [gosling::val_i32(arg0)];
+                let ift, ibtr = gosling::begin_export_call(inst, mod, "helper", ia[..], inner, rfp, rcsp);
+                sub.assert_eq(ibtr, gosling::TrapCode.None, "reentrant begin ok");
+                let iev = if mode == 0 { gosling::step(inst, mod, inner) } else { gosling::jit_step(inst, mod, jit, inner) };
+                sub.assert_eq(iev.kind, gosling::StepKind.Done, "reentrant done");
+                let ires, iftr = gosling::finish_export_call(inst, mod, ift, rfp);
+                sub.assert_eq(iftr, gosling::TrapCode.None, "reentrant finish ok");
+                sub.assert_true(gosling::host_ret_i32(inst, ev.args_base, gosling::as_i32(ires[0])), "host_ret_i32 ok");
+            }
+            sub.assert_true(saw_host && done, "host call + caller done");
+            let res, ftr = gosling::finish_export_call(inst, mod, ft, 0);
+            sub.assert_true(ftr == gosling::TrapCode.None && gosling::as_i32(res[0]) == 10042, "canary 10000 + 42 preserved");
+        }
+    };
+
+    t.run("W2-B2 & W2-B9: non-null/concrete ref validation in HostRouter, begin_export_call & linker_call") { sub =>
+        // Module with type 0 = ()->i32, type 1 = ()->i64, type 2 = ((ref 0))->i32, type 3 = ()->(ref 0)
+        // Import env.bad_host : type 3; func 1 (type 0), func 2 (type 1), func 3 (type 2) exported as "use_ref"
+        var wasm: u8[>..] = [];
+        push_wasm_hdr(wasm);
+        let types: u8[20] = [
+            4,
+            0x60, 0, 1, 0x7F,
+            0x60, 0, 1, 0x7E,
+            0x60, 1, 0x64, 0, 1, 0x7F,
+            0x60, 0, 1, 0x64, 0,
+        ];
+        append_sec(wasm, 1, types[..]);
+        var imp: u8[>..] = [1];
+        push_name(imp, "env"); push_name(imp, "bad_host");
+        imp.push(0x00); imp.push(3);
+        append_sec(wasm, 2, imp[..]);
+        let funcs: u8[4] = [3, 0, 1, 2];
+        append_sec(wasm, 3, funcs[..]);
+        var exps: u8[>..] = [1];
+        push_name(exps, "use_ref"); exps.push(0x00); exps.push(3);
+        append_sec(wasm, 7, exps[..]);
+        let b1: u8[4] = [0, 0x41, 77, 0x0B];
+        let b2: u8[4] = [0, 0x42, 1, 0x0B];
+        let b3: u8[6] = [0, 0x20, 0, 0x14, 0, 0x0B];
+        var csec: u8[>..] = [3];
+        append_body(csec, b1[..]);
+        append_body(csec, b2[..]);
+        append_body(csec, b3[..]);
+        append_sec(wasm, 10, csec[..]);
+
+        var mod = gosling::Module { .. };
+        sub.assert_eq(gosling::parse_module(mod, wasm[..], lim), gosling::WasmError.Ok, "parse ref_arg mod");
+
+        // W2-B2: typed HostRouter MUST reject binding a host fn returning generic FuncRef to `(ref 0)`!
+        var router = gosling::HostRouter { .. };
+        let empty_p: gosling::ValType[0] = [];
+        let ret_fr:  gosling::ValType[1] = [gosling::ValType.FuncRef];
+        sub.assert_true(
+            gosling::host_router_register_typed(router, "env", "bad_host", 1, empty_p[..], ret_fr[..]),
+            "register router",
+        );
+        var btbl = gosling::HostBindingTable { .. };
+        let bound_cnt, all_bound = gosling::bind_module_imports(router, mod, btbl);
+        sub.assert_true(bound_cnt == 0 && !all_bound, "HostRouter rejects non-null/concrete ref import");
+
+        // W2-B9: begin_export_call rejects null & wrong-type concrete ref args, accepts valid subtype!
+        var inst = gosling::Instance { .. };
+        sub.assert_eq(gosling::instantiate(inst, mod, lim), gosling::TrapCode.None, "inst ref_arg");
+        let arg_null:  gosling::Val[1] = [gosling::val_null_ref(gosling::ValType.FuncRef)];
+        let arg_wrong: gosling::Val[1] = [gosling::val_funcref(2)]; // func 2 has type 1 (() -> i64)
+        let arg_ok:    gosling::Val[1] = [gosling::val_funcref(1)]; // func 1 has type 0 (() -> i32)
+        let _, t_null = gosling::call(inst, mod, "use_ref", arg_null[..]);
+        let _, t_wrong = gosling::call(inst, mod, "use_ref", arg_wrong[..]);
+        let r_ok, t_ok = gosling::call(inst, mod, "use_ref", arg_ok[..]);
+        sub.assert_eq(t_null, gosling::TrapCode.TypeMismatch, "reject null for (ref 0)");
+        sub.assert_eq(t_wrong, gosling::TrapCode.TypeMismatch, "reject wrong concrete type for (ref 0)");
+        sub.assert_true(t_ok == gosling::TrapCode.None && gosling::as_i32(r_ok[0]) == 77, "accept valid (ref 0) == 77");
+    };
+
+    t.run("W2-B3/B8: linker rejects for_linking=false & rolls back mem1..3/tbl1..3 on start trap") { sub =>
+        var w_ok: u8[>..] = [];
+        build_w2_grow_regs_wasm(w_ok);
+        var m_nolink = gosling::Module { .. };
+        sub.assert_eq(gosling::parse_module(m_nolink, w_ok[..], lim, false), gosling::WasmError.Ok, "parse nolink");
+
+        var lnk = gosling::Linker { .. };
+        var smod = gosling::Module { .. };
+        var sinst = gosling::Instance { .. };
+        var sjit = gosling::JitModule { .. };
+        defer gosling::jit_free(sjit);
+        gosling::linker_init(lnk, smod, sinst, sjit, lim, false);
+
+        let slot_bad, tr_nl = gosling::linker_instantiate(lnk, smod, sinst, sjit, m_nolink, "bad", false);
+        sub.assert_true(slot_bad < 0 && tr_nl == gosling::TrapCode.InvalidCodeBody, "reject for_linking=false");
+
+        // W2-B8: module with 3 memories + 2 tables whose start fn traps `unreachable` -> mem0..2 & tbl0..1 rolled back!
+        var w_trap: u8[>..] = [];
+        push_wasm_hdr(w_trap);
+        let t0: u8[4] = [1, 0x60, 0, 0];
+        append_sec(w_trap, 1, t0[..]);
+        let f0: u8[2] = [1, 0];
+        append_sec(w_trap, 3, f0[..]);
+        let tbls: u8[7] = [2, 0x70, 0x00, 4, 0x70, 0x00, 4];
+        append_sec(w_trap, 4, tbls[..]);
+        let mems: u8[10] = [3, 0x01, 1, 2, 0x01, 1, 2, 0x01, 1, 2];
+        append_sec(w_trap, 5, mems[..]);
+        let st: u8[1] = [0];
+        append_sec(w_trap, 8, st[..]);
+        let b_unr: u8[3] = [0, 0x00, 0x0B];
+        var cs: u8[>..] = [1];
+        append_body(cs, b_unr[..]);
+        append_sec(w_trap, 10, cs[..]);
+
+        var m_trap = gosling::Module { .. };
+        sub.assert_eq(gosling::parse_module(m_trap, w_trap[..], lim, true), gosling::WasmError.Ok, "parse start trap");
+        let slot_t, tr_t = gosling::linker_instantiate(lnk, smod, sinst, sjit, m_trap, "boom", false);
+        sub.assert_true(slot_t < 0 && tr_t == gosling::TrapCode.Unreachable, "start trapped");
+        sub.assert_true(
+            sinst.mem.pages == 0
+                && sinst.mem1.pages == 0
+                && sinst.mem2.pages == 0
+                && sinst.tbl.size == 0
+                && sinst.tbl1.size == 0
+                && sinst.tbl.elements.len == 0
+                && sinst.tbl1.elements.len == 0,
+            "mem0..2 and tbl0..1 rolled back cleanly",
+        );
+    };
+
+    t.run("W2-B4/B13/B14/B17: set_fuel enable, Trap fuel sync, max_tags & atomic WASI/VFS fd_read") { sub =>
+        // W2-B4 & W2-B13
+        var w_ft: u8[>..] = [];
+        build_w2_fuel_trap_wasm(w_ft);
+        let no_fuel = gosling::SandboxLimits { enable_fuel: false, initial_fuel: 0, .. };
+        var mod = gosling::Module { .. };
+        sub.assert_eq(gosling::parse_module(mod, w_ft[..], no_fuel), gosling::WasmError.Ok, "parse fuel/trap");
+        var jit = gosling::JitModule { .. };
+        defer gosling::jit_free(jit);
+        sub.assert_true(gosling::jit_compile_module(jit, mod), "jit fuel/trap");
+
+        let empty: gosling::Val[0] = [];
+        var i_nof = gosling::Instance { .. };
+        sub.assert_eq(gosling::instantiate(i_nof, mod, no_fuel), gosling::TrapCode.None, "inst no_fuel");
+        gosling::set_fuel(i_nof, 50);
+        let _, tr_sp_i = gosling::call(i_nof, mod, "spin", empty[..]);
+        sub.assert_eq(tr_sp_i, gosling::TrapCode.OutOfFuel, "interp set_fuel enables metering");
+        gosling::set_fuel(i_nof, 50);
+        let _, tr_sp_j = gosling::jit_call(i_nof, mod, jit, "spin", empty[..]);
+        sub.assert_eq(tr_sp_j, gosling::TrapCode.OutOfFuel, "jit set_fuel enables metering");
+
+        // W2-B13: StepKind.Trap syncs inst.fuel_remaining
+        var ii_tr = gosling::Instance { .. };
+        var ij_tr = gosling::Instance { .. };
+        sub.assert_eq(gosling::instantiate(ii_tr, mod, lim), gosling::TrapCode.None, "inst tr i");
+        sub.assert_eq(gosling::instantiate(ij_tr, mod, lim), gosling::TrapCode.None, "inst tr j");
+        var ex_i = gosling::ExecState { .. };
+        var ex_j = gosling::ExecState { .. };
+        let _, bi = gosling::begin_export_call(ii_tr, mod, "boom", empty[..], ex_i);
+        let _, bj = gosling::begin_export_call(ij_tr, mod, "boom", empty[..], ex_j);
+        sub.assert_true(bi == gosling::TrapCode.None && bj == gosling::TrapCode.None, "begin boom");
+        let ev_i = gosling::step(ii_tr, mod, ex_i);
+        let ev_j = gosling::jit_step(ij_tr, mod, jit, ex_j);
+        sub.assert_true(ev_i.kind == gosling::StepKind.Trap && ev_j.kind == gosling::StepKind.Trap, "both trapped");
+        sub.assert_true(ii_tr.fuel_remaining < lim.initial_fuel, "inst.fuel_remaining decremented on Trap");
+        sub.assert_eq(ii_tr.fuel_remaining, ij_tr.fuel_remaining, "Interp==JIT fuel synced on Trap");
+
+        // W2-B14: SandboxLimits.max_tags ceiling
+        var w_tags: u8[>..] = [];
+        push_wasm_hdr(w_tags);
+        let tt: u8[4] = [1, 0x60, 0, 0];
+        append_sec(w_tags, 1, tt[..]);
+        let t5: u8[11] = [5, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+        append_sec(w_tags, 13, t5[..]);
+        var mt = gosling::Module { .. };
+        let tag_lim = gosling::SandboxLimits { max_tags: 4, .. };
+        sub.assert_eq(gosling::parse_module(mt, w_tags[..], tag_lim), gosling::WasmError.TooManyTypes, "max_tags=4 rejects 5 tags");
+
+        // W2-B17: Atomic iovec pre-validation on wasi_fd_read and wasi_vfs_fd_read
+        var wi = gosling::Instance { .. };
+        sub.assert_true(gosling::init_memory(wi.mem, 1, 1, true, 1), "init mem");
+        sub.assert_true(gosling::wasi_set_stdin(wi.wasi, "ABCD"), "set stdin");
+        sub.assert_true(gosling::guest_write_bytes(wi, 200, "ZZZZ"), "write canary");
+        // iov[0] = (ptr=200, len=4), iov[1] = (ptr=65534, len=8) OOB!
+        sub.assert_eq(gosling::store_u32_le(wi.mem, 0, 200), gosling::TrapCode.None, "iov0.ptr");
+        sub.assert_eq(gosling::store_u32_le(wi.mem, 4, 4), gosling::TrapCode.None, "iov0.len");
+        sub.assert_eq(gosling::store_u32_le(wi.mem, 8, 65534), gosling::TrapCode.None, "iov1.ptr");
+        sub.assert_eq(gosling::store_u32_le(wi.mem, 12, 8), gosling::TrapCode.None, "iov1.len");
+        let e_stdin = gosling::wasi_fd_read(wi.wasi, wi.mem, 0, 0, 2, 32);
+        sub.assert_eq(e_stdin, gosling::WASI_ERRNO_FAULT, "stdin fd_read FAULT on bad iov[1]");
+        let c1, ok1 = gosling::guest_read_slice(wi, 200, 4);
+        sub.assert_true(ok1 && c1 == "ZZZZ" && wi.wasi.stdin_cursor == 0, "stdin fd_read left iov[0] and cursor untouched");
+
+        let dfd, ok_d = gosling::vfs_add_preopen_dir(wi, "/app");
+        sub.assert_true(ok_d && gosling::vfs_add_file(wi, dfd, "f.txt", "ABCD", false), "vfs file");
+        sub.assert_true(gosling::guest_write_bytes(wi, 64, "f.txt"), "stage path");
+        let e_op = gosling::wasi_path_open(wi.vfs, wi.mem, dfd, 0, 64, 5, 0, gosling::WASI_RIGHT_FD_READ, 0, 0, 128);
+        sub.assert_eq(e_op, gosling::WASI_ERRNO_SUCCESS, "open f.txt");
+        let vfd, tr_fd = gosling::load_u32_le(wi.mem, 128);
+        sub.assert_eq(tr_fd, gosling::TrapCode.None, "read opened fd");
+        let e_vfs = gosling::wasi_vfs_fd_read(wi.vfs, wi.mem, vfd as! i32, 0, 2, 32);
+        sub.assert_eq(e_vfs, gosling::WASI_ERRNO_FAULT, "vfs fd_read FAULT on bad iov[1]");
+        let c2, ok2 = gosling::guest_read_slice(wi, 200, 4);
+        sub.assert_true(ok2 && c2 == "ZZZZ", "vfs fd_read left iov[0] untouched");
+    };
+}
+
 fn main() {
     var runner = lit::new_runner("Gosling Security, Soundness & Audit Regression Suite", lit::Verbosity.Verbose);
     lit::run_case(runner, "1. JIT Bounds-Check, Hoist & Fuel Regressions", test_jit_security_regressions);
     lit::run_case(runner, "2. Compiler, Control-Flow, Throw Fuel & Reuse Regressions", test_compiler_and_fuel_regressions);
     lit::run_case(runner, "3. Wasm 3.0 Type Soundness, Rec Groups, Subtyping & Passive Init", test_wasm3_soundness_and_completeness);
     lit::run_case(runner, "4. Sandbox Arena, Mem64 Grow, WASI Sig, Core Math & VFS", test_sandbox_wasi_and_math_regressions);
+    lit::run_case(runner, "5. Wave 2 JIT, Fuel, Re-entrancy, Linker & Atomic VFS Regressions", test_wave2_security_regressions);
     let ok = lit::finish(runner);
     assert(ok);
 }
