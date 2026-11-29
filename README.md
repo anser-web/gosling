@@ -39,7 +39,8 @@ model.
   - **W3C WebAssembly 3.0 zero-GC proposals**: **85/85 official W3C Wasm 3.0
     zero-GC binary suites passed, 9,956/9,956 assertions passed, 0 failed,
     `parity_diffs=0`** (plus targeted regression suites in
-    `tests/wasm23_features_test.goose` and `tests/wasm3_proposals_test.goose`):
+    `tests/wasm23_features_test.goose`, `tests/wasm3_proposals_test.goose`, and
+    `tests/security_audit_test.goose`):
     - Tail Calls (`return_call`, `return_call_indirect`)
     - Multi-Memory (bit-6 `0x40` memarg, up to 16 memories, cross-memory
       `memory.copy`)
@@ -53,19 +54,20 @@ model.
       segments, SIMD loads/stores, overflow-checked `base + offset`)
     - Exception Handling (`try_table`, `throw`, `throw_ref`, `exnref`, Section
       13 `Tag`, cross-frame unwinding, cross-module `Linker` tag catch)
-    - Typed Function References & `rec` groups (`call_ref`, `return_call_ref`,
-      `ref.as_non_null`, `br_on_null`, `br_on_non_null`, `(ref [null] $t)`
-      strict nullability and concrete index subtyping, lexical local definite
-      assignment, `0x4E` `rec` group and `0x4F`/`0x50` `sub` type decoding and
-      cross-module equivalence)
+    - Typed Function References, `rec` groups & `sub` types (`call_ref`,
+      `return_call_ref`, `ref.as_non_null`, `br_on_null`, `br_on_non_null`,
+      `(ref [null] $t)` strict nullability and concrete index subtyping,
+      `0x40 0x00` table init expressions, lexical local definite assignment up
+      to 4096 locals, `0x4E` iso-recursive `rec` group equivalence, and
+      `0x4F`/`0x50` single-inheritance `sub`/`sub final` nominal subtyping)
     - **Non-goal**: WasmGC (`struct`/`array`/`i31`/`anyref`/`nullref` managed
       heap objects, including WasmGC-only spec files like `ref_null.wast`) is
       intentionally out of scope for a zero-GC runtime.
 - **CPU / OS support & CI**:
   - **Windows x86-64 (Win64 ABI)** and **Linux x86-64 (System V AMD64 ABI)**:
-    both verified on the official W3C spec suites (`parity_diffs=0`) and all 18
-    native JIT, Linker, WASI, and Wasm 3.0 test suites. GitHub Actions CI
-    (`.github/workflows/ci.yml`) builds and runs the full `goose-linux-x64`
+    both verified on the official W3C spec suites (`parity_diffs=0`) and all 19
+    native JIT, Linker, WASI, security, and Wasm 3.0 test suites. GitHub Actions
+    CI (`.github/workflows/ci.yml`) builds and runs the full `goose-linux-x64`
     format, 0-kept-library-BCE, `goose-lit check .`, and SysV JIT test matrix
     on `ubuntu-latest` using released `aardappel/goose v2026.4` and
     `Lemon4ksan/goose-lit v0.1.0`, alongside Windows/Linux C11 shim checks.
@@ -142,15 +144,15 @@ goose build -O2 -o gosling_cli examples/gosling_cli.goose
 
 Median execution latency on Windows x86-64
 (`python bench/run_all.py --with-bun`, identical checksums verified across all
-runtimes, 647 KB `gosling` binary, 0 kept compile-time BCE checks across all 45
+runtimes, 675 KB `gosling` binary, 0 kept compile-time BCE checks across all 45
 library files):
 
 | Runtime | `fib_rec` | `sieve` | `mandelbrot` | `arx_mem` | `cold_start` | Peak RSS | Binary |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `gosling` (interp) | 8.65 ms | 773.9 us | 4.08 ms | 2.59 ms | **32.7 us** | 6.1 MB | 647 KB |
-| `gosling-fuel` | 8.94 ms | 786.0 us | 4.16 ms | 2.62 ms | 33.5 us | 6.1 MB | 647 KB |
-| `gosling-jit` | **999.7 us** | **92.6 us** | 900.4 us | **287.5 us** | 64.8 us | 6.2 MB | 647 KB |
-| `gosling-jit-fl` | 1.01 ms | 104.0 us | 904.2 us | 287.6 us | 67.2 us | 6.2 MB | 647 KB |
+| `gosling` (interp) | 8.65 ms | 773.9 us | 4.08 ms | 2.59 ms | **32.7 us** | 6.1 MB | 675 KB |
+| `gosling-fuel` | 8.94 ms | 786.0 us | 4.16 ms | 2.62 ms | 33.5 us | 6.1 MB | 675 KB |
+| `gosling-jit` | **999.7 us** | **92.6 us** | 900.4 us | **287.5 us** | 64.8 us | 6.2 MB | 675 KB |
+| `gosling-jit-fl` | 1.01 ms | 104.0 us | 904.2 us | 287.6 us | 67.2 us | 6.2 MB | 675 KB |
 | `wasm3` | 9.78 ms | 962.5 us | 3.88 ms | 2.22 ms | 334.3 us | 7.0 MB | 471 KB |
 | `wasm3-gas` | 11.91 ms | 1.13 ms | 4.86 ms | 2.26 ms | 415.9 us | 7.0 MB | 471 KB |
 | `wamr-fast` | 8.94 ms | 1.02 ms | 5.02 ms | 2.69 ms | 60.8 us | 5.0 MB | 499 KB |

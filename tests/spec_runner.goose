@@ -345,10 +345,7 @@ fn drive_exec(
                 let tr_i = dispatch_spec_host(inst, mod, ev.import_idx, ev.args_base);
                 guard tr_i == gosling::TrapCode.None else { return tr_i; }
             },
-            MemoryGrow => {
-                let prev = gosling::memory_grow(inst.mem, ev.grow_delta);
-                if ev.grow_dst >= 0 && ev.grow_dst < inst.regs.len { inst.regs[ev.grow_dst] = prev as! u32; }
-            },
+            MemoryGrow => { gosling::complete_memory_grow_event(inst, ev); },
         }
     }
     return gosling::TrapCode.None;
