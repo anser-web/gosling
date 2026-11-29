@@ -247,6 +247,7 @@ fn jit_emit_hoisted_loop(
     let g_fixups = jit_emit_hoist_guard(b.code, rc, lp);
     x64_align_nops(b.code, 32);
     lp.hot_off = b.code.len;
+    rc.mchk_hoist_active = true;
     rc.mchk_hoist_vreg = lp.hoist_idx;
 
     let head = lp.head_pc;
@@ -344,6 +345,10 @@ fn jit_compile_module(jit: JitModule&, mod: const Module&) -> bool {
     jit.pc_offsets.push(b.code.len as! u32);
     jit_emit_exit_now(b, ir.len as! u32, JIT_TRAP_NONE, RUN_DONE);
 
+    // Emit out-of-line promoted loop fuel bailouts BEFORE patching `b.bail_fixups` so every
+    // fuel check inside loop exit stubs and resumed `BrIf*` trampolines is patched cleanly.
+    jit_emit_loop_bail_stubs(b, jit.pc_offsets);
+
     // Emit out-of-line cold bailouts and CallInternal combined csp/flush checks
     for &bf in b.bail_fixups {
         patch_rel32(b.code, bf.disp_off, b.code.len);
@@ -357,17 +362,18 @@ fn jit_compile_module(jit: JitModule&, mod: const Module&) -> bool {
             patch_rel32(b.code, oob_csp, b.code.len);
             jit_emit_exit_now(b, bf.resume_pc, JIT_TRAP_CALL_STK, RUN_TRAP);
         } else {
-            jit_emit_exit_now(b, bf.resume_pc, bf.trap, bf.status, bf.zero_fuel);
+            jit_emit_exit_now(b, bf.resume_pc, bf.trap, bf.status, bf.restore_fuel);
         }
     }
-
-    // Emit out-of-line promoted loop fuel bailouts (and clean BrIf* back-edge resume trampolines)
-    jit_emit_loop_bail_stubs(b, jit.pc_offsets);
 
     // Emit shared runtime stubs and exit epilogue, then patch all fixups
     let flush_off = jit_emit_flush_native_stub(b);
     let slow_r0_off, slow_r1_off = jit_emit_slow_ret_stubs(b);
     let exit_off = jit_emit_epilogue(b, is_sysv);
+    guard b.code.len <= 0x7FFFF000 else {
+        jit_free(jit);
+        return false;
+    }
 
     for &pf in b.pc_fixups {
         if pf.target_pc == JIT_FIXUP_EXIT {
@@ -430,13 +436,7 @@ fn jit_call(
                 let tr_i = dispatch_import_regs(inst, mod, ev.import_idx, ev.args_base);
                 guard tr_i == TrapCode.None else { return results, tr_i; }
             },
-            MemoryGrow => {
-                let prev = inst_memory_grow(inst, ev.grow_mem_idx, ev.grow_delta);
-                let dst = ev.grow_dst;
-                if dst >= 0 && dst < inst.regs.len {
-                    inst.regs[dst] = prev as! u32;
-                }
-            },
+            MemoryGrow => { complete_memory_grow_event(inst, ev); },
         }
     }
     return finish_export_call(inst, mod, ft, 0);

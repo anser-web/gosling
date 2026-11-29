@@ -267,6 +267,43 @@ fn loop_classify_instr(
     return true;
 }
 
+// Counts distinct unpinned GPR/MIXED (or XMM/MIXED) virtual registers referenced by `ins`.
+// Uses `-1` sentinels so `vreg 255` (`0xFF`) never collides with "absent".
+checkfree fn jit_count_unpinned_in_op(
+    ins:      IrInstr,
+    kind:     const u8[:],
+    picked:   const bool[:],
+    want_xmm: bool,
+) -> i64 {
+    guard kind.len == 256 && picked.len == 256 else { return 4; }
+    var slots: i64[4] = [-1, -1, -1, -1];
+    var cand:  i64[4] = [ins.r0, ins.r1, ins.r2, -1];
+    if ins.op == IrOp.Select || ins.op == IrOp.F64MulAdd || ins.op == IrOp.F64SubAdd {
+        cand[3] = ins.imm & 0xFF;
+    }
+    var cnt: i64 = 0;
+    for ci in 4 {
+        let v = cand[ci];
+        if v < 0 || v >= 256 || picked[v] { continue; }
+        let k = kind[v];
+        let matches = if want_xmm {
+            k == LOOP_KIND_F64 || k == LOOP_KIND_F32 || k == LOOP_KIND_MIXED
+        } else {
+            k == LOOP_KIND_GPR || k == LOOP_KIND_MIXED
+        };
+        if !matches { continue; }
+        var dup = false;
+        for si in cnt {
+            if si < 4 && slots[si] == v { dup = true; break; }
+        }
+        if !dup && cnt < 4 {
+            slots[cnt] = v;
+            cnt += 1;
+        }
+    }
+    return cnt;
+}
+
 // O(B - L) analyzer for a single-entry inner loop starting at `head_pc` (with no internal leaders).
 // Scans forward up to `MAX_PROMOTE_LOOP_LEN` ops to find a single back-edge to `head_pc`.
 fn jit_try_plan_inner_loop(ir: const IrInstr[:], lbits: const u64[:], head_pc: i64, cpu_feats: i32 = 0) -> JitLoopPlan {
@@ -305,15 +342,9 @@ fn jit_try_plan_inner_loop(ir: const IrInstr[:], lbits: const u64[:], head_pc: i
     var written = default<bool[256]>();
     var used: u8[..128] = [];
 
-    var has_3gpr = false;
     var uses_consts = false;
     var has_xmm_op = false;
     for &ins in ir[head_pc..tail_pc + 1] {
-        if ins.op == IrOp.Select || ins.op == IrOp.I32AddBrIfLeS || ins.op == IrOp.I32AddBrIfLtS
-            || ins.op == IrOp.I32AddBrIfLeU || ins.op == IrOp.I32AddBrIfLtU || ins.op == IrOp.I32AddBrIfNe
-        {
-            has_3gpr = true;
-        }
         if ins.op == IrOp.F32Add || ins.op == IrOp.F32Sub || ins.op == IrOp.F32Mul || ins.op == IrOp.F32Div
             || ins.op == IrOp.F32Cmp || ins.op == IrOp.F64Add || ins.op == IrOp.F64Sub || ins.op == IrOp.F64Mul
             || ins.op == IrOp.F64Div || ins.op == IrOp.F64AddConst || ins.op == IrOp.F64SubConst
@@ -344,7 +375,7 @@ fn jit_try_plan_inner_loop(ir: const IrInstr[:], lbits: const u64[:], head_pc: i
         {
             uses_consts = true;
         }
-        if !loop_classify_instr(ins, kind[..], freq[..], written[..], used, cpu_feats) {
+        if !loop_classify_instr(ins, kind[..], freq[..], written[..], used, cpu_feats) || used.len >= 128 {
             return plan;
         }
     }
@@ -371,10 +402,9 @@ fn jit_try_plan_inner_loop(ir: const IrInstr[:], lbits: const u64[:], head_pc: i
 
     // Reserve slot 5 (`R11`) for immutable `CTX_CONSTS` when the loop uses `const64` and has a free GPR.
     let pin_consts = uses_consts && !has_mix && total_g < RC_GPR_COUNT;
-    let avail_g:    i64 = if pin_consts { RC_GPR_COUNT - 1 } else { RC_GPR_COUNT };
-    let g_fallback: i64 = if has_3gpr { 3 } else { 5 };
-    let g_cap:      i64 = min(avail_g, if !has_mix && total_g <= avail_g { total_g } else { g_fallback });
-    let x_cap:      i64 = min(RC_XMM_COUNT, if !has_mix && total_x <= RC_XMM_COUNT { total_x } else { 6 });
+    let avail_g: i64 = if pin_consts { RC_GPR_COUNT - 1 } else { RC_GPR_COUNT };
+    let g_cap:   i64 = min(avail_g, total_g);
+    let x_cap:   i64 = min(RC_XMM_COUNT, total_x);
 
     // Boost loop-tail control variables so induction/counter/limit regs are always prioritized for pinning.
     let tail_ins = ir[tail_pc];
@@ -412,23 +442,19 @@ fn jit_try_plan_inner_loop(ir: const IrInstr[:], lbits: const u64[:], head_pc: i
         plan.g_dirty[idx] = written[best_v];
         plan.g_cnt = idx + 1;
     }
-    // If we pinned 5 GPRs in a loop with >5 GPRs (or MIXED vars), verify every op touches <=1 distinct
-    // unpinned GPR (including its destination `r0`!); otherwise cap to 4 so `rc_pick_slot` never evicts pinned.
-    if plan.g_cnt == 5 && (total_g > 5 || has_mix) {
-        var need_2_unpinned = false;
+    // Guarantee free unpinned GPR slots >= max distinct unpinned GPRs per instruction so `rc_pick_slot`
+    // can never evict a pinned loop register across back-edges.
+    while plan.g_cnt > 0 && (total_g > plan.g_cnt || has_mix) {
+        var max_u: i64 = 0;
         for &ins in ir[head_pc..tail_pc + 1] {
-            var u0: u8 = 0xFF;
-            if (kind[ins.r0] == LOOP_KIND_GPR || kind[ins.r0] == LOOP_KIND_MIXED) && !picked[ins.r0] { u0 = ins.r0; }
-            if (kind[ins.r1] == LOOP_KIND_GPR || kind[ins.r1] == LOOP_KIND_MIXED) && !picked[ins.r1] {
-                if u0 != 0xFF && u0 != ins.r1 { need_2_unpinned = true; break; }
-                u0 = ins.r1;
-            }
-            if (kind[ins.r2] == LOOP_KIND_GPR || kind[ins.r2] == LOOP_KIND_MIXED) && !picked[ins.r2] {
-                if u0 != 0xFF && u0 != ins.r2 { need_2_unpinned = true; break; }
-            }
+            let u = jit_count_unpinned_in_op(ins, kind[..], picked[..], false);
+            if u > max_u { max_u = u; }
         }
-        if need_2_unpinned {
-            plan.g_cnt = 4;
+        if avail_g - plan.g_cnt >= max_u { break; }
+        let gi = plan.g_cnt - 1;
+        plan.g_cnt = gi;
+        if gi >= 0 && gi < plan.g_vreg.len {
+            picked[plan.g_vreg[gi]] = false;
         }
     }
     while plan.x_cnt < x_cap {
@@ -447,6 +473,20 @@ fn jit_try_plan_inner_loop(ir: const IrInstr[:], lbits: const u64[:], head_pc: i
         plan.x_dirty[idx] = written[best_v];
         plan.x_is_f64[idx] = kind[best_v] == LOOP_KIND_F64;
         plan.x_cnt = idx + 1;
+    }
+    // Same exact unpinned capacity proof for XMM slots (handles 3-op FP and 4-op F64MulAdd/F64SubAdd).
+    while plan.x_cnt > 0 && (total_x > plan.x_cnt || has_mix) {
+        var max_u: i64 = 0;
+        for &ins in ir[head_pc..tail_pc + 1] {
+            let u = jit_count_unpinned_in_op(ins, kind[..], picked[..], true);
+            if u > max_u { max_u = u; }
+        }
+        if RC_XMM_COUNT - plan.x_cnt >= max_u { break; }
+        let xi = plan.x_cnt - 1;
+        plan.x_cnt = xi;
+        if xi >= 0 && xi < plan.x_vreg.len {
+            picked[plan.x_vreg[xi]] = false;
+        }
     }
 
     guard plan.g_cnt > 0 || plan.x_cnt > 0 else { return plan; }
@@ -574,17 +614,21 @@ fn jit_try_plan_mem_hoist(ir: const IrInstr[:], plan: JitLoopPlan&, cpu_feats: i
         {
             return;
         }
-        if !loop_classify_instr(ins, body_kind[..], body_freq[..], body_wr[..], body_used, cpu_feats) {
+        if !loop_classify_instr(ins, body_kind[..], body_freq[..], body_wr[..], body_used, cpu_feats)
+            || body_used.len >= 128
+        {
             return;
         }
         if hk == HOIST_DEC_PTR && ins.op == IrOp.I32AddImm && ins.r0 == h_idx && ins.r1 == h_idx
             && ins.imm == h_step
         {
+            guard !ptr_bumped else { return; }
             ptr_bumped = true;
             ptr_wr_cnt += 1;
+            body_wr[h_idx] = false;
             continue;
         }
-        if hk == HOIST_DEC_PTR && body_wr[h_idx] && !ptr_bumped {
+        if hk == HOIST_DEC_PTR && body_wr[h_idx] {
             return;
         }
         let w = jit_mem_op_width(ins.op) as! i64;
@@ -653,10 +697,8 @@ fn jit_emit_hoist_guard(c: u8[>..]&, rc: const RegCache&, plan: const JitLoopPla
         fixups.push(x64_jcc_rel32(c, CC_S) as! u32);
         x64_alu_rr(c, false, 0x39, pi, pl);
         fixups.push(x64_jcc_rel32(c, CC_G) as! u32);
-        if plan.hoist_le {
-            x64_alu_ri(c, false, 7, pl, 0x7FFFFFFE);
-            fixups.push(x64_jcc_rel32(c, CC_G) as! u32);
-        }
+        x64_alu_ri(c, false, 7, pl, 0x7FFFFFFE);
+        fixups.push(x64_jcc_rel32(c, CC_G) as! u32);
         x64_mov_rr(c, false, RAX, pl);
         x64_alu_ri(c, true, 0, RAX, max_end_i32);
         x64_alu_rr(c, true, 0x39, RAX, R14);
@@ -700,10 +742,8 @@ fn jit_emit_hoist_guard(c: u8[>..]&, rc: const RegCache&, plan: const JitLoopPla
     } else if plan.hoist_kind == HOIST_INC_U {
         x64_alu_rr(c, false, 0x39, pi, pl);
         fixups.push(x64_jcc_rel32(c, CC_A) as! u32);
-        if plan.hoist_le {
-            x64_alu_ri(c, false, 7, pl, -1);
-            fixups.push(x64_jcc_rel32(c, CC_E) as! u32);
-        }
+        x64_alu_ri(c, false, 7, pl, -1);
+        fixups.push(x64_jcc_rel32(c, CC_E) as! u32);
         x64_mov_rr(c, false, RAX, pl);
         x64_alu_ri(c, true, 0, RAX, max_end_i32);
         x64_alu_rr(c, true, 0x39, RAX, R14);
@@ -847,7 +887,7 @@ fn jit_emit_loop_bail_stubs(b: JitBuilder&, pc_offsets: u32[>..]&) {
             jit_emit_fuel_jump(b, lb.cost, lb.resume_pc, lb.target_pc);
             continue;
         }
-        jit_emit_exit_now(b, lb.resume_pc, JIT_TRAP_FUEL, RUN_TRAP, true);
+        jit_emit_exit_now(b, lb.resume_pc, JIT_TRAP_FUEL, RUN_TRAP, lb.cost);
 
         // For `BrIf*` back-edges where `resume_pc == B` (and `B > L`), emit clean resume trampoline
         if lb.need_res && rpc >= 0 && rpc < pc_offsets.len {

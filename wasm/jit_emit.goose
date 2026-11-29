@@ -74,12 +74,12 @@ struct JitPcFixup {
 }
 
 struct JitBailFixup {
-    disp_off:   u32  = 0,
-    resume_pc:  u32  = 0,
-    resume_off: u32  = 0, // non-zero only for JIT_BAIL_CSP_CHECK return offset
-    trap:       u32  = 0,
-    status:     u8   = RUN_TRAP,
-    zero_fuel:  bool = false,
+    disp_off:     u32 = 0,
+    resume_pc:    u32 = 0,
+    resume_off:   u32 = 0, // non-zero only for JIT_BAIL_CSP_CHECK return offset
+    trap:         u32 = 0,
+    status:       u8  = RUN_TRAP,
+    restore_fuel: u8  = 0,
 }
 
 // Out-of-line fuel bailout or mid-loop exit stub for a promoted inner loop.
@@ -124,19 +124,26 @@ inline fn jit_add_pc_fixup(b: JitBuilder&, disp_off: i64, target_pc: u32) {
     b.pc_fixups.push(JitPcFixup { disp_off: disp_off as! u32, target_pc: target_pc });
 }
 
-inline fn jit_add_bail(b: JitBuilder&, disp_off: i64, resume_pc: u32, trap: u32, status: u8, zero_fuel: bool = false) {
+inline fn jit_add_bail(
+    b:            JitBuilder&,
+    disp_off:     i64,
+    resume_pc:    u32,
+    trap:         u32,
+    status:       u8,
+    restore_fuel: u8 = 0,
+) {
     b.bail_fixups.push(JitBailFixup {
-        disp_off:  disp_off as! u32,
-        resume_pc: resume_pc,
-        trap:      trap,
-        status:    status,
-        zero_fuel: zero_fuel,
+        disp_off:     disp_off as! u32,
+        resume_pc:    resume_pc,
+        trap:         trap,
+        status:       status,
+        restore_fuel: restore_fuel,
         ..
     });
 }
 
-inline fn jit_emit_exit_now(b: JitBuilder&, pc: u32, trap: u32, status: u8, zero_fuel: bool = false) {
-    if zero_fuel { x64_mov_ri32(b.code, R15, 0); }
+inline fn jit_emit_exit_now(b: JitBuilder&, pc: u32, trap: u32, status: u8, restore_fuel: u8 = 0) {
+    if restore_fuel > 0 { x64_alu_ri(b.code, true, 0, R15, restore_fuel); }
     x64_mov_ri32(b.code, RAX, pc);
     x64_mov_ri32(b.code, RCX, trap);
     x64_mov_ri32(b.code, RDX, status);
@@ -149,7 +156,7 @@ inline fn jit_emit_fuel_check(b: JitBuilder&, cost: u8, resume_pc: u32) {
     let c: i32 = cost;
     x64_alu_ri(b.code, true, 5, R15, c);
     let d = x64_jcc_rel32(b.code, CC_B);
-    jit_add_bail(b, d, resume_pc, JIT_TRAP_FUEL, RUN_TRAP, true);
+    jit_add_bail(b, d, resume_pc, JIT_TRAP_FUEL, RUN_TRAP, cost);
 }
 
 inline fn jit_emit_fuel_jump(b: JitBuilder&, cost: u8, resume_pc: u32, target_pc: u32) {
@@ -568,12 +575,12 @@ fn jit_emit_call_internal(
     let csp_slow = x64_jcc_rel32(c, CC_AE);
     let csp_ok_off = c.len;
     b.bail_fixups.push(JitBailFixup {
-        disp_off:   csp_slow as! u32,
-        resume_pc:  cur_pc + 1,
-        resume_off: csp_ok_off as! u32,
-        trap:       JIT_TRAP_CALL_STK,
-        status:     JIT_BAIL_CSP_CHECK,
-        zero_fuel:  false,
+        disp_off:     csp_slow as! u32,
+        resume_pc:    cur_pc + 1,
+        resume_off:   csp_ok_off as! u32,
+        trap:         JIT_TRAP_CALL_STK,
+        status:       JIT_BAIL_CSP_CHECK,
+        restore_fuel: 0,
     });
 
     // new_fregs = r12 + ins.r0 * 8; check <= regs_limit

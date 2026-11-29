@@ -211,8 +211,12 @@ uint8_t gosling_jit_run(
     int32_t *out_trap
 ) {
 #if defined(__x86_64__) || defined(_M_AMD64)
-    if (code_base == 0 || !regs.data || regs.len < 256 || !pc_table.data) {
-        *out_trap = 1;
+    if (code_base == 0 || !regs.data || regs.len < 256 || !pc_table.data
+        || !pc || !fp || !csp || !fuel || !out_trap
+        || *pc < 0 || *pc >= pc_table.len
+        || *fp < 0 || *fp > regs.len - 256
+        || *csp < 0 || *csp > frames.len) {
+        if (out_trap) *out_trap = 1;
         return 1;
     }
     GoslingJitCtx ctx;

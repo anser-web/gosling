@@ -19,27 +19,28 @@ const RC_NO_PROTECT: u8  = 0xFF;
 // Fixed-size register cache (zero data stacks; lives on host stack).
 // Invariant: any virtual register `vreg` resides in at most ONE cache (GPR or XMM, never both).
 struct RegCache {
-    g_vreg:          u8[6]   = [0, 0, 0, 0, 0, 0],
-    g_age:           u32[6]  = [0, 0, 0, 0, 0, 0],
-    x_vreg:          u8[8]   = [0, 0, 0, 0, 0, 0, 0, 0],
-    x_age:           u32[8]  = [0, 0, 0, 0, 0, 0, 0, 0],
-    g_slot:          u8[256] = default<u8[256]>(),
-    x_slot:          u8[256] = default<u8[256]>(),
-    g_valid:         u8      = 0,
-    g_dirty:         u8      = 0,
-    g_pinned:        u8      = 0,
-    x_valid:         u8      = 0,
-    x_dirty:         u8      = 0,
-    x_pinned:        u8      = 0,
-    x_is_f64:        u8      = 0,
-    consts_gpr:      u8      = RC_NO_PROTECT,
-    mchk_hoist_vreg: u8      = RC_NO_PROTECT,
-    mchk_valid:      bool    = false,
-    mchk_wrap32:     bool    = false,
-    mchk_vreg:       u8      = 0,
-    mchk_width:      u8      = 0,
-    mchk_off:        u32     = 0,
-    clock:           u32     = 0,
+    g_vreg:            u8[6]   = [0, 0, 0, 0, 0, 0],
+    g_age:             u32[6]  = [0, 0, 0, 0, 0, 0],
+    x_vreg:            u8[8]   = [0, 0, 0, 0, 0, 0, 0, 0],
+    x_age:             u32[8]  = [0, 0, 0, 0, 0, 0, 0, 0],
+    g_slot:            u8[256] = default<u8[256]>(),
+    x_slot:            u8[256] = default<u8[256]>(),
+    g_valid:           u8      = 0,
+    g_dirty:           u8      = 0,
+    g_pinned:          u8      = 0,
+    x_valid:           u8      = 0,
+    x_dirty:           u8      = 0,
+    x_pinned:          u8      = 0,
+    x_is_f64:          u8      = 0,
+    consts_gpr:        u8      = RC_NO_PROTECT,
+    mchk_hoist_active: bool    = false,
+    mchk_hoist_vreg:   u8      = 0,
+    mchk_valid:        bool    = false,
+    mchk_wrap32:       bool    = false,
+    mchk_vreg:         u8      = 0,
+    mchk_width:        u8      = 0,
+    mchk_off:          u32     = 0,
+    clock:             u32     = 0,
 }
 
 inline fn rc_reg_off(vreg: u8) -> i32 {
@@ -425,7 +426,8 @@ inline fn rc_flush_unpinned_dirty_keep(c: u8[>..]&, rc: const RegCache&) {
 // Clears all cache metadata without emitting memory stores (used on dead-frame function returns).
 fn rc_clear_no_flush(rc: RegCache&) {
     rc.consts_gpr = RC_NO_PROTECT;
-    rc.mchk_hoist_vreg = RC_NO_PROTECT;
+    rc.mchk_hoist_active = false;
+    rc.mchk_hoist_vreg = 0;
     rc.mchk_valid = false;
     if (rc.g_valid | rc.x_valid) == 0 { return; }
     var gv = rc.g_valid;
@@ -451,7 +453,8 @@ fn rc_clear_no_flush(rc: RegCache&) {
 // Emits stores for all dirty cached registers and invalidates the entire cache (unpinning all).
 fn rc_flush_all_and_clear(c: u8[>..]&, rc: RegCache&) {
     rc.consts_gpr = RC_NO_PROTECT;
-    rc.mchk_hoist_vreg = RC_NO_PROTECT;
+    rc.mchk_hoist_active = false;
+    rc.mchk_hoist_vreg = 0;
     rc.mchk_valid = false;
     if (rc.g_valid | rc.x_valid) == 0 { return; }
     rc_flush_dirty_keep(c, rc);

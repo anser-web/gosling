@@ -227,7 +227,7 @@ fn jit_emit_mem_addr_check(b: JitBuilder&, rc: RegCache&, cur_pc: u32, r_base: u
         x64_mov_ri32(c, RDX, off);
         x64_alu_rr(c, true, 0x01, RAX, RDX);
     }
-    if rc.mchk_hoist_vreg == r_base {
+    if rc.mchk_hoist_active && rc.mchk_hoist_vreg == r_base {
         return;
     }
     let w8 = width as! u8;
@@ -256,7 +256,7 @@ fn jit_emit_mem_op(b: JitBuilder&, rc: RegCache&, cur_pc: u32, ins: IrInstr) -> 
     let c .= b.code;
     match ins.op {
         I32Load, F32Load, I64Load32U => {
-            if rc.mchk_hoist_vreg == ins.r1 && ins.imm == 0 {
+            if rc.mchk_hoist_active && rc.mchk_hoist_vreg == ins.r1 && ins.imm == 0 {
                 let rb = rc_get_gpr(c, rc, ins.r1);
                 let rd = rc_alloc_gpr_dst(c, rc, ins.r0, rb);
                 x64_load_sib(c, false, rd, R13, rb, 0);
@@ -287,7 +287,7 @@ fn jit_emit_mem_op(b: JitBuilder&, rc: RegCache&, cur_pc: u32, ins: IrInstr) -> 
             x64_load8u_sib(c, rd, R13, RAX);
         },
         I32Load8UAdd => {
-            if rc.mchk_hoist_vreg == ins.r1 && ins.imm <= 0x7FFFFFFF {
+            if rc.mchk_hoist_active && rc.mchk_hoist_vreg == ins.r1 && ins.imm <= 0x7FFFFFFF {
                 let rb = rc_get_gpr(c, rc, ins.r1);
                 let rd = rc_alloc_gpr_dst(c, rc, ins.r0, rb);
                 if ins.imm == 0 {
@@ -317,7 +317,7 @@ fn jit_emit_mem_op(b: JitBuilder&, rc: RegCache&, cur_pc: u32, ins: IrInstr) -> 
             x64_load32s_sib(c, rd, R13, RAX);
         },
         I32Store, I64Store32 => {
-            if rc.mchk_hoist_vreg == ins.r1 && ins.imm == 0 {
+            if rc.mchk_hoist_active && rc.mchk_hoist_vreg == ins.r1 && ins.imm == 0 {
                 let rb = rc_get_gpr(c, rc, ins.r1);
                 let rv = rc_get_gpr(c, rc, ins.r2, rb);
                 x64_store_sib(c, false, R13, rb, 0, rv);
@@ -343,7 +343,7 @@ fn jit_emit_mem_op(b: JitBuilder&, rc: RegCache&, cur_pc: u32, ins: IrInstr) -> 
             x64_store8_sib(c, R13, RAX, rv);
         },
         I32Store8Imm, I32Store8ImmAdd => {
-            if rc.mchk_hoist_vreg == ins.r1 && ins.imm <= 0x7FFFFFFF {
+            if rc.mchk_hoist_active && rc.mchk_hoist_vreg == ins.r1 && ins.imm <= 0x7FFFFFFF {
                 let rb = rc_get_gpr(c, rc, ins.r1);
                 if ins.imm == 0 {
                     x64_store8_imm_sib(c, R13, rb, ins.r0);
