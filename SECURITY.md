@@ -9,7 +9,7 @@ and the latest tagged release in `version.txt`.
 
 Do not open public GitHub issues or pull requests for suspected vulnerabilities.
 Report security bugs through [GitHub Private Vulnerability
-Reporting](https://github.com/Lemon4ksan/gosling/security/advisories/new).
+Reporting](https://github.com/anser-web/gosling/security/advisories/new).
 
 Include these details in your report:
 
