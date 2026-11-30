@@ -1,12 +1,10 @@
 # gosling
 
-[![Goose
-Language](https://img.shields.io/badge/lang-goose-blue.svg?style=flat-square)](https://github.com/aardappel/goose)
+[![Goose](https://img.shields.io/badge/lang-goose-blue.svg?style=flat-square)](https://github.com/aardappel/goose)
 [![License](https://img.shields.io/badge/license-Apache%202.0-lightgrey.svg?style=flat-square)](LICENSE)
 [![CI](https://img.shields.io/github/actions/workflow/status/anser-web/gosling/ci.yml?branch=main&style=flat-square)](https://github.com/anser-web/gosling/actions/workflows/ci.yml)
 [![Standards](https://img.shields.io/badge/spec-W3C%20Wasm%201.0%20%7C%202.0%20%7C%203.0%20(zero--GC)-brightgreen.svg?style=flat-square)](#conformance-and-platform-support)
-[![Stack:
-anser-web](https://img.shields.io/badge/org-anser--web-1f2328.svg?style=flat-square)](https://github.com/anser-web)
+[![anser-web](https://img.shields.io/badge/org-anser--web-1f2328.svg?style=flat-square)](https://github.com/anser-web)
 
 Sandboxed WebAssembly (Wasm) runtime, multi-module linker, x86-64 baseline JIT,
 and Sans-IO WASI Preview 1 host written in Goose.
