@@ -3,7 +3,10 @@
 [![Goose
 Language](https://img.shields.io/badge/lang-goose-blue.svg?style=flat-square)](https://github.com/aardappel/goose)
 [![License](https://img.shields.io/badge/license-Apache%202.0-lightgrey.svg?style=flat-square)](LICENSE)
+[![CI](https://img.shields.io/github/actions/workflow/status/anser-web/gosling/ci.yml?branch=main&style=flat-square)](https://github.com/anser-web/gosling/actions/workflows/ci.yml)
 [![Standards](https://img.shields.io/badge/spec-W3C%20Wasm%201.0%20%7C%202.0%20%7C%203.0%20(zero--GC)-brightgreen.svg?style=flat-square)](#conformance-and-platform-support)
+[![Stack:
+anser-web](https://img.shields.io/badge/org-anser--web-1f2328.svg?style=flat-square)](https://github.com/anser-web)
 
 Sandboxed WebAssembly (Wasm) runtime, multi-module linker, x86-64 baseline JIT,
 and Sans-IO WASI Preview 1 host written in Goose.
@@ -21,7 +24,8 @@ signal handlers (`SIGSEGV`/`longjmp`), or RWX pages. Modules, linkers, and
 instances live in caller-owned Goose `root struct` data-stack arenas bounded by
 explicit `SandboxLimits`.
 
-See [docs/api.md](docs/api.md) for the public embedder API reference,
+See [ROADMAP.md](ROADMAP.md) for upcoming runtime and JIT milestones,
+[docs/api.md](docs/api.md) for the public embedder API reference,
 [ARCHITECTURE.md](ARCHITECTURE.md) for the internal pipeline and JIT design, and
 [SECURITY.md](SECURITY.md) for the security boundary and baseline JIT threat
 model.
@@ -31,8 +35,8 @@ model.
 - **302/302 official W3C WebAssembly binary suites passed (`81,673/81,673`
   assertions, `0 failed`, `parity_diffs=0` across interpreter and x86-64 JIT)**:
   - **W3C WebAssembly 1.0 & 2.0 Core Specification**: **217/217 binary suites
-    passed, 71,717/71,717 assertions passed, 0 failed, `parity_diffs=0`** (the
-    4 skipped suites out of 221 are pure WAT text-lexer tests: `v1`/`v2`
+    passed, 71,717/71,717 assertions passed, 0 failed, `parity_diffs=0`** (the 4
+    skipped suites out of 221 are pure WAT text-lexer tests: `v1`/`v2`
     `comments` and `token`). Covers all 58 `simd_*.wast` suites (all 236
     Fixed-Width 128-bit SIMD opcodes) and all 15 multi-module linking and
     named-module suites.
@@ -68,8 +72,8 @@ model.
     both verified on the official W3C spec suites (`parity_diffs=0`) and all 19
     native JIT, Linker, WASI, security, and Wasm 3.0 test suites. GitHub Actions
     CI (`.github/workflows/ci.yml`) builds and runs the full `goose-linux-x64`
-    format, 0-kept-library-BCE, `goose-lit check .`, and SysV JIT test matrix
-    on `ubuntu-latest` using released `aardappel/goose v2026.4` and
+    format, 0-kept-library-BCE, `goose-lit check .`, and SysV JIT test matrix on
+    `ubuntu-latest` using released `aardappel/goose v2026.4` and
     `Lemon4ksan/goose-lit v0.1.0`, alongside Windows/Linux C11 shim checks.
   - **ARM64 and other architectures**: `gosling_jit_is_supported()` returns `0`
     and execution falls back transparently to the register-IR interpreter.
@@ -163,8 +167,8 @@ library files):
 \* `wazero-jit` reports `0.0 us` on `sieve` because Go's Windows timer tick is
 coarser than the run duration.
 
-\*\* `bun-jsc-jit` uses JavaScriptCore's multi-tier Wasm compiler (LLInt ->
-BBQ -> OMG); short microbenchmarks include tier-up warmup overhead, whereas an
+\*\* `bun-jsc-jit` uses JavaScriptCore's multi-tier Wasm compiler (LLInt -> BBQ
+-> OMG); short microbenchmarks include tier-up warmup overhead, whereas an
 optimizing tier (OMG/Cranelift/LLVM) wins on longer-running hot loops compared
 to a single-pass baseline JIT like `gosling-jit` or `wazero-jit`.
 
