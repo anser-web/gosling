@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Register-cached x86-64 + SSE2 code generation for scalar integer, floating-point,
 // conversion, and linear memory IR ops.

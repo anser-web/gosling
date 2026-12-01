@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Coverage-guided SanCov / libFuzzer harness for gosling.
 // Run via: goose-lit fuzz tests/fuzz/gosling_fuzz.goose --runs 20000 --check-complexity

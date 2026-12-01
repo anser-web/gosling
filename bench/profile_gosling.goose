@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Stage profiler and testing.B microbenchmark suite for gosling.
 // Run via: goose-lit profile bench/profile_gosling.goose [--benchtime 50] [--save base.tsv] [--compare base.tsv]

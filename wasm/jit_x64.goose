@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Compact x86-64 SSE2 machine-code assembler for the gosling baseline JIT.
 // Emits pure baseline x86-64 (no AVX/BMI assumptions) into a flat `u8[>..]` buffer.

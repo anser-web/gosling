@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Saturating arithmetic, checked arithmetic, 128-bit multiplication, and Euclidean division.
 namespace gosling;

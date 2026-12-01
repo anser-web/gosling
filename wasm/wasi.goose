@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // WASI Preview 1 (wasi_snapshot_preview1) sandboxed host implementation.
 // Enforces fail-closed fd validation, overflow-free u64 bounds, OS CSPRNG, and real args/env serialization.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // WebAssembly Register-Machine IR hot interpreter loop.
 // Implements W3C WebAssembly 1.0/2.0 with block fuel metering, unboxed u64 register frames,

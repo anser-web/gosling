@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 //
 // Workload B: IEEE 802.3 CRC32 (256-entry lookup table in active data segment)
 // plus LZ77/RLE sliding-window compressor and decompressor.

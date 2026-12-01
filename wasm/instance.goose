@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // WebAssembly instance lifecycle, single-pass segment initialization, fuel control, and export calls.
 // Strictly adheres to W3C WebAssembly Core Specification Section 4.5.

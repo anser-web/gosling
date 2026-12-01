@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // x86-64 ABI prologue/epilogue, native RSB call/return fast path with combined `fast_csp_limit`,
 // and shared runtime stubs for gosling's strict W^X JIT (`wasm/jit.goose`).

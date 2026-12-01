@@ -15,17 +15,16 @@ plus all Wasm 3.0 zero-GC proposals (85/85 official W3C zero-GC binary suites,
 Constant Expressions, Relaxed SIMD (all 20 opcodes), Memory64 & Table64,
 Exception Handling (`try_table`/`throw`/`throw_ref`/`exnref`/Section 13 `Tag`),
 and Typed Function References (`call_ref`/`return_call_ref`/`ref.as_non_null`/
-`br_on_null`/`br_on_non_null`, strict `(ref [null] $t)` subtyping, lexical
-local definite assignment, and `0x4E` `rec` groups). WasmGC
+`br_on_null`/`br_on_non_null`, strict `(ref [null] $t)` subtyping, lexical local
+definite assignment, and `0x4E` `rec` groups). WasmGC
 (`struct`/`array`/`i31`/`anyref`/`nullref` managed heap types) is an explicit
 non-goal for a zero-GC, data-stack-allocated runtime.
 
 ## Memory and execution model
 
 `gosling` separates immutable compiled module blueprints and immutable RX JIT
-buffers from mutable sandbox state using `root struct` owners (zero dynamic
-heap allocation, zero GC, zero global signal handlers or `SIGSEGV`/`longjmp`
-traps):
+buffers from mutable sandbox state using `root struct` owners (zero dynamic heap
+allocation, zero GC, zero global signal handlers or `SIGSEGV`/`longjmp` traps):
 
 - `Module` (`wasm/module.goose`) stores the raw binary, type signatures,
   function descriptors, local declarations, exception tags (`TagItem[>..]`),
@@ -79,17 +78,16 @@ Raw WebAssembly bytes pass through two ingress gates before execution:
    `wasm/compile_ops.goose`, `wasm/compile_simd.goose`) runs a single-pass W3C
    Section 3 type-checking validator and register-machine IR compiler over every
    function body:
-   - Enforces concrete `ValType` matching across all numeric, multi-memory
-     (bit 6 `0x40` memarg + LEB128 `memidx`), Memory64 (`i64` offsets, loads,
-     stores, `memory.size`/`grow`/`fill`/`copy`/`init`), structured control,
-     exception handling (`try_table`, `throw`, `throw_ref`, `exnref`), tail
-     calls (`return_call`, `return_call_indirect`, `return_call_ref`), typed
-     function references (`call_ref`, `ref.as_non_null`, `br_on_null`,
-     `br_on_non_null`), `0xFC` bulk memory/table and wide arithmetic
-     (`i64.add128`, `sub128`, `mul_wide_s/u`), and `0xFD` SIMD (all 236 Wasm
-     2.0 Fixed-Width SIMD opcodes plus all 20 Wasm 3.0 Relaxed SIMD opcodes),
-     including polymorphic unreachable stacks and exact frame heights at `else`
-     and `end`.
+   - Enforces concrete `ValType` matching across all numeric, multi-memory (bit
+     6 `0x40` memarg + LEB128 `memidx`), Memory64 (`i64` offsets, loads, stores,
+     `memory.size`/`grow`/`fill`/`copy`/`init`), structured control, exception
+     handling (`try_table`, `throw`, `throw_ref`, `exnref`), tail calls
+     (`return_call`, `return_call_indirect`, `return_call_ref`), typed function
+     references (`call_ref`, `ref.as_non_null`, `br_on_null`, `br_on_non_null`),
+     `0xFC` bulk memory/table and wide arithmetic (`i64.add128`, `sub128`,
+     `mul_wide_s/u`), and `0xFD` SIMD (all 236 Wasm 2.0 Fixed-Width SIMD opcodes
+     plus all 20 Wasm 3.0 Relaxed SIMD opcodes), including polymorphic
+     unreachable stacks and exact frame heights at `else` and `end`.
    - Emits zero-cost static `ExnHandler` intervals (`[start_pc, end_pc)`,
      `target_pc`, `tag_idx`, `dst_slot`, `kind`, nesting `depth`) for
      `try_table` so non-throwing paths execute zero extra instructions.
@@ -119,18 +117,17 @@ fall back transparently to the register-IR interpreter.
   (`wasm/jit_emit.goose`, `wasm/jit_branch.goose`): internal Wasm calls execute
   native `call rel32` / `ret` with a single-compare combined call-stack and
   native-depth guard (`min(frames_len, base_csp + 512)`). The prologue pushes a
-  `&slow_ret1` sentinel return address (`rsp % 16 == 0` on both Win64 and
-  SysV), making `Ret1` and `RetI32Add` branch-free. Conditional branches
-  targeting `Ret1`/`RetI32Add` emit inline tail-duplicated returns directly
-  from cached registers (avoiding dirty-register flushes and store-to-load
-  forwarding stalls while preserving bit-exact `OutOfFuel` semantics). Deeper
-  recursion or any `RUN_COLD`/`OutOfFuel` exit (including `Throw`/`ThrowRef`)
-  lazily materializes native frames into `Instance.fast_frames` via
-  `flush_native_stub`.
-- **Exception handler leader marking** (`wasm/jit.goose`): `jit_build_leader_bits`
-  marks every `ExnHandler.target_pc` as a basic-block leader so register caches
-  flush cleanly and catch resume targets can be entered directly after
-  cross-frame unwinding.
+  `&slow_ret1` sentinel return address (`rsp % 16 == 0` on both Win64 and SysV),
+  making `Ret1` and `RetI32Add` branch-free. Conditional branches targeting
+  `Ret1`/`RetI32Add` emit inline tail-duplicated returns directly from cached
+  registers (avoiding dirty-register flushes and store-to-load forwarding stalls
+  while preserving bit-exact `OutOfFuel` semantics). Deeper recursion or any
+  `RUN_COLD`/`OutOfFuel` exit (including `Throw`/`ThrowRef`) lazily materializes
+  native frames into `Instance.fast_frames` via `flush_native_stub`.
+- **Exception handler leader marking** (`wasm/jit.goose`):
+  `jit_build_leader_bits` marks every `ExnHandler.target_pc` as a basic-block
+  leader so register caches flush cleanly and catch resume targets can be
+  entered directly after cross-frame unwinding.
 - **Basic-block GPR/XMM register cache** (`wasm/jit_regcache.goose`): O(1)
   bitmask LRU cache across 6 GPRs (`rsi`, `rdi`, `r8..r11`) and 8 XMMs
   (`xmm2..xmm9`, with Win64 `xmm6..xmm9` saved and restored in the prologue and
@@ -147,9 +144,8 @@ fall back transparently to the register-IR interpreter.
   (`wasm/jit_loop.goose`, `wasm/jit_x64.goose`): O(N) loop detector that pins
   hot loop-resident GPR and XMM registers in a preheader, aligns promoted loop
   headers (`hot_off`) to 32-byte boundaries with canonical Intel SDM multi-byte
-  NOPs, hoists monotonic linear-memory bounds checks out of counted loops,
-  emits out-of-line loop exit stubs, and branches directly to `hot_off` on
-  back-edges.
+  NOPs, hoists monotonic linear-memory bounds checks out of counted loops, emits
+  out-of-line loop exit stubs, and branches directly to `hot_off` on back-edges.
 - **Full Sans-IO parity**: `jit_step` shares `step_exec` (`wasm/exec.goose`)
   with the interpreter, yielding identical `HostCall`, `OutOfFuel`,
   `MemoryGrow`, `Trap`, and `Done` events with bit-exact result and fuel parity.
@@ -224,8 +220,8 @@ Execution is decoupled from WASI, OS filesystems, and host policies via
 - `wasm/module.goose`: `root struct Module`, item descriptors (`TagItem`,
   `ExnHandler`), extended constant expression evaluator, and zero-copy export
   lookup (`export_name_slice`).
-- `wasm/decode.goose`: Wasm 1.0/2.0/3.0 binary section decoders (sections 1 to
-  13) and `decode_module`.
+- `wasm/decode.goose`: Wasm 1.0/2.0/3.0 binary section decoders (sections 1
+  to 13) and `decode_module`.
 - `wasm/ir_builder.goose`: `CompState`, native resizable operand/control stacks
   (`VSlot[..256]`, `CompCtrl[>..<]`), polymorphic unreachable validation,
   Memory64 memarg decoding, and O(1) intrusive jump and catch fixups.
@@ -246,8 +242,8 @@ Execution is decoupled from WASI, OS filesystems, and host policies via
 - `wasm/state.goose`: `Instance`, `ExecState`, `StepEvent`, `ExternRefTable`,
   `ExnObject`, multi-memory (`inst_memory_*`, 16 memories) and multi-table
   (`inst_table_*`, 256 tables) dispatch, and signed truncation/div helpers.
-- `wasm/simd_exec.goose`: 128-bit `v128` execution kernels covering all 236
-  Wasm 2.0 Fixed-Width SIMD opcodes and all 20 Wasm 3.0 Relaxed SIMD opcodes.
+- `wasm/simd_exec.goose`: 128-bit `v128` execution kernels covering all 236 Wasm
+  2.0 Fixed-Width SIMD opcodes and all 20 Wasm 3.0 Relaxed SIMD opcodes.
 - `wasm/interp_cold.goose`: WASI Preview 1 register dispatch, tail-call frame
   reuse, multi-memory and Memory64 cold ops, float unary/min/max, conversions,
   bulk ops, and 128-bit wide arithmetic.
@@ -268,8 +264,8 @@ Execution is decoupled from WASI, OS filesystems, and host policies via
 - `wasm/host.goose`: `HostRouter`, `HostBindingTable`, and `checkfree` host
   argument, result, and guest memory helpers.
 - `wasm/snapshot.goose`: `InstanceSnapshot`, `snapshot_instance`,
-  `restore_instance`, and `fork_instance` across all memories, tables,
-  exception objects, globals, WASI, and VFS state.
+  `restore_instance`, and `fork_instance` across all memories, tables, exception
+  objects, globals, WASI, and VFS state.
 - `wasm/wasi.goose` & `wasm/vfs.goose`: sandboxed WASI Preview 1 host calls
   (stdio, clocks, OS CSPRNG, args, env, `proc_exit`) plus Sans-IO in-memory
   virtual filesystem (`WasiVfs`).
@@ -290,8 +286,8 @@ Execution is decoupled from WASI, OS filesystems, and host policies via
 - `tools/run_spec_tests.py` + `tests/spec_runner.goose`: official W3C
   WebAssembly 1.0, 2.0, and 3.0 (zero-GC) JSON+Wasm conformance harness running
   all 302 binary suites (217 Wasm 1.0+2.0 + 85 Wasm 3.0 zero-GC, including all
-  58 SIMD suites and all 15 multi-module linking suites) in both Interpreter
-  and JIT with bit-exact parity checking.
+  58 SIMD suites and all 15 multi-module linking suites) in both Interpreter and
+  JIT with bit-exact parity checking.
 - `tools/build_workloads.py`: reproducible C (`clang --target=wasm32 -O2`) and
   Rust (`rustc --target wasm32-wasip1`) workload builder embedded in
   `examples/workloads_data.goose`.

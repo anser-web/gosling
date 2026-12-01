@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // shim/jit.c - Strict W^X executable memory manager and x86-64 ABI trampoline for gosling JIT.
 // Allocates RW pages, copies emitted machine code, switches protection to RX (never RWX),

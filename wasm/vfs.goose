@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // In-memory Sans-IO WASI Preview 1 Virtual Filesystem (VFS).
 // Zero host-disk access, strict path-traversal rejection, bounded guest byte cap,

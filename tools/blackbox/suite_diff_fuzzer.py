@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Lemon4ksan
+# Copyright (c) 2026 The Anser Contributors
 
 """Suite 5: Deterministic structural random Wasm 1.0/2.0/3.0 differential fuzzer."""
 

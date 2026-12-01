@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Register-Machine IR builder state, strictly-typed virtual operand stack, and materialization helpers.
 // Enforces W3C WebAssembly Core Specification Section 3 (Validation) including polymorphic stacks.

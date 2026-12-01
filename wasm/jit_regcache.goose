@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // O(1) bitmask + direct-mapped (`u8[256]`) basic-block & inner-loop GPR/XMM register cache.
 // Also tracks basic-block linear-memory bounds checks (`mchk_*`) and loop-pinned `CTX_CONSTS`

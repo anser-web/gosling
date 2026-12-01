@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 //
 // Workload A: RFC 8259 JSON validator and top-level field extractor.
 // Compiled with: clang --target=wasm32 -O2 -nostdlib -Wl,--no-entry -Wl,--export-all

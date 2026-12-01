@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // WebAssembly 1.0/2.0 calls, locals, globals, tables, refs, memory, bulk (0xFC), and SIMD (0xFD) lowering to IR.
 namespace gosling;

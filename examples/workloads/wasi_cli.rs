@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 //
 // Workload D: Real Rust wasm32-wasip1 CLI workload exercising WASI Preview 1
 // syscalls (args_sizes_get, args_get, environ_sizes_get, environ_get, fd_write, proc_exit).

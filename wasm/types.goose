@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // WebAssembly type definitions, sandbox limits, value representations, traps, and errors.
 // Conforms strictly to W3C WebAssembly Core Specification 1.0 & 2.0.

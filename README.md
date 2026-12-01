@@ -212,4 +212,4 @@ just lint
 `gosling` uses the Apache License, Version 2.0. See [LICENSE](LICENSE) for
 details.
 
-Copyright (c) 2026 Lemon4ksan (Komolov Arsenii).
+Copyright (c) 2026 The Anser Contributors. Originally created by Lemon4ksan (Komolov Arsenii).

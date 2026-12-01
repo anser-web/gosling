@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Strictly O(N) single-entry inner-loop detector and GPR/XMM register promoter for gosling JIT.
 // Promotes loop-resident variables into pinned physical registers across back-edges, eliminating

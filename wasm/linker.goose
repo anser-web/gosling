@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Multi-module WebAssembly linker (`Linker`) operating over caller-owned `(Module, Instance, JitModule)`.
 // Merges validated modules into a unified store with zero-copy cross-module memories, tables,

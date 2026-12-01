@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 //
 // Workload C: Proxy-Wasm-style HTTP Edge Filter.
 // Imports host functions from module "env" (get_header, set_header, log, deny_request)

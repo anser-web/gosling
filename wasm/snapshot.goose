@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Deterministic WebAssembly instance snapshots, instant post-trap rollback, and pre-warmed fork.
 // All arenas are caller-owned and reused in place so repeated snapshot/restore cycles run in O(1) memory.

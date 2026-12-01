@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // WebAssembly binary section decoders and top-level `decode_module`.
 // Strictly adheres to W3C WebAssembly Core Specification Section 5 (Binary Format).

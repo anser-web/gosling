@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Resizable root-struct representation of a parsed & validated WebAssembly module.
 // Binary section decoders live in `wasm/decode.goose`.

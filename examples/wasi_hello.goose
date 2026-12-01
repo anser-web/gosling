@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Example demonstrating WASI Preview 1 execution in Gosling:
 // Loads a WebAssembly module that imports wasi_snapshot_preview1.fd_write,

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Compact 8-byte register-machine intermediate representation (IR) for gosling.
 // Uses 8-bit register indices (0..255) paired with a 256-slot frame slice so Goose BCE

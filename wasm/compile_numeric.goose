@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Strictly-typed WebAssembly scalar numeric, comparison, and conversion lowering to register IR.
 // Preserves constant folding, immediate specialization, and ARX/FMA peephole fusion.

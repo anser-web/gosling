@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Lemon4ksan
+# Copyright (c) 2026 The Anser Contributors
 
 """Suite 3: Malformed binary decoder, LEB128, UTF-8, limits, and deterministic byte chaos."""
 

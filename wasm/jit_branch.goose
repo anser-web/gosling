@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Register-cached x86-64 code generation for branches, promoted inner-loop back-edges,
 // `br_table`, globals, moves, branchless `select`, div/rem, bit-scan, and FP comparisons.

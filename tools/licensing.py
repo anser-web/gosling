@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Lemon4ksan
+# Copyright (c) 2026 The Anser Contributors
 
 """
 tools/licensing.py
 Automated license header enforcement and validation tool for gosling.
 
 SPDX-License-Identifier: Apache-2.0
-Copyright (c) 2026 Lemon4ksan
+Copyright (c) 2026 The Anser Contributors
 
 Usage:
     python tools/licensing.py            # Apply license headers to all tracked source files
@@ -50,7 +50,7 @@ COMMENT_STYLES: dict[str, str] = {
 # License header lines (without comment prefix)
 HEADER_LINES = [
     "SPDX-License-Identifier: Apache-2.0",
-    "Copyright (c) 2026 Lemon4ksan",
+    "Copyright (c) 2026 The Anser Contributors",
 ]
 
 
@@ -97,7 +97,7 @@ def build_license_header(prefix: str, newline: str) -> str:
 def has_license_header(content: str, prefix: str) -> bool:
     """Checks whether the file already has a valid SPDX and Copyright header."""
     expected_spdx = f"{prefix} SPDX-License-Identifier: Apache-2.0"
-    expected_cr = f"{prefix} Copyright (c) 2026 Lemon4ksan"
+    expected_cr = f"{prefix} Copyright (c) 2026 The Anser Contributors"
     return expected_spdx in content and expected_cr in content
 
 

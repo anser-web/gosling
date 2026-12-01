@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Goose Core Byte String - Fast UTF-8 Validation (RFC 3629 & Unicode Standard).
 // Implements zero-allocation, bounds-checked validation verifying:

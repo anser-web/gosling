@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Standalone W3C WebAssembly 1.0/2.0 Spec Testsuite Runner for gosling.
 // Supports batch manifest execution (`--batch <file>`) and single-command CLI mode,

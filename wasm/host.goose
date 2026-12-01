@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Declarative Vulkan-style Sans-IO Host Linker (`HostRouter`, `HostBindingTable`)
 // and typed guest-memory / register ABI helpers composable with `step()` and `jit_step()`.

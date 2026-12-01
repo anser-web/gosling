@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Lemon4ksan
+# Copyright (c) 2026 The Anser Contributors
 
 """Suite 4: WASI VFS security, Snapshot/Fork isolation, and cross-module Linker Wasm 3.0 parity."""
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Direct ValueStack scalar numeric evaluator used by opcode conformance tests.
 // Implements W3C WebAssembly Core Specification Section 4.3 numeric instructions.

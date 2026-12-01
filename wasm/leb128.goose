@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Zero-allocation LEB128 (Little-Endian Base 128) variable-length integer codecs.
 // Strictly conforms to W3C WebAssembly Core Specification Section 5.2.2.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // WebAssembly 2.0/3.0 128-bit SIMD (0xFD) and Wide Arithmetic (0xFC 0x13..0x16) lowering to IR.
 namespace gosling;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Resizable, page-bounded linear memory storage and overflow-free load/store primitives.
 // Strictly adheres to W3C WebAssembly Core Specification Section 2.3.6 & 4.5.3.

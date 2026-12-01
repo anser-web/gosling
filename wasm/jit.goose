@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Baseline x86-64 JIT compiler and Sans-IO execution bridge for gosling.
 // Lowers validated 8-byte register IR (`Module.ir`) in O(N) linear time into strict W^X RX

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Structured WebAssembly control-flow lowering (`block`, `loop`, `if`/`else`/`end`, `br`, `br_if`, `br_table`)
 // and peephole compare-branch / loop-counter superinstruction fusion.

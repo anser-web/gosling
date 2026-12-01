@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Resizable function reference table storage and call_indirect validation for WebAssembly.
 // Conforms strictly to W3C WebAssembly Core Specification Section 2.3.5 & 4.5.2.

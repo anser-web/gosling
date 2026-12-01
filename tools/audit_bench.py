@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Copyright (c) 2026 Lemon4ksan
+# Copyright (c) 2026 The Anser Contributors
 
 """Gosling black-box security, Wasm 3.0 soundness, and differential fuzzing bench.
 

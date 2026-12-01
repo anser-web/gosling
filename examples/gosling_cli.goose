@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Standalone CLI runner and module inspector for gosling.
 // Supports `inspect <file.wasm>` and `run <file.wasm> [--jit] [--fuel N] [--export name] [-- args...]`.

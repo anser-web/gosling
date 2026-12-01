@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Sans-IO WebAssembly execution cursor (`begin_call`, `step`, `step_exec`),
 // JIT/interpreter dispatch bridge, cold call/table/ext-local handlers, and WASI driver.

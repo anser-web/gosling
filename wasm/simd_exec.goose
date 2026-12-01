@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // W3C WebAssembly 2.0 128-bit Fixed-Width SIMD (`0xFD`) runtime execution kernels.
 // Covers all 236 official Wasm 2.0 SIMD opcodes plus `v128` select and globals.

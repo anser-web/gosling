@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Verification suite for WASI (WebAssembly System Interface) Preview 1 Subsystem (wasm/wasi.goose).
 //

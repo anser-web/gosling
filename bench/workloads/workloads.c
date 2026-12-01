@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 //
 // Portable C99 benchmark kernels compiled to WebAssembly (wasm32-freestanding)
 // for apples-to-apples benchmarking across gosling, wasm3, WAMR, and wazero.

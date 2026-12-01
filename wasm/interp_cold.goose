@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Copyright (c) 2026 Lemon4ksan
+// Copyright (c) 2026 The Anser Contributors
 
 // Cold-path IR instruction handlers, WASI Preview 1 register dispatch, and v128 SIMD kernels.
 // Separated from `run_ir_loop` so the hot register-machine loop stays compact in instruction cache.
