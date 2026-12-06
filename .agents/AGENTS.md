@@ -47,6 +47,26 @@ Releases are automated via Google's `release-please` workflow on `main`.
   stack via `gosling.build`) to avoid MinGW GCC AVX2 `#GP` alignment faults.
   Keep `.lit/cache/` ignored in `.gitignore` and never commit temp binaries.
 
+### Mandatory PR review and security scan gate (`gh`)
+
+Before merging any PR, claiming a PR is ready, or starting follow-up work,
+always inspect automated reviews and security scans
+(`antigravity-initial-analysis`, `antigravity-security-scan`, reviewer
+comments) via `gh`:
+
+```bash
+gh pr checks <num> --watch
+gh pr view <num> --comments
+gh api repos/<owner>/<repo>/pulls/<num>/comments --paginate
+gh pr list --state all --limit 10 --json number,title,comments
+```
+
+- Wait for CI and automated review/security checks to finish and post comments
+  before merging any PR, and fix every valid `[ERROR]`/`[WARNING]` (`AGY-*`,
+  `CWE-*`) or correctness finding with a regression test before merge.
+- Scan recent merged PRs (`--limit 10`) before follow-up waves so no reported
+  vulnerability stays unaddressed across PRs.
+
 ## Pragmatic systems engineering principles
 
 - **Boundary discipline (validate once at ingress)**: Decode and validate raw
