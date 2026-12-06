@@ -26,3 +26,7 @@ vendor/
 *.gcrap-baseline.json
 *.gcrap_bak
 .system_generated/
+
+# clutch build artifacts
+.clutch-last-build.json
+.clutch-layout.json
