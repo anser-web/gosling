@@ -542,11 +542,10 @@ class HarnessRunner:
                         )
                     elif not vals_match_oracle(i_sig[1], bval, strict_nan_bits=False):
                         res.issues.append(f"ORACLE_VALUE_DIFF: gosling={i_sig[1]} | bun={bval}")
-                elif bout.startswith(("BUN TRAP ", "BUN_INST_TRAP ")):
-                    if i_sig[0] != "TRAP":
-                        res.issues.append(
-                            f"GOSLING_OK_ORACLE_TRAPPED: gosling={i_sig} | bun={bout}"
-                        )
+                elif bout.startswith(("BUN TRAP ", "BUN_INST_TRAP ")) and i_sig[0] != "TRAP":
+                    res.issues.append(
+                        f"GOSLING_OK_ORACLE_TRAPPED: gosling={i_sig} | bun={bout}"
+                    )
             except subprocess.TimeoutExpired:
                 res.oracle_status = "BUN_TIMEOUT"
 
