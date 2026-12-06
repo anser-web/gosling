@@ -116,11 +116,10 @@ def main() -> int:
 
     goose = find_goose_binary()
 
-    # Ensure 16-byte stack alignment and 32MB stack on Windows x64 to prevent GCC 16 AVX2 #GP faults
-    if platform.system() == "Windows":
-        gcc_noavx = root_dir / "tools" / "gcc_noavx.cmd"
-        if gcc_noavx.exists():
-            os.environ.setdefault("GOOSE_CC", str(gcc_noavx))
+    # Use clutch/gcc wrapper on Windows and clutch wrapper on Unix when available
+    cc_wrapper = root_dir / "tools" / ("gcc_noavx.cmd" if platform.system() == "Windows" else "clutch_cc.sh")
+    if cc_wrapper.exists():
+        os.environ.setdefault("GOOSE_CC", str(cc_wrapper))
 
     print(cyan(bold(" gosling test runner")))
 

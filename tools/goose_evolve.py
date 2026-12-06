@@ -31,7 +31,10 @@ EVOLVE_DIR = ROOT / ".lit" / "cache" / "evolve"
 
 def _env() -> dict[str, str]:
     env = os.environ.copy()
-    if os.name == "nt":
+    cc_wrapper = ROOT / "tools" / ("gcc_noavx.cmd" if os.name == "nt" else "clutch_cc.sh")
+    if cc_wrapper.exists():
+        env.setdefault("GOOSE_CC", str(cc_wrapper))
+    elif os.name == "nt":
         env.setdefault("GOOSE_CC", "gcc")
     return env
 

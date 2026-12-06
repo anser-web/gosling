@@ -533,10 +533,9 @@ def discover_spec_dirs(repo_root: Path, spec_dir_arg: str | None) -> list[tuple[
 
 def build_spec_runner(repo_root: Path, out_exe: Path) -> None:
     env = os.environ.copy()
-    if os.name == "nt":
-        cc_cmd = repo_root / "tools" / "gcc_noavx.cmd"
-        if cc_cmd.exists():
-            env.setdefault("GOOSE_CC", str(cc_cmd))
+    cc_cmd = repo_root / "tools" / ("gcc_noavx.cmd" if os.name == "nt" else "clutch_cc.sh")
+    if cc_cmd.exists():
+        env.setdefault("GOOSE_CC", str(cc_cmd))
     cmd = ["goose", "build", "-O2", "-o", str(out_exe), "tests/spec_runner.goose"]
     print(f"[build] {' '.join(cmd)}")
     proc = subprocess.run(cmd, cwd=str(repo_root), env=env, capture_output=True, text=True)
