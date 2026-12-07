@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright (c) 2026 The Anser Contributors
+
+# clutch compiler-driver configuration for gosling.
+# Leave default_profile unset so per-test `-O2` / default `-O0` RUN flags in
+# `tests/*.goose` remain authoritative.
+# Select profiles explicitly via `clutch build --profile <name>` or `CLUTCH_PROFILE=<name>`.
+
+[build]
+max_shard_mb = 4
+coalesce_kb = 64
+jobs = "auto"
+# default_profile = "dev"
+lto = "none"
+keep_shards = false
+cache_max_gb = 8
+cache_max_days = 14
+
+[toolchain]
+cc = "auto"
+
+# Fast debug builds for interpreter, validator, and JIT test iteration.
+[profile.dev]
+"*" = { opt = "O0", debug = true }
+
+# UndefinedBehaviorSanitizer profile (Linux/macOS or Windows clang-cl;
+# Windows mingw-clang sysroots typically omit libclang_rt.ubsan_standalone).
+[profile.ubsan]
+"*" = { opt = "O1", debug = true, sanitize = ["undefined"] }
+
+# AddressSanitizer + UBSan profile (Linux, macOS, and Windows clang-cl).
+[profile.asan]
+"*" = { opt = "O1", debug = true, sanitize = ["address", "undefined"] }
