@@ -56,8 +56,8 @@ inline fn jit_emit_alu_ri32(c: u8[>..]&, rc: RegCache&, ext: u8, ins: IrInstr) {
         x64_alu_ri(c, false, ext, rd, imm);
     } else if ext == 0 {
         x64_lea_disp32(c, rd, p1, imm);
-    // Defense(int32-min-neg): Falls back to mov+sub when ext == 5 and imm equals INT32_MIN instead of negating imm for LEA displacement.
-    // Cost: signed 32-bit overflow abort in debug builds or wrong negated displacement.
+        // Defense(int32-min-neg): Falls back to mov+sub when ext == 5 and imm equals INT32_MIN instead of negating imm for LEA displacement.
+        // Cost: signed 32-bit overflow abort in debug builds or wrong negated displacement.
     } else if ext == 5 && imm != -2147483647 - 1 {
         x64_lea_disp32(c, rd, p1, -imm);
     } else {
@@ -139,8 +139,8 @@ inline fn jit_emit_xmm_bin(c: u8[>..]&, rc: RegCache&, is_f64: bool, op: u8, ins
         x64_xmm_alu(c, is_f64, op, xd, x2);
     } else if xd == x2 && (op == 0x58 || op == 0x59) {
         x64_xmm_alu(c, is_f64, op, xd, x1);
-    // Defense(sse-noncomm-alias): Uses xmm0 scratch when SSE2 destination equals x2 on non-commutative ops (sub, div) because SSE2 overwrites its first operand.
-    // Cost: wrong operand order (x2 - x1 or x2 / x1) whenever the allocator aliases xd with x2.
+        // Defense(sse-noncomm-alias): Uses xmm0 scratch when SSE2 destination equals x2 on non-commutative ops (sub, div) because SSE2 overwrites its first operand.
+        // Cost: wrong operand order (x2 - x1 or x2 / x1) whenever the allocator aliases xd with x2.
     } else if xd == x2 {
         x64_xmm_mov_rr(c, 0, x1);
         x64_xmm_alu(c, is_f64, op, 0, x2);
@@ -223,8 +223,8 @@ fn jit_emit_mem_addr_check(b: JitBuilder&, rc: RegCache&, cur_pc: u32, r_base: u
         x64_mov_rr(c, false, RAX, rb); // zero-extended u32 base
     } else if wrap32 {
         x64_lea_disp32(c, RAX, rb, off as! i32); // 32-bit wrap, zero-extended into rax
-    // Defense(imm32-sign-ext): Loads offsets > 0x7FFFFFFF via mov rdx, off; add rax, rdx instead of add rax, imm32 so high-bit offsets stay unsigned.
-    // Cost: x86-64 imm32 sign extension turns large unsigned offsets into negative 64-bit addresses bypassing bounds checks.
+        // Defense(imm32-sign-ext): Loads offsets > 0x7FFFFFFF via mov edx, off; add rax, rdx instead of add rax, imm32 so high-bit offsets stay unsigned.
+        // Cost: x86-64 imm32 sign extension turns large unsigned offsets into negative 64-bit addresses bypassing bounds checks.
     } else if off <= 0x7FFFFFFF {
         x64_mov_rr(c, false, RAX, rb);
         x64_alu_ri(c, true, 0, RAX, off as! i32);

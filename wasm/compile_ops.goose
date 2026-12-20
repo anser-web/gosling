@@ -57,7 +57,7 @@ fn compile_memory_op(
             let _ = emit_ir(ir, st, IrInstr { op: IrOp.MemStoreIdx, r0: tag, r1: r_base, r2: r_val, imm: offset });
             return WasmError.Ok;
         }
-        // Invariant(peephole-add-fusion): Fuses a preceding I32AddImm into store-add only when !st.for_linking, offset == 0, lidx == ir.len - 1, and stored val_v.reg differs from base_v.reg.
+        // Invariant(peephole-add-fusion): Fuses a preceding I32AddImm into store-add only when !st.for_linking, offset == 0, and lidx == ir.len - 1; I32StoreAdd also requires val_v.reg != base_v.reg (I32Store8ImmAdd fuses when val_v.kind == VK_CONST32).
         // Cost: dropped memarg offsets, corrupted store values when value aliases address temp, or stale rewritten IR.
         var can_fuse_add = false;
         if !st.for_linking && offset == 0 && base_v.kind == VK_TEMP && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1 {

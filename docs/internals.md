@@ -95,7 +95,7 @@ with x2.
 
 [`wasm/jit_ops.goose:226`](../wasm/jit_ops.goose#L226) (`imm32-sign-ext`)
 
-Loads offsets > 0x7FFFFFFF via mov rdx, off; add rax, rdx instead of add rax,
+Loads offsets > 0x7FFFFFFF via mov edx, off; add rax, rdx instead of add rax,
 imm32 so high-bit offsets stay unsigned.
 
 Cost: x86-64 imm32 sign extension turns large unsigned offsets into negative
@@ -108,7 +108,8 @@ Cost: x86-64 imm32 sign extension turns large unsigned offsets into negative
 [`wasm/compile_ops.goose:60`](../wasm/compile_ops.goose#L60) (`peephole-add-fusion`)
 
 Fuses a preceding I32AddImm into store-add only when !st.for_linking, offset ==
-0, lidx == ir.len - 1, and stored val_v.reg differs from base_v.reg.
+0, and lidx == ir.len - 1; I32StoreAdd also requires val_v.reg != base_v.reg
+(I32Store8ImmAdd fuses when val_v.kind == VK_CONST32).
 
 Cost: dropped memarg offsets, corrupted store values when value aliases address
 temp, or stale rewritten IR.
