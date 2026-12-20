@@ -325,6 +325,126 @@ theorem x64_align_nops_one (c : Array UInt8) :
     Gen.JitX64.x64_align_nops c 1 = c :=
   x64_align_nops_non_pow2 c 1 (by decide)
 
+private theorem ctzAux_first_bit (n fuel acc : Nat) (hpos : 0 < n) (hlt : n < 2 ^ fuel) :
+    let d := Hiss.ctzAux n fuel acc - acc
+    d < fuel ∧ (n >>> d) &&& 1 = 1 := by
+  induction fuel generalizing n acc with
+  | zero => simp at hlt; omega
+  | succ f ih =>
+      unfold Hiss.ctzAux
+      by_cases hz : n &&& 1 = 0
+      · have hmod : n % 2 = 0 := by rwa [Nat.and_one_is_mod] at hz
+        have hif : (n &&& 1 == 0) = true := beq_iff_eq.mpr hz
+        simp only [hif, ↓reduceIte]
+        have hshr_pos : 0 < n >>> 1 := by rw [Nat.shiftRight_eq_div_pow]; omega
+        have hshr_lt : n >>> 1 < 2 ^ f := by
+          rw [Nat.shiftRight_eq_div_pow]
+          exact Nat.div_lt_of_lt_mul (by
+            rw [show 2 ^ 1 * 2 ^ f = 2 ^ (f + 1) by rw [Nat.pow_succ]; omega]; exact hlt)
+        have hge : acc + 1 ≤ Hiss.ctzAux (n >>> 1) f (acc + 1) := Hiss.ctzAux_ge (n >>> 1) f (acc + 1)
+        obtain ⟨hd_lt, hbit⟩ := ih (n >>> 1) (acc + 1) hshr_pos hshr_lt
+        let d' := Hiss.ctzAux (n >>> 1) f (acc + 1) - (acc + 1)
+        have hd_eq : Hiss.ctzAux (n >>> 1) f (acc + 1) - acc = d' + 1 := by omega
+        rw [hd_eq]
+        refine ⟨by omega, ?_⟩
+        rw [Nat.shiftRight_eq_div_pow, show 2 ^ (d' + 1) = 2 ^ 1 * 2 ^ d' by rw [Nat.pow_succ]; omega,
+          ← Nat.div_div_eq_div_mul]
+        simpa [d', Nat.shiftRight_eq_div_pow] using hbit
+      · have hbit : n &&& 1 = 1 := by rw [Nat.and_one_is_mod] at hz ⊢; omega
+        have hif : (n &&& 1 == 0) = false := beq_eq_false_iff_ne.mpr hz
+        simp only [hif, Bool.false_eq_true, ↓reduceIte, Nat.sub_self, Nat.shiftRight_zero]
+        exact ⟨by omega, hbit⟩
+
+theorem rc_pick_slot_free_is_free (valid pinned prot_mask slot_mask : UInt8) (ages : Array UInt32)
+    (hfree : (~~~((valid ||| pinned) ||| prot_mask)) &&& slot_mask ≠ 0) :
+    let free := (~~~((valid ||| pinned) ||| prot_mask)) &&& slot_mask
+    ∃ s : Int64,
+      Gen.JitRegcache.rc_pick_slot valid pinned prot_mask slot_mask ages = .ok s ∧
+        0 ≤ s.toInt ∧ s.toInt < 8 ∧
+        (free.toNat >>> s.toInt.toNat) &&& 1 = 1 := by
+  intro free
+  have hne : (free != 0) = true := by
+    change (!(free == 0)) = true; simp; exact hfree
+  have hres : Gen.JitRegcache.rc_pick_slot valid pinned prot_mask slot_mask ages =
+      .ok (Gen.JitRegcache.rc_ctz_slot free) := by
+    unfold Gen.JitRegcache.rc_pick_slot
+    change (if (free != 0) then pure (Gen.JitRegcache.rc_ctz_slot free) else _) = _
+    simp [hne, pure, Except.pure]
+  refine ⟨Gen.JitRegcache.rc_ctz_slot free, hres, ?_, ?_, ?_⟩
+  · exact Int64.le_iff_toInt_le.mp (rc_ctz_slot_lt_8 free).1
+  · exact Int64.lt_iff_toInt_lt.mp (rc_ctz_slot_lt_8 free).2
+  · have hpos : 0 < free.toNat := by
+      have : free.toNat ≠ 0 := fun hz => hfree (UInt8.toNat_inj.mp hz); omega
+    have hlt8 : free.toNat < 2 ^ 8 := free.toBitVec.isLt
+    have hlt64 : free.toNat < 2 ^ 64 := by omega
+    have hctz_eq : Hiss.ctzAux free.toNat 64 0 = Hiss.ctzAux free.toNat 8 0 := by
+      have haux : ∀ m k n acc, 0 < n → n < 2 ^ m →
+          Hiss.ctzAux n (m + k) acc = Hiss.ctzAux n m acc := by
+        intro m
+        induction m with
+        | zero => intro k n acc hpos hlt; simp at hlt; omega
+        | succ m ih =>
+            intro k n acc hpos hlt
+            rw [show m + 1 + k = (m + k) + 1 by omega]
+            unfold Hiss.ctzAux
+            by_cases hz : n &&& 1 = 0
+            · have hmod : n % 2 = 0 := by rwa [Nat.and_one_is_mod] at hz
+              have hif : (n &&& 1 == 0) = true := beq_iff_eq.mpr hz
+              simp only [hif, ↓reduceIte]
+              have hshr_pos : 0 < n >>> 1 := by rw [Nat.shiftRight_eq_div_pow]; omega
+              have hshr_lt : n >>> 1 < 2 ^ m := by
+                rw [Nat.shiftRight_eq_div_pow]
+                exact Nat.div_lt_of_lt_mul (by
+                  rw [show 2 ^ 1 * 2 ^ m = 2 ^ (m + 1) by rw [Nat.pow_succ]; omega]; exact hlt)
+              exact ih k (n >>> 1) (acc + 1) hshr_pos hshr_lt
+            · have hif : (n &&& 1 == 0) = false := beq_eq_false_iff_ne.mpr hz
+              simp only [hif, Bool.false_eq_true, ↓reduceIte]
+      exact haux 8 56 free.toNat 0 hpos hlt8
+    have hcast_nat : (Hiss.cast free : UInt64).toNat = free.toNat := by
+      rw [Hiss.cast_u8_u64_eq]
+      change (free.toBitVec.setWidth 64).toNat = free.toNat
+      rw [BitVec.toNat_setWidth, Nat.mod_eq_of_lt (by omega : free.toBitVec.toNat < 2 ^ 64)]
+      rfl
+    obtain ⟨hd_lt, hbit⟩ := ctzAux_first_bit free.toNat 8 0 hpos hlt8
+    simp only [Nat.sub_zero] at hd_lt hbit
+    have hslot_nat : (Gen.JitRegcache.rc_ctz_slot free).toInt.toNat = Hiss.ctzAux free.toNat 8 0 := by
+      unfold Gen.JitRegcache.rc_ctz_slot Hiss.ctz
+      simp only [Id.run, pure, hcast_nat, hctz_eq]
+      have hval : (Int64.ofNat (Hiss.ctzAux free.toNat 8 0)).toInt =
+          (Hiss.ctzAux free.toNat 8 0 : Int) := Hiss.int64_toInt_ofNat_lt (by omega)
+      have hand : (Int64.ofNat (Hiss.ctzAux free.toNat 8 0) &&& 7).toInt =
+          (Hiss.ctzAux free.toNat 8 0 : Int) := by
+        change ((Int64.ofNat (Hiss.ctzAux free.toNat 8 0)).toBitVec &&& 7#64).toInt = _
+        have hbv : (Int64.ofNat (Hiss.ctzAux free.toNat 8 0)).toBitVec.toNat =
+            Hiss.ctzAux free.toNat 8 0 := by
+          change Hiss.ctzAux free.toNat 8 0 % 2 ^ 64 = _
+          exact Nat.mod_eq_of_lt (by omega)
+        have h7 : ((Int64.ofNat (Hiss.ctzAux free.toNat 8 0)).toBitVec &&& 7#64).toNat =
+            Hiss.ctzAux free.toNat 8 0 := by
+          rw [BitVec.toNat_and, hbv]
+          change Hiss.ctzAux free.toNat 8 0 &&& 7 = _
+          rw [show (7 : Nat) = 2 ^ 3 - 1 by decide, Nat.and_two_pow_sub_one_eq_mod]
+          exact Nat.mod_eq_of_lt hd_lt
+        rw [BitVec.toInt_eq_toNat_bmod, h7]
+        exact Int.bmod_eq_of_le (by omega) (by omega)
+      rw [hand]; omega
+    rw [hslot_nat]; exact hbit
+
+theorem rc_pick_slot_no_cand (valid pinned prot_mask slot_mask : UInt8) (ages : Array UInt32)
+    (hfree : (~~~((valid ||| pinned) ||| prot_mask)) &&& slot_mask = 0)
+    (hcand : (~~~prot_mask) &&& slot_mask = 0) :
+    Gen.JitRegcache.rc_pick_slot valid pinned prot_mask slot_mask ages = .ok 0 := by
+  unfold Gen.JitRegcache.rc_pick_slot
+  have h1 : (((~~~((valid ||| pinned) ||| prot_mask)) &&& slot_mask) != 0) = false := by
+    simp [hfree]
+  have h2 : (((~~~prot_mask) &&& slot_mask) != 0) = false := by
+    simp [hcand]
+  have h3 : ((~~~(pinned ||| prot_mask)) &&& slot_mask) = 0 := by
+    have : ∀ a b c : BitVec 8, (~~~b &&& c) = 0#8 → (~~~(a ||| b) &&& c) = 0#8 := by bv_decide
+    exact UInt8.eq_of_toBitVec_eq (this pinned.toBitVec prot_mask.toBitVec slot_mask.toBitVec
+      (congrArg UInt8.toBitVec hcand))
+  simp [h1, h2, h3, pure, Except.pure]
+
 theorem x64_align_nops_three (c : Array UInt8) :
     Gen.JitX64.x64_align_nops c 3 = c :=
   x64_align_nops_non_pow2 c 3 (by decide)

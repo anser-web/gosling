@@ -397,4 +397,65 @@ theorem rc_bit_single_bit (slot : Int64) :
   · exact ⟨6, by omega, by decide⟩
   · exact ⟨7, by omega, by decide⟩
 
+-- Conservative callee zero-init mask fallbacks (wasm/jit_emit.goose, unlocked in hiss v0.3.1)
+
+theorem jit_callee_zero_mask_ref_or_ext_all (ir : Array JitEmit.IrInstr)
+    (callee : JitEmit.FunctionBody) (lbits : Array UInt64)
+    (h : callee.has_ref_locals = true ∨ callee.ext_locals = true) :
+    JitEmit.jit_callee_zero_mask ir callee lbits = .ok 0xFF := by
+  unfold JitEmit.jit_callee_zero_mask
+  dsimp only
+  rcases h with hr | he
+  · rw [ite_eq_left (by simp [hr])]; rfl
+  · rw [ite_eq_left (by simp [he])]; rfl
+
+theorem jit_callee_zero_mask_locals_oob_all (ir : Array JitEmit.IrInstr)
+    (callee : JitEmit.FunctionBody) (lbits : Array UInt64)
+    (h : callee.non_param_locals = 0 ∨ 8 < callee.non_param_locals.toNat) :
+    JitEmit.jit_callee_zero_mask ir callee lbits = .ok 0xFF := by
+  unfold JitEmit.jit_callee_zero_mask
+  dsimp only
+  rcases h with h0 | hgt
+  · rw [ite_eq_left (by simp [h0]; left; left; left; decide)]; rfl
+  · have hnl : ¬ ((Hiss.cast callee.non_param_locals : Int64) ≤ 8) := by
+      intro hle
+      have hcast : (Hiss.cast callee.non_param_locals : Int64).toInt =
+          (callee.non_param_locals.toNat : Int) := by
+        have := callee.non_param_locals.toBitVec.isLt
+        change (Int64.ofNat callee.non_param_locals.toNat).toInt = _
+        exact Hiss.int64_toInt_ofNat_lt (by change callee.non_param_locals.toBitVec.toNat < 2 ^ 63; omega)
+      have hi := Int64.le_iff_toInt_le.mp hle
+      rw [hcast] at hi; change (callee.non_param_locals.toNat : Int) ≤ 8 at hi; omega
+    rw [ite_eq_left (by simp [hnl])]; rfl
+
+theorem jit_callee_zero_mask_empty_ir_all (ir : Array JitEmit.IrInstr)
+    (callee : JitEmit.FunctionBody) (lbits : Array UInt64)
+    (h : callee.ir_len = 0) :
+    JitEmit.jit_callee_zero_mask ir callee lbits = .ok 0xFF := by
+  unfold JitEmit.jit_callee_zero_mask
+  dsimp only
+  by_cases h1 : ((((decide ((Hiss.cast callee.non_param_locals : Int64) > 0) &&
+      decide ((Hiss.cast callee.non_param_locals : Int64) ≤ 8)) &&
+      (!callee.has_ref_locals)) && (!callee.ext_locals)) = true)
+  · have h1' : (!(decide ((Hiss.cast callee.non_param_locals : Int64) > 0) &&
+        decide ((Hiss.cast callee.non_param_locals : Int64) ≤ 8) &&
+        (!callee.has_ref_locals) && (!callee.ext_locals))) = false := by
+      rw [h1]; rfl
+    rw [ite_eq_right (by rw [h1']; exact Bool.false_ne_true)]
+    have hcast0 : (Hiss.cast (0 : UInt32) : Int64) = 0 := by decide
+    have hadd0 : (Hiss.cast callee.ir_start : Int64) + 0 = (Hiss.cast callee.ir_start : Int64) :=
+      Int64.add_zero _
+    have hnotlt : ¬ ((Hiss.cast callee.ir_start : Int64) < (Hiss.cast callee.ir_start : Int64)) := by
+      rw [Int64.lt_iff_toInt_lt]; omega
+    rw [ite_eq_left (by simp [h, hcast0, hadd0, hnotlt])]; rfl
+  · have h1' : (!(decide ((Hiss.cast callee.non_param_locals : Int64) > 0) &&
+        decide ((Hiss.cast callee.non_param_locals : Int64) ≤ 8) &&
+        (!callee.has_ref_locals) && (!callee.ext_locals))) = true := by
+      cases hval : (decide ((Hiss.cast callee.non_param_locals : Int64) > 0) &&
+          decide ((Hiss.cast callee.non_param_locals : Int64) ≤ 8) &&
+          (!callee.has_ref_locals) && (!callee.ext_locals))
+      · rfl
+      · exact absurd hval h1
+    rw [ite_eq_left h1']; rfl
+
 end GoslingProofs.JitX64Props
