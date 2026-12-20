@@ -19,19 +19,21 @@ Releases are automated via Google's `release-please` workflow on `main`.
 
 ## Continuous integration, testing, and `goose-lit`
 
-- **CI policy**: `.github/workflows/ci.yml` runs on `pull_request` to `main`
-  (licensing, Ruff on `tools/`, GCC and Clang strict C11 compilation of
-  `shim/simd.c`). On `push` to `main`, only `release-please` runs.
+- **CI policy**: `.github/workflows/ci.yml` runs on `push` and `pull_request`
+  to `main` (licensing, `logbook.py --check`, Ruff on `tools/`, GCC and Clang
+  strict C11 compilation of `shim/simd.c` and `shim/jit.c`, format, BCE,
+  `goose-lit`, and `audit_bench.py`).
 - **Local verification (Zero unverified assertions)**: Run every applicable
   check and observe exit code `0` before claiming completion:
   ```bash
   goose-lit check .                                     # or: just check
-  goose-lit tests                                       # or: just test
+  goose-lit tests -j 4                                  # safe -j on laptop
   goose-lit tests/sandbox_spec_test.goose               # single suite
   goose-lit crap wasm/interp.goose --threshold 25.0     # complexity radar
   just fmt-check                                        # goose format --check
   just shims                                            # gcc -Wall -Wextra -Werror
   python tools/licensing.py --check                     # Apache-2.0 SPDX headers
+  python tools/logbook.py --check                       # docs/internals.md check
   ruff check tools/                                     # Python tooling lint
   ```
 - **LIT test suites**: Every `tests/*_test.goose` file must include:
@@ -42,10 +44,11 @@ Releases are automated via Google's `release-please` workflow on `main`.
   import gosling from "..";
   import lit from "github.com/Lemon4ksan/goose-lit@v0.1.0";
   ```
-- **Windows GCC alignment**: `.litconfig` and `tools/test_runner.py` route
-  Windows compilation through `tools/gcc_noavx.cmd` (`-mstackrealign`, 32 MiB
-  stack via `gosling.build`) to avoid MinGW GCC AVX2 `#GP` alignment faults.
-  Keep `.lit/cache/` ignored in `.gitignore` and never commit temp binaries.
+- **Windows GCC alignment**: `gosling.build` passes `-mstackrealign` and
+  `-Wl,--stack,4194304` (4 MiB). `.litconfig` and `tools/test_runner.py` route
+  Windows builds through `tools/gcc_noavx.cmd`, which forwards to `clutch.exe`
+  if found (omitting those flags) or falls back to `gcc %* -mno-avx -Wl,--stack,4194304`.
+  Keep `.lit/cache/` ignored and never commit temp binaries.
 
 ### Mandatory PR review and security scan gate (`gh`)
 
@@ -89,8 +92,9 @@ gh pr list --state all --limit 10 --json number,title,comments
   `MemoryOutOfBounds`, and `Unreachable`).
 - **Prohibited anti-patterns**: Never split hot interpreter dispatch loops,
   LEB128 decoders, or SIMD handlers into artificial micro-functions just to
-  game cyclomatic complexity metrics. Never add runtime RWX JIT pages or
-  unsafe `VirtualAlloc`/`mprotect` code emission.
+  game cyclomatic complexity metrics. Never add runtime RWX JIT pages; keep
+  strict `RW -> RX` allocation (`VirtualAlloc`/`VirtualProtect`,
+  `mmap`/`mprotect`) confined to `shim/jit.c`.
 
 ## Strict sandbox and code clarity invariants (Rules 1-16)
 
@@ -180,8 +184,8 @@ gh pr list --state all --limit 10 --json number,title,comments
 16. **Strict C11 shim hygiene (`shim/simd.c`)**:
     - Every C helper taking a slice must guard against `offset < 0`,
       `count < 0`, `offset > len`, and `count > len - offset` (overflow-free).
-    - `shim/simd.c` must compile cleanly under both `gcc` and `clang` with
-      `-Wall -Wextra -Werror`.
+    - `shim/simd.c` and `shim/jit.c` must compile cleanly under both `gcc` and
+      `clang` with `-Wall -Wextra -Werror`.
 
 ## Protocol specification fidelity
 

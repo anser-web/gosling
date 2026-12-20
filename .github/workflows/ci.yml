@@ -31,6 +31,10 @@ jobs:
         run: |
           python tools/licensing.py --check
 
+      - name: Check internals logbook
+        run: |
+          python tools/logbook.py --check
+
       - name: Run ruff
         run: |
           ruff check tools/

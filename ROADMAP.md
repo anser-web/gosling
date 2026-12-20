@@ -1,9 +1,9 @@
 # gosling roadmap
 
 This roadmap tracks WebAssembly runtime and JIT milestones for
-[`anser-web/gosling`](https://github.com/anser-web/gosling). For the full
-browser stack roadmap, see
-[`anser/ROADMAP.md`](https://github.com/anser-web/anser/blob/main/ROADMAP.md).
+[`anser-web/gosling`](https://github.com/anser-web/gosling). The broader browser
+stack roadmap lives in the sibling `anser` repository (external
+`anser/ROADMAP.md` reference; not stored in this repo).
 
 ## Completed baseline
 

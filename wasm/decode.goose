@@ -229,7 +229,8 @@ fn parse_func_subtype(
             guard ok_sup && sup_i >= 0 && sup_i < mod.types.len && !mod.types[sup_i].is_final else {
                 return WasmError.TypeValidationFailed;
             }
-            // Enforce W3C Wasm 3.0 maximum subtype hierarchy depth (<= 63).
+            // Invariant(wasm3-subtype-depth): Walks super_idx links and rejects subtype chains deeper than 63 while requiring !is_final on the parent.
+            // Cost: unbounded subtype walk or accepting modules violating the W3C Wasm 3.0 subtype depth ceiling.
             var depth: i64 = 1;
             var walk = mod.types[sup_i].super_idx as i64;
             while walk >= 0 {
@@ -274,6 +275,8 @@ fn parse_type_section(mod: Module&, data: const u8[:]) -> WasmError {
         let rec_start = mod.types.len;
         if data[p] == 0x4E {
             cursor = p + 1;
+            // Defense(rec-group-bounds): Caps 0x4E rec group length at 65535, checks new_total against max_types, and defers subtype validation until all entries exist.
+            // Cost: u16 rec_size truncation, unchecked type-table growth, or rejecting valid forward references inside rec groups.
             let rec_cnt, ok_rc = decode_u32_leb(data, cursor);
             guard ok_rc && rec_cnt <= 65535 else { return WasmError.InvalidLeb128; }
             let new_total = mod.types.len + rec_cnt;
@@ -517,6 +520,8 @@ fn parse_export_section(mod: Module&, data: const u8[:], sec_abs_off: i64) -> Wa
             _ => { return WasmError.InvalidCodeBody; },
         }
 
+        // Defense(export-dedup-bloom): Screens export name hashes with a 512-bit two-probe Bloom filter and confirms exact equality on hits before rejecting duplicates.
+        // Cost: O(N^2) export scanning on large modules or missing DuplicateExport errors.
         let nh = hash_export_name(name);
         let b1 = (nh & 511) as i64;
         let b2 = ((nh >> 9) & 511) as i64;
@@ -672,6 +677,8 @@ fn parse_code_section(mod: Module&, data: const u8[:], sec_abs_off: i64) -> Wasm
 
     for &f in mod.funcs {
         let body_size, ok_bs = decode_u32_leb(data, cursor);
+        // Defense(section-slice-overflow): Validates body_size <= data.len - cursor instead of cursor + body_size <= data.len before computing body_end.
+        // Cost: integer overflow on crafted LEB128 body sizes leading to out-of-bounds slicing or truncated decoding.
         guard ok_bs && cursor >= 0 && body_size <= data.len - cursor else { return WasmError.UnexpectedEof; }
         let body_end = cursor + body_size;
 
@@ -768,7 +775,8 @@ fn parse_datacount_section(mod: Module&, data: const u8[:]) -> WasmError {
     return WasmError.Ok;
 }
 
-// Maps Wasm section ID to monotonic order rank (Wasm 3.0 order: 1..5 -> 13(Tag) -> 6..9 -> 12 -> 10 -> 11).
+// Invariant(wasm3-section-order): Maps Tag section 13 to rank 6 (after Memory 5, before Global 6) and DataCount 12 to rank 11 (before Code 10).
+// Cost: rejecting valid Wasm 2.0/3.0 binaries or allowing duplicate or out-of-order sections.
 inline fn section_order_rank(sec_id: u8) -> i32 {
     return match sec_id {
         13 => 6,

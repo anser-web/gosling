@@ -52,7 +52,7 @@ cleanly alongside `goose-wing` (`core::`), `anser`, and `kiln`:
     [`wasm/interp_cold.goose`](file:///wasm/interp_cold.goose),
     [`wasm/interp.goose`](file:///wasm/interp.goose),
     [`wasm/exec.goose`](file:///wasm/exec.goose): `root struct Instance`
-    (`mem0..mem3`, `tbl0..tbl3`), `ExecState`, hot `run_ir_loop`, cold handlers,
+    (`mem..mem3`, `tbl..tbl3`), `ExecState`, hot `run_ir_loop`, cold handlers,
     and Sans-IO `step()` / `step_exec()`.
   - [`wasm/jit_x64.goose`](file:///wasm/jit_x64.goose),
     [`wasm/jit_regcache.goose`](file:///wasm/jit_regcache.goose),
@@ -60,8 +60,9 @@ cleanly alongside `goose-wing` (`core::`), `anser`, and `kiln`:
     [`wasm/jit_emit.goose`](file:///wasm/jit_emit.goose),
     [`wasm/jit_ops.goose`](file:///wasm/jit_ops.goose),
     [`wasm/jit_branch.goose`](file:///wasm/jit_branch.goose),
-    [`wasm/jit.goose`](file:///wasm/jit.goose): O(N) strict W^X x86-64 SSE2
-    JIT (`JitModule`, RSB `call`/`ret`, GPR/XMM regcache, inner-loop promotion).
+    [`wasm/jit.goose`](file:///wasm/jit.goose): O(N) strict W^X x86-64
+    SSE2/SSE4.1/POPCNT/AVX JIT (`JitModule`, RSB `call`/`ret`, GPR/XMM
+    regcache, inner-loop promotion).
   - [`wasm/instance.goose`](file:///wasm/instance.goose),
     [`wasm/host.goose`](file:///wasm/host.goose),
     [`wasm/snapshot.goose`](file:///wasm/snapshot.goose): instantiation,
@@ -83,7 +84,7 @@ cleanly alongside `goose-wing` (`core::`), `anser`, and `kiln`:
 Never port C/Rust/Go idioms (heap pointers, hash maps, dynamic scratch vectors,
 branchy multi-pass ASTs) blindly into Goose. Before editing hot code or adding
 a new data structure, run `python tools/goose_evolve.py analyze` (or
-`goose check --stats --bce-lines --stacks`) and answer these 5 questions:
+`goose check --stats --bce-lines --stacks`) and answer these 6 questions:
 
 1. **BCE by construction (`checkfree fn`)**: Can the data layout make bounds
    provable statically (power-of-two windows like `regs[fp..fp+256]` indexed by
@@ -139,10 +140,11 @@ UTF-8, endian, rotations, PRNG, clocks, LEB128, or IEEE-754 edge cases:
   `next_u64`.
 - `core/time/clock.goose`: `monotonic_now().nanos`, `wall_now_ns()`.
 - Public runtime lifecycle: `parse_module`, `jit_compile_module`, `jit_free`,
-  `instantiate`, `instantiate_with_globals`, `instantiate_with_host`,
-  `begin_export_call`, `step`, `jit_step`, `finish_export_call`, `call`,
-  `jit_call`, `snapshot_instance`, `restore_instance`, `fork_instance`,
-  `host_router_bind`, `host_router_resolve`, `vfs_add_dir`, `vfs_add_file`.
+  `instantiate`, `instantiate_with_globals`, `begin_export_call`, `step`,
+  `jit_step`, `finish_export_call`, `call`, `jit_call`, `snapshot_instance`,
+  `restore_instance`, `fork_instance`, `host_router_register`,
+  `host_router_register_typed`, `host_router_resolve`, `bind_module_imports`,
+  `vfs_add_preopen_dir`, `vfs_add_file`.
 
 ## Verified Goose language rules and compiler idioms
 
@@ -167,5 +169,34 @@ UTF-8, endian, rotations, PRNG, clocks, LEB128, or IEEE-754 edge cases:
   `var committed = false; defer if !committed { ... };`.
 - **`print` spacing**: `print(a, b)` concatenates without spaces; pass explicit
   `" "` separators.
+
+## Logbook, known traps, and scope rules
+
+- **NO-SLICE repo**: flat 8B IR (`wasm/ir.goose`) and caller-owned Sans-IO
+  `ExecState` / `step()` / `jit_step()` already exist. Do not add a parallel
+  slice or rename public APIs without approval.
+- **Build/config boundaries**: `gosling.build` compiles `shim/simd.c`,
+  `shim/jit.c` (`c_flags_cc_windows = ["-mstackrealign", "-Wl,--stack,4194304"]`)
+  and excludes `scratch, vendor, tools, bench`. `.litconfig` excludes
+  `vendor/, tools/, bench/, .gemini/, tests/fuzz/`. `clutch.toml` leaves
+  `default_profile` unset (`max_shard_mb = 4`, `lto = "none"`).
+- **Logbook contract**: run `just logbook` / `just logbook-check`
+  (`python tools/logbook.py --check`, CI job `lint-and-licensing`). Tags:
+  `// Defense(<class>):`, `// Invariant(<ref>):`, `// Quirk(<peer/OS>):` with
+  reason >= 15 chars and `Cost:` >= 15 chars; ASCII diagrams in lines 1-80 only;
+  zero `if/else` narration, zero AI buzzwords.
+- **Licensing & Ruff**: `tools/licensing.py` scans `git ls-files` and requires
+  `Copyright (c) 2026 The Anser Contributors` (stage new files before checking).
+  `ruff check tools/` enforces `py312` `UP`/`SIM` rules from `pyproject.toml`.
+- **Known latent traps (do not fix silently)**:
+  - `tools/test_runner.py:122` uses `os.environ.setdefault("GOOSE_CC", ...)`
+    (preserves `""`; `tools/audit_bench.py:44-48` already checks `not env.get`).
+  - `tools/gcc_noavx.cmd:5,11` uses `enabledelayedexpansion` over `%*` and omits
+    `-mno-avx -Wl,--stack,4194304` when invoking `clutch.exe`.
+  - `docs/design/coroutines_wasm.md` (`execute_coro`) is unimplemented.
+  - `ROADMAP.md` notes external `anser/ROADMAP.md` is not stored in this repo.
+- **Scope rules**: do NOT delete old tests until consolidated suites pass
+  (`docs/test_consolidation_plan.md`); do NOT silence `SKIP`s; do NOT modify
+  unrelated files.
 
 See [`.agents/AGENTS.md`](file:///.agents/AGENTS.md) for Part 2.

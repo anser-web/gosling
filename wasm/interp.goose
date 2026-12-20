@@ -44,7 +44,11 @@ fn run_ir_loop(
     var lpc = pc;
     var lfp = fp;
     var lcsp = csp;
+    // Defense(fuel-sentinel): Sets lfuel to 0x7FFFFFFFFFFFFFFF when fuel metering is disabled and only writes lfuel back when fuel_on is true.
+    // Cost: per-branch fuel_on conditionals in the hot loop or clobbering caller fuel when metering is off.
     var lfuel: u64 = if fuel_on { fuel } else { 0x7FFFFFFFFFFFFFFF };
+    // Invariant(bce-frame-windows): Requires consts.len >= 256 and cur_fp <= regs.len - MAX_FRAME_SLOTS so c256 and fregs have provable 256-slot lengths indexed by u8.
+    // Cost: Goose BCE keeps bounds checks on every register and constant read in the hot interpreter loop.
     guard consts.len >= 256 else {
         return TrapCode.InvalidTypeIndex, RUN_TRAP;
     }
@@ -766,6 +770,8 @@ fn run_ir_loop(
 
                 // ---- Linear memory loads & stores (1-cmp BCE-elided 64-bit checks) -
                 I32Load => {
+                    // Defense(mem-addr-overflow): Zero-extends both u32 base and u32 offset to i64 before checking eff >= 0 && eff <= mem.len - width.
+                    // Cost: 32-bit wrap-around on base + offset bypassing linear memory bounds checks on crafted guest pointers.
                     let base: i64 = fregs[ins.r1] as! u32;
                     let off:  i64 = ins.imm;
                     let eff = base + off;
@@ -774,6 +780,8 @@ fn run_ir_loop(
                     fregs[ins.r0] = (s[0]) | ((s[1] as u32) << 8) | ((s[2] as u32) << 16) | ((s[3] as u32) << 24);
                 },
                 I32LoadAdd => {
+                    // Quirk(wasm-fused-wrap32): Fused I32LoadAdd wraps (u32 base + u32 imm) in 32 bits before widening to i64 because compile_ops fuses only offset == 0 memargs.
+                    // Cost: non-fused loads wrapping 32-bit offset additions would hide out-of-bounds traps.
                     let eff: i64 = (fregs[ins.r1] as! u32) + ins.imm;
                     guard eff >= 0 && eff <= mem.len - 4 else { pc = lpc; fp = cur_fp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.MemoryOutOfBounds, RUN_TRAP; }
                     let s = mem[eff..eff + 4];
@@ -997,6 +1005,8 @@ fn run_ir_loop(
                 I32Sub => { fregs[ins.r0] = (fregs[ins.r1] as! u32) - (fregs[ins.r2] as! u32); },
                 I32Mul => { fregs[ins.r0] = (fregs[ins.r1] as! u32) * (fregs[ins.r2] as! u32); },
                 I32DivS => {
+                    // Quirk(goose-euclidean-div): Guards zero divisor and INT_MIN / -1 explicitly then delegates to wasm_div_rem_i32_s instead of Goose '/' and '%'.
+                    // Cost: Euclidean remainder signs differ from Wasm truncating division and INT_MIN / -1 traps host arithmetic.
                     let sa = (fregs[ins.r1] as! u32) as! i32;
                     let sb = (fregs[ins.r2] as! u32) as! i32;
                     if sb == 0 { pc = lpc; fp = lfp; csp = lcsp; if fuel_on { fuel = lfuel; } return TrapCode.IntegerDivideByZero, RUN_TRAP; }
@@ -1051,6 +1061,8 @@ fn run_ir_loop(
                 I32XorShrUImm => { fregs[ins.r0] = (fregs[ins.r1] as! u32) ^ ((fregs[ins.r2] as! u32) >> (ins.imm & 31)); },
                 I32Eqz => { fregs[ins.r0] = if (fregs[ins.r1] as! u32) == 0 { 1 } else { 0 }; },
                 I32Clz => {
+                    // Quirk(goose-clz-width): Subtracts 32 from Goose clz(u) for non-zero u32 and returns 32 for zero because Goose clz counts 64-bit leading zeros.
+                    // Cost: i32.clz returns values inflated by 32 on non-zero operands and 64 on zero.
                     let u = fregs[ins.r1] as! u32;
                     fregs[ins.r0] = if u == 0 { 32 } else { (clz(u) - 32) as! u64 };
                 },
