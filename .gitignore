@@ -30,3 +30,6 @@ vendor/
 # clutch build artifacts
 .clutch-last-build.json
 .clutch-layout.json
+
+# Lean 4 / Lake build cache
+lean/.lake/

@@ -66,6 +66,23 @@ license-fix:
 lint:
     ruff check tools/
 
+# Regenerate Lean 4 verification models from Goose kernels via hiss
+lean-gen:
+    python tools/verify_lean.py
+
+# Check that committed Lean 4 models match hiss output
+lean-gen-check:
+    python tools/verify_lean.py --check
+
+# Build all Lean 4 proofs for gosling
+[unix]
+lean-proofs:
+    cd lean && lake build
+
+[windows]
+lean-proofs:
+    $env:PATH = "$env:USERPROFILE\.elan\bin;$env:PATH"; Set-Location lean; lake build
+
 # Compile C acceleration shims with strict warning flags
 [unix]
 shims:
