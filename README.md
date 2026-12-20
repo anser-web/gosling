@@ -209,33 +209,36 @@ just lint
 
 ## Formal verification
 
-`lean/` contains Lean 4 (`v4.37.1`) proofs over 21 Goose modules translated with
-[`hiss v0.2.0`](https://github.com/Lemon4ksan/hiss) (`--strict`). The generated
-models under `lean/GoslingProofs/Gen/` cover 224 unique functions (254
-parameterized `def` declarations including 30 shared helpers across imports).
-Nine proof modules under `lean/GoslingProofs/` (`BitLemmas.lean` plus eight
-`*Props.lean` files) establish 255 public theorems and 55 private helper
-theorems (310 total) with zero `sorry`, `axiom`, `native_decide`, `admit`,
-`unsafe`, `implemented_by`, `extern`, or `Mathlib` imports. No runtime `.goose`
-files changed.
+`lean/` contains Lean 4 (`v4.37.1`) proofs over 24 Goose modules translated with
+[`hiss v0.3.1`](https://github.com/Lemon4ksan/hiss) (`--strict`, plus
+`--bounded-loops` on `core/bytes/utf8.goose` and `wasm/vfs.goose`). The generated
+models under `lean/GoslingProofs/Gen/` cover 240 unique functions (276
+parameterized `def` declarations including 36 shared helpers across imports).
+Eleven proof modules under `lean/GoslingProofs/` (`BitLemmas.lean` plus ten
+`*Props.lean` files) establish 321 public theorems and 62 private helper
+theorems (383 total). The Lean sources contain zero `sorry`, `axiom`,
+`native_decide`, `admit`, `unsafe`, `implemented_by`, `extern`, or `Mathlib`
+imports. No runtime `.goose` files changed.
 
 | Proof module | Generated models | Properties proved |
 | :--- | :--- | :--- |
 | `ArithmeticProps.lean` | `Arithmetic` | Saturating `add`/`sub`/`mul`/`shl`, checked `add`, Euclidean `div`/`rem` (`div_zero`, range, identity), `fast_mod_reduce_i32` |
 | `BitLemmas.lean` | `Hiss` bridge | `BitVec` shift, mask, and cast lemmas shared across proofs |
-| `BitsRandomProps.lean` | `Bits`, `Random`, `Bytes` | Rotate roundtrips and mod bounds, `is_pow2`, `bswap` involutions and byte extraction, `splitmix64` seed step, nonzero `xoroshiro64` seeds, Lemire `fast_range_biased_u32`, `find_crlf` base cases |
-| `CodecProps.lean` | `Leb128`, `Bits`, `Bytes`, `Decode`, `Types`, `Random` | LEB128 bounds and overflow vectors, LE/BE `bswap` and 24-bit bounds, `next_pow2` clamping and boundary values, `is_pure_ascii`/`validate_utf8` empty base cases, section order, valtype decoding, `new_wyrand` nonzero seed |
+| `BitsRandomProps.lean` | `Bits`, `Random`, `Bytes` | Rotate roundtrips and mod bounds, `is_pow2`, `bswap` involutions and byte extraction, `splitmix64` seed step, nonzero `xoroshiro64` seeds, `next_star_u32` output/zero/nonzero invariants, Lemire `fast_range_biased_u32`, `find_crlf` base cases and bounded-loop pair match |
+| `CodecProps.lean` | `Leb128`, `Bits`, `Bytes`, `Decode`, `Types`, `Random` | LEB128 bounds and overflow vectors, LE/BE `bswap` and 24-bit bounds, general `next_pow2_u32`/`next_pow2_u64` specs plus clamping and boundary values, `is_pure_ascii`/`validate_utf8` empty base cases, section order, valtype decoding, `new_wyrand` nonzero seed |
 | `CtProps.lean` | `Ct` | Constant-time zero/eq/lt/gt checks, masks, selects, `min`/`max`, `ct_abs_i64`, `clamp` bounds |
-| `JitMetaProps.lean` | `IrBuilder`, `CompileSimd`, `Linker`, `Jit`, `JitLoop`, `JitRegcache`, `JitX64` | Natural alignment and IR fuel byte bounds, SIMD mem align/lanes, `mem0` load/store kind injectivity, JIT op predicates, register-cache GPR bit/phys invariants, `x64_align_nops` and `x64_popcnt` helpers |
-| `JitX64Props.lean` | `JitX64`, `JitEmit`, `JitRegcache` | Little-endian emitters, REX/ModRM/SIB/VEX encoding, `mov`/`xmm_mov`/`vzeroupper`/`alu_ri`, branch displacement offsets, fast-CSP/frame/jmp-pc emitters, register-cache offsets and XMM bit invariants |
+| `InterpProps.lean` | `Interp`, `InterpCold`, `IrBuilder`, `Jit`, `Linker`, `Types` | `interp_const64` fast path and OOB zero, `charge_bulk_fuel` branches, `fail_exec` trap deactivation, `map_u32`, `jit_is_leader`/`jit_is_loop_head` defaults and agreement, `as_i32`/`u32`/`i64`/`u64` roundtrips, `func_type_equals`, `decode_memarg` validation and Memory64 flag |
+| `JitMetaProps.lean` | `IrBuilder`, `CompileSimd`, `Linker`, `Jit`, `JitLoop`, `JitRegcache`, `JitX64` | Natural alignment and IR fuel byte bounds, SIMD mem align/lanes, `mem0` load/store kind injectivity, JIT op predicates, register-cache GPR bit/phys and `rc_pick_slot` invariants, `x64_align_nops` and `x64_popcnt` helpers |
+| `JitX64Props.lean` | `JitX64`, `JitEmit`, `JitRegcache` | Little-endian emitters, REX/ModRM/SIB/VEX encoding, `mov`/`xmm_mov`/`vzeroupper`/`alu_ri`, branch displacement offsets, fast-CSP/frame/jmp-pc emitters, `jit_callee_zero_mask` conservative `0xFF` fallbacks, register-cache offsets and XMM bit invariants |
 | `SimdProps.lean` | `SimdExec` | `v128` pack/get/set roundtrips, `i8`/`i16` saturation, lane8 ops, `all_true`/`bitmask`, `swizzle`/`shuffle`, unary and binary lane ops |
+| `VfsProps.lean` | `Vfs`, `Bytes` | `vfs_validate_rel_path` empty/length/slash/backslash guards, traversal/control-byte/invalid-UTF-8 rejections, valid path vectors, `is_pure_ascii`, `find_crlf`, and `validate_utf8` overlong/surrogate/4-byte/truncation checks |
 | `WasmRuntimeProps.lean` | `Types`, `State`, `Linker`, `Host`, `Module`, `Wasi` | Value/ref encoding roundtrips, signed Wasm `div`/`rem` trap and overflow specs, `trunc_status_to_trap`, fuel charging, `remap_ref_qual`, export/host hash domain separation, WASI `fd_close`/`fd_seek`/`poll_oneoff`/`sock_*` specs |
 
 ```bash
 # Regenerate Lean 4 models from Goose kernels via hiss
 just lean-gen
 
-# Verify committed Gen/*.lean files match hiss v0.2.0
+# Verify committed Gen/*.lean files match hiss v0.3.1
 just lean-gen-check
 
 # Build all Lean 4 proofs (or run: cd lean && lake build GoslingProofs)
@@ -243,16 +246,20 @@ just lean-proofs
 ```
 
 `tools/verify_lean.py` checks `HISS_BIN`, a local `bin/hiss`, or downloads the
-pinned `hiss v0.2.0` release archive after SHA-256 verification. CI runs both
-`python tools/verify_lean.py --check` and `leanprover/lean-action@v1` in
-`.github/workflows/lean.yml`.
+pinned `hiss v0.3.1` release archive after SHA-256 verification. In `--check`
+mode, it also rejects unexpected extra `*.lean` files in
+`lean/GoslingProofs/Gen/`. CI runs `python tools/verify_lean.py --check` and
+`leanprover/lean-action@v1` in `.github/workflows/lean.yml`.
 
-Scope limits in `hiss v0.2.0`: `while` loops in `core/bytes/utf8.goose`
-(`is_pure_ascii`, `find_crlf`, `validate_utf8`) and `wasm/jit_x64.goose`
-(`x64_align_nops`) lower to `partial` `Lean.Loop.forIn`, so proofs cover their
-early-exit base cases. `Hiss.clzAux` is `private` in `hiss v0.2.0`, so
-`next_pow2_u32` and `next_pow2_u64` verify `<= 1` clamping, high-bit saturation,
-and concrete boundary values. No bugs turned up in the translated kernels.
+Scope limits in `hiss v0.3.1`: `core/bytes/utf8.goose` and `wasm/vfs.goose`
+translate with `--bounded-loops` and no `partial` loops. The decrementing
+`while` loop in `x64_align_nops` (`wasm/jit_x64.goose`) still lowers to
+`Lean.Loop.forIn`, so its proofs cover the non-power-of-two, `0`, `1`, and `3`
+alignment cases. Public `Hiss.clzAux` now enables general `next_pow2_u32` and
+`next_pow2_u64` proofs. Fourteen remaining `wasm/*.goose` files wait on
+`hiss v0.4.0` features (mutable `Struct&` with slice/arena fields, mutable
+`u8[:]` slice writes, generic `<B>` append functions, `defer`, floating point,
+and `mul_wide_u64`). No bugs turned up in the translated kernels.
 
 ## License
 

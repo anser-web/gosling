@@ -22,20 +22,20 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-HISS_VERSION = "v0.2.0"
+HISS_VERSION = "v0.3.1"
 HISS_RELEASE_BASE = f"https://github.com/Lemon4ksan/hiss/releases/download/{HISS_VERSION}"
 HISS_ASSETS: dict[str, tuple[str, str]] = {
     "linux-x64": (
         f"hiss-{HISS_VERSION}-linux-x64.tar.gz",
-        "66fcdf4120759b1649d5389d6b55a2f0a4def208d1c66357ff59faa470196c0d",
+        "83cd8ea2002ca86205ad1b65f957e5d876d208b7e51bd0bb7d07337f802c68c8",
     ),
     "macos-arm64": (
         f"hiss-{HISS_VERSION}-macos-arm64.tar.gz",
-        "51f7c39fe565e4035cb07684cc64019160e064f031ff2b660e4e1602f59ff56d",
+        "6ef3613acdf96bdaa14ece3f1985b54132420cc70a0a18e08e2c2f9108be4350",
     ),
     "windows-x64": (
         f"hiss-{HISS_VERSION}-windows-x64.zip",
-        "db36e3807cb855c46c782b4324ab02c2a6ffa690710954367798e677e9b64d40",
+        "5c3c14f9f06d9933e873e9a4cf5322a3c847051a4b0890fe369f2ccc21392be0",
     ),
 }
 
@@ -93,15 +93,25 @@ TARGETS: list[tuple[str, str, str, list[str]]] = [
         "GoslingProofs.Gen.Random",
         "Random.lean",
         [
+            "--follow-imports",
             "--fn",
-            "splitmix64,new_wyrand,new_xoroshiro64_star_star,new_xoroshiro64,fast_range_biased_u32",
+            ",".join(
+                [
+                    "splitmix64",
+                    "new_wyrand",
+                    "new_xoroshiro64_star_star",
+                    "new_xoroshiro64",
+                    "next_star_u32",
+                    "fast_range_biased_u32",
+                ]
+            ),
         ],
     ),
     (
         "core/bytes/utf8.goose",
         "GoslingProofs.Gen.Bytes",
         "Bytes.lean",
-        ["--follow-imports", "--fn", "is_pure_ascii,find_crlf,validate_utf8"],
+        ["--follow-imports", "--bounded-loops", "--fn", "is_pure_ascii,find_crlf,validate_utf8"],
     ),
     (
         "wasm/leb128.goose",
@@ -132,6 +142,11 @@ TARGETS: list[tuple[str, str, str, list[str]]] = [
                     "val_funcref",
                     "val_externref",
                     "val_null_ref",
+                    "func_type_equals",
+                    "as_i32",
+                    "as_u32",
+                    "as_i64",
+                    "as_u64",
                 ]
             ),
         ],
@@ -162,7 +177,7 @@ TARGETS: list[tuple[str, str, str, list[str]]] = [
         "wasm/ir_builder.goose",
         "GoslingProofs.Gen.IrBuilder",
         "IrBuilder.lean",
-        ["--follow-imports", "--fn", "mem_natural_align_log2,ir_fuel_byte"],
+        ["--follow-imports", "--fn", "mem_natural_align_log2,ir_fuel_byte,decode_memarg"],
     ),
     (
         "wasm/compile_simd.goose",
@@ -202,13 +217,17 @@ TARGETS: list[tuple[str, str, str, list[str]]] = [
         "wasm/linker.goose",
         "GoslingProofs.Gen.Linker",
         "Linker.lean",
-        ["--follow-imports", "--fn", "mem0_load_kind,mem0_store_kind,remap_ref_qual"],
+        ["--follow-imports", "--fn", "mem0_load_kind,mem0_store_kind,remap_ref_qual,map_u32"],
     ),
     (
         "wasm/jit.goose",
         "GoslingProofs.Gen.Jit",
         "Jit.lean",
-        ["--follow-imports", "--fn", "jit_is_cold_op,jit_op_category"],
+        [
+            "--follow-imports",
+            "--fn",
+            "jit_is_cold_op,jit_op_category,jit_is_leader,jit_is_loop_head",
+        ],
     ),
     (
         "wasm/jit_loop.goose",
@@ -233,6 +252,7 @@ TARGETS: list[tuple[str, str, str, list[str]]] = [
                     "rc_xmm_phys",
                     "rc_xmm_prot_bit",
                     "rc_store_xmm",
+                    "rc_pick_slot",
                 ]
             ),
         ],
@@ -252,6 +272,7 @@ TARGETS: list[tuple[str, str, str, list[str]]] = [
                     "jit_emit_update_fast_csp_limit",
                     "jit_emit_frame_ptr",
                     "jit_emit_jmp_pc_eax",
+                    "jit_callee_zero_mask",
                 ]
             ),
         ],
@@ -316,6 +337,24 @@ TARGETS: list[tuple[str, str, str, list[str]]] = [
                 ]
             ),
         ],
+    ),
+    (
+        "wasm/vfs.goose",
+        "GoslingProofs.Gen.Vfs",
+        "Vfs.lean",
+        ["--follow-imports", "--bounded-loops", "--fn", "vfs_validate_rel_path"],
+    ),
+    (
+        "wasm/interp.goose",
+        "GoslingProofs.Gen.Interp",
+        "Interp.lean",
+        ["--follow-imports", "--fn", "interp_const64"],
+    ),
+    (
+        "wasm/interp_cold.goose",
+        "GoslingProofs.Gen.InterpCold",
+        "InterpCold.lean",
+        ["--follow-imports", "--fn", "charge_bulk_fuel,fail_exec"],
     ),
 ]
 
@@ -476,6 +515,11 @@ def main() -> int:
                     )
                     sys.stdout.writelines(diff)
                     mismatches += 1
+        expected_names = {out_name for _, _, out_name, _ in TARGETS}
+        for extra_file in sorted(gen_dir.glob("*.lean")):
+            if extra_file.name not in expected_names:
+                print(f"UNEXPECTED GENERATED: {extra_file.relative_to(repo_root)}")
+                mismatches += 1
         if mismatches:
             print(f"\nFAIL: {mismatches} generated Lean file(s) out of date.")
             return 1

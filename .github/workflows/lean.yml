@@ -23,7 +23,7 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Verify committed Gen modules match hiss v0.2.0
+      - name: Verify committed Gen modules match hiss v0.3.1
         run: |
           python tools/verify_lean.py --check
 

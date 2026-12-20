@@ -422,8 +422,267 @@ theorem read_be_u24_lt_2p24 (b0 b1 b2 : UInt8) :
   simp only [shl_u32_nat_bv, show 8 % 32 = 8 by omega, show 16 % 32 = 16 by omega, BitVec.toNat_or]
   exact Nat.or_lt_two_pow (Nat.or_lt_two_pow h0lt h1lt) h2lt
 
+-- General next_pow2_u32 / next_pow2_u64 specifications (using public Hiss.clzAux from v0.3.0)
+
+private theorem clzAux_pos_bounds (n bit acc : Nat) (hpos : 0 < n) (hlt : n < 2 ^ bit) :
+    let d := Hiss.clzAux n bit acc - acc
+    d < bit ∧ 2 ^ (bit - d - 1) ≤ n ∧ n < 2 ^ (bit - d) := by
+  induction bit generalizing acc with
+  | zero =>
+      simp at hlt; omega
+  | succ b ih =>
+      unfold Hiss.clzAux
+      have hdiv : n >>> b = n / 2 ^ b := Nat.shiftRight_eq_div_pow n b
+      have hbit_lt : n / 2 ^ b < 2 := Nat.div_lt_of_lt_mul (by
+        rwa [← Nat.pow_succ])
+      by_cases hz : (n >>> b) &&& 1 = 0
+      · have hb0 : n / 2 ^ b = 0 := by
+          rw [hdiv, Nat.and_one_is_mod] at hz
+          generalize n / 2 ^ b = q at hbit_lt hz; omega
+        have hn_lt : n < 2 ^ b := Nat.lt_of_div_eq_zero (Nat.pow_pos (by omega)) hb0
+        have hif : ((n >>> b) &&& 1 == 0) = true := beq_iff_eq.mpr hz
+        simp only [hif, ↓reduceIte]
+        have hge : acc + 1 ≤ Hiss.clzAux n b (acc + 1) := Hiss.clzAux_ge n b (acc + 1)
+        obtain ⟨hd_lt, hlo, hhi⟩ := ih (acc + 1) hn_lt
+        have hd_eq : Hiss.clzAux n b (acc + 1) - acc = (Hiss.clzAux n b (acc + 1) - (acc + 1)) + 1 := by
+          omega
+        refine ⟨by omega, ?_, ?_⟩
+        · have : b + 1 - (Hiss.clzAux n b (acc + 1) - acc) - 1 =
+              b - (Hiss.clzAux n b (acc + 1) - (acc + 1)) - 1 := by omega
+          rw [this]; exact hlo
+        · have : b + 1 - (Hiss.clzAux n b (acc + 1) - acc) =
+              b - (Hiss.clzAux n b (acc + 1) - (acc + 1)) := by omega
+          rw [this]; exact hhi
+      · have hb1 : n / 2 ^ b = 1 := by
+          rw [hdiv, Nat.and_one_is_mod] at hz
+          generalize n / 2 ^ b = q at hbit_lt hz; omega
+        have hif : ((n >>> b) &&& 1 == 0) = false := beq_eq_false_iff_ne.mpr hz
+        simp only [hif, Bool.false_eq_true, ↓reduceIte]
+        have hge_pow : 2 ^ b ≤ n := by
+          have := Nat.div_mul_le_self n (2 ^ b)
+          rw [hb1, Nat.one_mul] at this; exact this
+        simp only [Nat.sub_self, Nat.sub_zero]
+        exact ⟨by omega, hge_pow, hlt⟩
+
+private theorem clz_shift_bounds_64 (n : Nat) (kmax : Nat) (hk : 1 ≤ kmax) (hkm : kmax ≤ 63)
+    (hpos : 0 < n) (hlt : n < 2 ^ kmax) :
+    let lz := Hiss.clz (UInt64.ofNat n)
+    let k := 64 - lz.toInt.toNat
+    1 ≤ k ∧ k ≤ kmax ∧ 2 ^ (k - 1) ≤ n ∧ n < 2 ^ k := by
+  have hpow_le : 2 ^ kmax ≤ 2 ^ 64 := Nat.pow_le_pow_right (by omega) (by omega)
+  have hlt64 : n < 2 ^ 64 := by omega
+  have htoNat : (UInt64.ofNat n).toNat = n := by
+    change n % 2 ^ 64 = n; exact Nat.mod_eq_of_lt hlt64
+  have hge := Hiss.clzAux_ge n 64 0
+  have hle := Hiss.clzAux_le n 64 0
+  have hlz_int : (Hiss.clz (UInt64.ofNat n)).toInt = (Hiss.clzAux n 64 0 : Int) := by
+    unfold Hiss.clz; rw [htoNat]
+    exact Hiss.int64_toInt_ofNat_lt (by omega)
+  obtain ⟨hd_lt, hlo, hhi⟩ := clzAux_pos_bounds n 64 0 hpos hlt64
+  simp only [Nat.sub_zero] at hd_lt hlo hhi
+  have hlz_nat : (Hiss.clz (UInt64.ofNat n)).toInt.toNat = Hiss.clzAux n 64 0 := by
+    rw [hlz_int]; omega
+  refine ⟨by rw [hlz_nat]; omega, ?_, ?_, ?_⟩
+  · by_cases hgt : kmax < 64 - Hiss.clzAux n 64 0
+    · exfalso
+      have : 2 ^ kmax ≤ 2 ^ (64 - Hiss.clzAux n 64 0 - 1) :=
+        Nat.pow_le_pow_right (by omega) (by omega)
+      omega
+    · rw [hlz_nat]; omega
+  · rw [hlz_nat]; exact hlo
+  · rw [hlz_nat]; exact hhi
+
+private theorem pow2_u32_shl_eq (k : Nat) (hk : k ≤ 31) :
+    (Hiss.shl (1 : UInt32) (UInt32.ofNat k)).toNat = 2 ^ k := by
+  have h := congrArg BitVec.toNat (shl_u32_u32_bv (1 : UInt32) (UInt32.ofNat k))
+  change (Hiss.shl (1 : UInt32) (UInt32.ofNat k)).toNat =
+    ((1 : BitVec 32) <<< ((UInt32.ofNat k).toBitVec % 32).toNat).toNat at h
+  have hkmod : ((UInt32.ofNat k).toBitVec % 32).toNat = k := by
+    rw [BitVec.toNat_umod]; change (k % 2 ^ 32) % 32 = k
+    rw [Nat.mod_eq_of_lt (by omega)]; exact Nat.mod_eq_of_lt (by omega)
+  rw [h, hkmod, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+  change (1 * 2 ^ k) % 2 ^ 32 = 2 ^ k
+  rw [Nat.one_mul]
+  exact Nat.mod_eq_of_lt (Nat.pow_lt_pow_right (by omega) (by omega))
+
+private theorem pow2_u64_shl_eq (k : Nat) (hk : k ≤ 63) :
+    (Hiss.shl (1 : UInt64) (UInt64.ofNat k)).toNat = 2 ^ k := by
+  have h := congrArg BitVec.toNat (shl_u64_u64_bv (1 : UInt64) (UInt64.ofNat k))
+  change (Hiss.shl (1 : UInt64) (UInt64.ofNat k)).toNat =
+    ((1 : BitVec 64) <<< ((UInt64.ofNat k).toBitVec % 64).toNat).toNat at h
+  have hkmod : ((UInt64.ofNat k).toBitVec % 64).toNat = k := by
+    rw [BitVec.toNat_umod]; change (k % 2 ^ 64) % 64 = k
+    rw [Nat.mod_eq_of_lt (by omega)]; exact Nat.mod_eq_of_lt (by omega)
+  rw [h, hkmod, BitVec.toNat_shiftLeft, Nat.shiftLeft_eq]
+  change (1 * 2 ^ k) % 2 ^ 64 = 2 ^ k
+  rw [Nat.one_mul]
+  exact Nat.mod_eq_of_lt (Nat.pow_lt_pow_right (by omega) (by omega))
+
+theorem next_pow2_u32_spec (x : UInt32) (hlo : 2 ≤ x.toNat) (hhi : x.toNat ≤ 0x80000000) :
+    let r := Gen.Bits.next_pow2_u32 x
+    x.toNat ≤ r.toNat ∧ r.toNat < 2 * x.toNat ∧ Gen.Bits.is_pow2_u32 r = true := by
+  have hn1 : ¬ (x ≤ 1) := fun h => by
+    have := UInt32.le_iff_toNat_le.mp h; change x.toNat ≤ 1 at this; omega
+  have hn2 : ¬ (x > 0x80000000) := fun h => by
+    have := UInt32.lt_iff_toNat_lt.mp h; change 0x80000000 < x.toNat at this; omega
+  have hsub : (x - 1).toNat = x.toNat - 1 := by
+    change (x.toBitVec - 1#32).toNat = x.toNat - 1
+    rw [BitVec.toNat_sub]
+    have hx := x.toBitVec.isLt
+    change (2 ^ 32 - 1 + x.toNat) % 2 ^ 32 = x.toNat - 1
+    omega
+  have hcast : (Hiss.cast (x - 1) : UInt64) = UInt64.ofNat (x.toNat - 1) := by
+    apply uint64_ext_toNat
+    rw [Hiss.cast_u32_u64_eq]
+    change ((x - 1).toBitVec.setWidth 64).toNat = (x.toNat - 1) % 2 ^ 64
+    rw [BitVec.toNat_setWidth]; change (x - 1).toNat % 2 ^ 64 = _; rw [hsub]
+  have hlt31 : x.toNat - 1 < 2 ^ 31 := by omega
+  obtain ⟨hk1, hk31, hklo, hkhi⟩ :=
+    clz_shift_bounds_64 (x.toNat - 1) 31 (by omega) (by omega) (by omega) hlt31
+  let lz := Hiss.clz (UInt64.ofNat (x.toNat - 1))
+  let k := 64 - lz.toInt.toNat
+  have hlz_bounds : 0 ≤ lz.toInt ∧ lz.toInt ≤ 64 :=
+    Hiss.clz_toInt_bounds (UInt64.ofNat (x.toNat - 1))
+  have hk_def : k = 64 - lz.toInt.toNat := rfl
+  have hk1' : 1 ≤ k := hk1
+  have hk31' : k ≤ 31 := hk31
+  have hklo' : 2 ^ (k - 1) ≤ x.toNat - 1 := hklo
+  have hkhi' : x.toNat - 1 < 2 ^ k := hkhi
+  have hcast_k : (Hiss.cast ((64 : Int64) - lz) : UInt32) = UInt32.ofNat k := by
+    apply uint32_ext_toNat
+    have hdiff : ((64 : Int64) - lz).toInt = (k : Int) := by
+      rw [Int64.toInt_sub]
+      change (64 - lz.toInt).bmod (2 ^ 64) = (k : Int)
+      rw [Int.bmod_eq_of_le (by omega) (by omega)]
+      omega
+    have hnat64 : ((64 : Int64) - lz).toBitVec.toNat = k := by
+      have hlt_64 : ((64 : Int64) - lz).toBitVec.toNat < 2 ^ 64 := ((64 : Int64) - lz).toBitVec.isLt
+      change ((64 : Int64) - lz).toBitVec.toInt = (k : Int) at hdiff
+      rw [BitVec.toInt_eq_toNat_bmod] at hdiff
+      unfold Int.bmod at hdiff
+      dsimp only at hdiff
+      split at hdiff <;> omega
+    have hclz_eq : (Hiss.cast ((64 : Int64) - lz) : UInt32) = UInt32.ofBitVec (BitVec.ofInt 32 (k : Int)) := by
+      change UInt32.ofBitVec (BitVec.ofInt 32 (((64 : Int64) - lz).toInt)) = _
+      rw [hdiff]
+    have hnat32 : (UInt32.ofBitVec (BitVec.ofInt 32 (k : Int))).toNat = (UInt32.ofNat k).toNat := by
+      change (BitVec.ofInt 32 (k : Int)).toNat = k % 2 ^ 32
+      rw [BitVec.toNat_ofInt]; omega
+    exact (congrArg UInt32.toNat hclz_eq).trans hnat32
+  have hr_eq : Gen.Bits.next_pow2_u32 x = Hiss.shl (1 : UInt32) (UInt32.ofNat k) := by
+    unfold Gen.Bits.next_pow2_u32
+    simp only [Id.run, pure, ite_eq_right hn1, ite_eq_right hn2, hcast]
+    exact congrArg (Hiss.shl (1 : UInt32)) hcast_k
+  have hr_nat : (Gen.Bits.next_pow2_u32 x).toNat = 2 ^ k := by
+    rw [hr_eq]; exact pow2_u32_shl_eq k hk31'
+  refine ⟨by rw [hr_nat]; omega, ?_, ?_⟩
+  · rw [hr_nat]
+    have hpow : 2 ^ k = 2 * 2 ^ (k - 1) := by
+      have hk_eq : k = (k - 1) + 1 := by omega
+      calc 2 ^ k = 2 ^ ((k - 1) + 1) := congrArg (2 ^ ·) hk_eq
+        _ = 2 ^ (k - 1) * 2 := Nat.pow_succ 2 (k - 1)
+        _ = 2 * 2 ^ (k - 1) := Nat.mul_comm _ _
+    rw [hpow]; omega
+  · unfold Gen.Bits.is_pow2_u32
+    have hne : Gen.Bits.next_pow2_u32 x ≠ 0 := by
+      intro hz; rw [hz] at hr_nat
+      have hp := Nat.pow_pos (a := 2) (n := k) (by omega)
+      change 0 = 2 ^ k at hr_nat; omega
+    have hand : (Gen.Bits.next_pow2_u32 x &&& (Gen.Bits.next_pow2_u32 x - 1)) = 0 := by
+      apply uint32_ext_toNat
+      have hrsub : (Gen.Bits.next_pow2_u32 x - 1).toNat = 2 ^ k - 1 := by
+        change ((Gen.Bits.next_pow2_u32 x).toBitVec - 1#32).toNat = 2 ^ k - 1
+        rw [BitVec.toNat_sub]
+        change (2 ^ 32 - 1 + (Gen.Bits.next_pow2_u32 x).toNat) % 2 ^ 32 = 2 ^ k - 1
+        rw [hr_nat]
+        have hp := Nat.pow_pos (a := 2) (n := k) (by omega)
+        have hle32 : 2 ^ k < 2 ^ 32 := Nat.pow_lt_pow_right (by omega) (by omega)
+        rw [show 2 ^ 32 - 1 + 2 ^ k = (2 ^ k - 1) + 2 ^ 32 by omega, Nat.add_mod_right,
+          Nat.mod_eq_of_lt (by omega)]
+      change (Gen.Bits.next_pow2_u32 x).toNat &&& (Gen.Bits.next_pow2_u32 x - 1).toNat = 0
+      rw [hr_nat, hrsub, Nat.and_two_pow_sub_one_eq_mod, Nat.mod_self]
+    simp [hne, hand]
+
+theorem next_pow2_u64_spec (x : UInt64) (hlo : 2 ≤ x.toNat) (hhi : x.toNat ≤ 0x8000000000000000) :
+    let r := Gen.Bits.next_pow2_u64 x
+    x.toNat ≤ r.toNat ∧ r.toNat < 2 * x.toNat ∧ Gen.Bits.is_pow2_u64 r = true := by
+  have hn1 : ¬ (x ≤ 1) := fun h => by
+    have := UInt64.le_iff_toNat_le.mp h; change x.toNat ≤ 1 at this; omega
+  have hn2 : ¬ (x > 0x8000000000000000) := fun h => by
+    have := UInt64.lt_iff_toNat_lt.mp h; change 0x8000000000000000 < x.toNat at this; omega
+  have hsub : x - 1 = UInt64.ofNat (x.toNat - 1) := by
+    apply uint64_ext_toNat
+    change (x.toBitVec - 1#64).toNat = (x.toNat - 1) % 2 ^ 64
+    rw [BitVec.toNat_sub]
+    have hx := x.toBitVec.isLt
+    change (2 ^ 64 - 1 + x.toNat) % 2 ^ 64 = (x.toNat - 1) % 2 ^ 64
+    omega
+  have hlt63 : x.toNat - 1 < 2 ^ 63 := by omega
+  obtain ⟨hk1, hk63, hklo, hkhi⟩ :=
+    clz_shift_bounds_64 (x.toNat - 1) 63 (by omega) (by omega) (by omega) hlt63
+  let lz := Hiss.clz (UInt64.ofNat (x.toNat - 1))
+  let k := 64 - lz.toInt.toNat
+  have hlz_bounds : 0 ≤ lz.toInt ∧ lz.toInt ≤ 64 :=
+    Hiss.clz_toInt_bounds (UInt64.ofNat (x.toNat - 1))
+  have hk_def : k = 64 - lz.toInt.toNat := rfl
+  have hk1' : 1 ≤ k := hk1
+  have hk63' : k ≤ 63 := hk63
+  have hklo' : 2 ^ (k - 1) ≤ x.toNat - 1 := hklo
+  have hkhi' : x.toNat - 1 < 2 ^ k := hkhi
+  have hcast_k : (Hiss.cast ((64 : Int64) - lz) : UInt64) = UInt64.ofNat k := by
+    apply uint64_ext_toNat
+    have hdiff : ((64 : Int64) - lz).toInt = (k : Int) := by
+      rw [Int64.toInt_sub]
+      change (64 - lz.toInt).bmod (2 ^ 64) = (k : Int)
+      rw [Int.bmod_eq_of_le (by omega) (by omega)]
+      omega
+    have hnat64 : ((64 : Int64) - lz).toBitVec.toNat = k := by
+      have hlt_64 : ((64 : Int64) - lz).toBitVec.toNat < 2 ^ 64 := ((64 : Int64) - lz).toBitVec.isLt
+      change ((64 : Int64) - lz).toBitVec.toInt = (k : Int) at hdiff
+      rw [BitVec.toInt_eq_toNat_bmod] at hdiff
+      unfold Int.bmod at hdiff
+      dsimp only at hdiff
+      split at hdiff <;> omega
+    have hclz_eq : (Hiss.cast ((64 : Int64) - lz) : UInt64).toNat =
+        ((64 : Int64) - lz).toBitVec.toNat := by
+      rw [Hiss.cast_i64_u64_eq]; rfl
+    rw [hclz_eq, hnat64]
+    exact (Nat.mod_eq_of_lt (by omega : k < 2 ^ 64)).symm
+  have hr_eq : Gen.Bits.next_pow2_u64 x = Hiss.shl (1 : UInt64) (UInt64.ofNat k) := by
+    unfold Gen.Bits.next_pow2_u64
+    simp only [Id.run, pure, ite_eq_right hn1, ite_eq_right hn2, hsub]
+    exact congrArg (Hiss.shl (1 : UInt64)) hcast_k
+  have hr_nat : (Gen.Bits.next_pow2_u64 x).toNat = 2 ^ k := by
+    rw [hr_eq]; exact pow2_u64_shl_eq k hk63'
+  refine ⟨by rw [hr_nat]; omega, ?_, ?_⟩
+  · rw [hr_nat]
+    have hpow : 2 ^ k = 2 * 2 ^ (k - 1) := by
+      have hk_eq : k = (k - 1) + 1 := by omega
+      calc 2 ^ k = 2 ^ ((k - 1) + 1) := congrArg (2 ^ ·) hk_eq
+        _ = 2 ^ (k - 1) * 2 := Nat.pow_succ 2 (k - 1)
+        _ = 2 * 2 ^ (k - 1) := Nat.mul_comm _ _
+    rw [hpow]; omega
+  · unfold Gen.Bits.is_pow2_u64
+    have hne : Gen.Bits.next_pow2_u64 x ≠ 0 := by
+      intro hz; rw [hz] at hr_nat
+      have hp := Nat.pow_pos (a := 2) (n := k) (by omega)
+      change 0 = 2 ^ k at hr_nat; omega
+    have hand : (Gen.Bits.next_pow2_u64 x &&& (Gen.Bits.next_pow2_u64 x - 1)) = 0 := by
+      apply uint64_ext_toNat
+      have hrsub : (Gen.Bits.next_pow2_u64 x - 1).toNat = 2 ^ k - 1 := by
+        change ((Gen.Bits.next_pow2_u64 x).toBitVec - 1#64).toNat = 2 ^ k - 1
+        rw [BitVec.toNat_sub]
+        change (2 ^ 64 - 1 + (Gen.Bits.next_pow2_u64 x).toNat) % 2 ^ 64 = 2 ^ k - 1
+        rw [hr_nat]
+        have hp := Nat.pow_pos (a := 2) (n := k) (by omega)
+        have hle64 : 2 ^ k < 2 ^ 64 := Nat.pow_lt_pow_right (by omega) (by omega)
+        rw [show 2 ^ 64 - 1 + 2 ^ k = (2 ^ k - 1) + 2 ^ 64 by omega, Nat.add_mod_right,
+          Nat.mod_eq_of_lt (by omega)]
+      change (Gen.Bits.next_pow2_u64 x).toNat &&& (Gen.Bits.next_pow2_u64 x - 1).toNat = 0
+      rw [hr_nat, hrsub, Nat.and_two_pow_sub_one_eq_mod, Nat.mod_self]
+    simp [hne, hand]
+
 -- next_pow2_u32 / next_pow2_u64 clamping & boundary specs
--- (Hiss.clzAux is private in hiss v0.2.0, so general log2 specs await a public Hiss.clz lemma.)
 
 theorem next_pow2_u32_le_one (x : UInt32) (h : x ≤ 1) :
     Gen.Bits.next_pow2_u32 x = 1 := by
@@ -477,8 +736,7 @@ theorem next_pow2_u64_boundaries :
     Gen.Bits.next_pow2_u64 0xFFFFFFFFFFFFFFFF = 0x8000000000000000 := by
   decide
 
--- UTF-8 & ASCII validation early-exit invariants (core/bytes/utf8.goose)
--- (Non-empty paths enter while loops lowered to partial Lean.Loop.forIn.)
+-- UTF-8 & ASCII validation early-exit invariants (core/bytes/utf8.goose, --bounded-loops)
 
 theorem is_pure_ascii_empty : Gen.Bytes.is_pure_ascii #[] = .ok true := by
   decide

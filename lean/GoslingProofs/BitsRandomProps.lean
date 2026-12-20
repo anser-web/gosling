@@ -17,10 +17,10 @@ open GoslingProofs.BitLemmas
 -- Rotate properties (Wasm i32.rotl / i32.rotr / i64.rotl / i64.rotr)
 
 private theorem rotl32_bv (x r : UInt32) :
-    (rotl32 x r).toBitVec =
+    (Gen.Bits.rotl32 x r).toBitVec =
       (x.toBitVec <<< ((r.toBitVec &&& 31) % 32)) |||
       (x.toBitVec >>> (((0 - r.toBitVec) &&& 31) % 32)) := by
-  unfold rotl32
+  unfold Gen.Bits.rotl32
   simp only [Id.run, pure, UInt32.toBitVec_or, shl_u32_u32_bv, shr_u32_u32_bv,
     UInt32.toBitVec_and, UInt32.toBitVec_sub, UInt32.toBitVec_ofNat, BitVec.ofNat_eq_ofNat]
 
@@ -130,7 +130,7 @@ private theorem mask_pair_64 (r : BitVec 32) :
   have := r.isLt; omega
 
 theorem rotl32_rotr32_inv (x r : UInt32) :
-    rotr32 (rotl32 x r) r = x := by
+    rotr32 (Gen.Bits.rotl32 x r) r = x := by
   apply uint32_ext_toBitVec
   rw [rotr32_bv, rotl32_bv]
   obtain ⟨hs, ht⟩ := mask_pair_32 r.toBitVec
@@ -138,19 +138,19 @@ theorem rotl32_rotr32_inv (x r : UInt32) :
   exact rotl_rotr_core 32 x.toBitVec _ _ hs ht
 
 theorem rotr32_rotl32_inv (x r : UInt32) :
-    rotl32 (rotr32 x r) r = x := by
+    Gen.Bits.rotl32 (rotr32 x r) r = x := by
   apply uint32_ext_toBitVec
   rw [rotl32_bv, rotr32_bv]
   obtain ⟨hs, ht⟩ := mask_pair_32 r.toBitVec
   rw [BitVec.ushiftRight_eq', BitVec.shiftLeft_eq', BitVec.ushiftRight_eq', BitVec.shiftLeft_eq']
   exact rotr_rotl_core 32 x.toBitVec _ _ hs ht
 
-theorem rotl32_zero (x : UInt32) : rotl32 x 0 = x := by
+theorem rotl32_zero (x : UInt32) : Gen.Bits.rotl32 x 0 = x := by
   apply uint32_ext_toBitVec
   rw [rotl32_bv]
   bv_decide
 
-theorem rotl32_mod_32 (x r : UInt32) : rotl32 x (r &&& 31) = rotl32 x r := by
+theorem rotl32_mod_32 (x r : UInt32) : Gen.Bits.rotl32 x (r &&& 31) = Gen.Bits.rotl32 x r := by
   apply uint32_ext_toBitVec
   rw [rotl32_bv, rotl32_bv, UInt32.toBitVec_and, UInt32.toBitVec_ofNat, BitVec.ofNat_eq_ofNat]
   have h1 : ((r.toBitVec &&& 31#32) &&& 31#32) = (r.toBitVec &&& 31#32) := by bv_decide
@@ -424,7 +424,65 @@ theorem fast_range_biased_u32_zero_range (word : UInt32) :
   change (((word.toBitVec.setWidth 64) * 0) >>> 32).setWidth 32 = 0
   simp
 
--- Byte CRLF scanner early-exit invariants (loop body lowers to partial Lean.Loop.forIn)
+-- xoroshiro64* step invariants (period preservation)
+
+theorem next_star_u32_output (rng : Xoroshiro64StarStar) :
+    (next_star_u32 rng).1 = rng.s0 * 0x9E3779BB := by
+  unfold next_star_u32
+  simp only [Id.run, pure]
+
+theorem next_star_u32_zero_fixed :
+    (next_star_u32 { s0 := 0, s1 := 0 }).2 = { s0 := 0, s1 := 0 } := by
+  decide
+
+theorem next_star_u32_preserves_nonzero (rng : Xoroshiro64StarStar)
+    (h : rng.s0 ≠ 0 ∨ rng.s1 ≠ 0) :
+    let st := (next_star_u32 rng).2
+    st.s0 ≠ 0 ∨ st.s1 ≠ 0 := by
+  intro st
+  change ((Gen.Random.rotl32 rng.s0 26 ^^^ (rng.s1 ^^^ rng.s0)) ^^^
+      Hiss.shl (rng.s1 ^^^ rng.s0) 9) ≠ 0 ∨
+    Gen.Random.rotl32 (rng.s1 ^^^ rng.s0) 13 ≠ 0
+  unfold Gen.Random.rotl32
+  have hbv :
+      (((rng.s0.toBitVec <<< ((26#32 &&& 31#32) % 32) |||
+          rng.s0.toBitVec >>> (((0#32 - 26#32) &&& 31#32) % 32)) ^^^
+        (rng.s1.toBitVec ^^^ rng.s0.toBitVec)) ^^^
+        ((rng.s1.toBitVec ^^^ rng.s0.toBitVec) <<< (9#32 % 32))) = 0#32 →
+      ((rng.s1.toBitVec ^^^ rng.s0.toBitVec) <<< ((13#32 &&& 31#32) % 32) |||
+        (rng.s1.toBitVec ^^^ rng.s0.toBitVec) >>> (((0#32 - 13#32) &&& 31#32) % 32)) = 0#32 →
+      rng.s0.toBitVec = 0#32 ∧ rng.s1.toBitVec = 0#32 := by
+    bv_decide
+  by_cases hs0 :
+      ((Gen.Random.rotl32 rng.s0 26 ^^^ (rng.s1 ^^^ rng.s0)) ^^^
+        Hiss.shl (rng.s1 ^^^ rng.s0) 9) = 0
+  · right
+    intro hs1
+    have h0' :
+        (((rng.s0.toBitVec <<< ((26#32 &&& 31#32) % 32) |||
+            rng.s0.toBitVec >>> (((0#32 - 26#32) &&& 31#32) % 32)) ^^^
+          (rng.s1.toBitVec ^^^ rng.s0.toBitVec)) ^^^
+          ((rng.s1.toBitVec ^^^ rng.s0.toBitVec) <<< (9#32 % 32))) = 0#32 := by
+      have := congrArg UInt32.toBitVec hs0
+      unfold Gen.Random.rotl32 at this
+      simp only [Id.run, pure, UInt32.toBitVec_xor, UInt32.toBitVec_or,
+        shl_u32_u32_bv, shr_u32_u32_bv, shl_u32_nat_bv, UInt32.toBitVec_and,
+        UInt32.toBitVec_sub, UInt32.toBitVec_ofNat, BitVec.ofNat_eq_ofNat] at this
+      exact this
+    have h1' :
+        ((rng.s1.toBitVec ^^^ rng.s0.toBitVec) <<< ((13#32 &&& 31#32) % 32) |||
+          (rng.s1.toBitVec ^^^ rng.s0.toBitVec) >>> (((0#32 - 13#32) &&& 31#32) % 32)) = 0#32 := by
+      have := congrArg UInt32.toBitVec hs1
+      simpa only [Id.run, pure, UInt32.toBitVec_xor, UInt32.toBitVec_or,
+        shl_u32_u32_bv, shr_u32_u32_bv, UInt32.toBitVec_and,
+        UInt32.toBitVec_sub, UInt32.toBitVec_ofNat, BitVec.ofNat_eq_ofNat] using this
+    obtain ⟨hz0, hz1⟩ := hbv h0' h1'
+    rcases h with hne | hne
+    · exact hne (uint32_ext_toBitVec hz0)
+    · exact hne (uint32_ext_toBitVec hz1)
+  · left; exact hs0
+
+-- Byte CRLF scanner invariants (bounded loop via hiss --bounded-loops)
 
 theorem find_crlf_empty : find_crlf #[] = .ok (-1) := by
   decide
@@ -434,5 +492,30 @@ theorem find_crlf_single (b : UInt8) : find_crlf #[b] = .ok (-1) := by
   have hsz : #[b].size = 1 := by simp
   rw [Hiss.len, hsz]
   rfl
+
+theorem find_crlf_pair (a b : UInt8) :
+    find_crlf #[a, b] = .ok (if a == 13 && b == 10 then 0 else -1) := by
+  unfold find_crlf
+  have hlen : Hiss.len (#[a, b] : Array UInt8) = 2 := by simp [Hiss.len]
+  have hg0 : Hiss.get (#[a, b] : Array UInt8) 0 = .ok a := by
+    rw [Hiss.get_of_bounds _ _ (by decide) (by simp)]; rfl
+  have hg1 : Hiss.get (#[a, b] : Array UInt8) 1 = .ok b := by
+    rw [Hiss.get_of_bounds _ _ (by decide) (by simp)]; rfl
+  have hfor : ∀ {β : Type} (n : Nat) (init : β) (f : Nat → β → Hiss.Res (ForInStep β)),
+      (forIn [:n] init f : Hiss.Res β) = forIn (List.range' 0 n) init f := by
+    intro β n init f
+    have h := Std.Legacy.Range.forIn_eq_forIn_range' (m := Hiss.Res) (r := [:n]) (init := init) (f := f)
+    simp [Std.Legacy.Range.size] at h ⊢
+  simp only [hlen, hfor, show Hiss.rangeCount 0 2 = 2 by decide,
+    show (2 : Int64) ≥ 2 by decide, decide_true, Bool.not_true,
+    List.range', List.forIn_cons, List.forIn_nil,
+    Int64.zero_add, Bind.bind, Except.bind, Pure.pure, Except.pure, hg0]
+  by_cases ha : a = 13
+  · subst ha
+    simp only [beq_self_eq_true, ↓reduceIte, Bool.true_and, hg1]
+    by_cases hb : b = 10
+    · subst hb; decide
+    · simp [beq_eq_false_iff_ne.mpr hb]
+  · simp [beq_eq_false_iff_ne.mpr ha]
 
 end GoslingProofs.BitsRandomProps
