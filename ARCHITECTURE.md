@@ -123,7 +123,7 @@ fall back transparently to the register-IR interpreter.
   registers (avoiding dirty-register flushes and store-to-load forwarding stalls
   while preserving bit-exact `OutOfFuel` semantics). Deeper recursion or any
   `RUN_COLD`/`OutOfFuel` exit (including `Throw`/`ThrowRef`) lazily materializes
-  native frames into `Instance.fast_frames` via `flush_native_stub`.
+  native frames into `Instance.fast_frames` via `jit_emit_flush_native_stub`.
 - **Exception handler leader marking** (`wasm/jit.goose`):
   `jit_build_leader_bits` marks every `ExnHandler.target_pc` as a basic-block
   leader so register caches flush cleanly and catch resume targets can be
@@ -181,9 +181,9 @@ Execution is decoupled from WASI, OS filesystems, and host policies via
   argument/return and guest memory helpers.
 - `WasiVfs` (`wasm/vfs.goose`): 100% Sans-IO in-memory preopened directory and
   file descriptor table implementing 11 WASI Preview 1 filesystem syscalls
-  (`fd_prestat_get`, `fd_prestat_dir_name`, `path_open`, `fd_read`, `fd_write`,
-  `fd_seek`, `fd_tell`, `fd_close`, `fd_filestat_get`, `path_filestat_get`,
-  `fd_readdir`) with strict path-traversal rejection, read-only mount guards,
+  (`fd_prestat_get`, `fd_prestat_dir_name`, `path_open`, `fd_fdstat_get`,
+  `fd_read`, `fd_write`, `fd_seek`, `fd_close`, `fd_filestat_get`,
+  `path_filestat_get`, `fd_readdir`) with strict path-traversal rejection, read-only mount guards,
   and per-VFS byte quotas.
 - `begin_export_call` and `finish_export_call` (`wasm/instance.goose`) accept
   explicit `base_fp` and `base_csp` offsets so host callbacks can run re-entrant
@@ -279,7 +279,7 @@ Execution is decoupled from WASI, OS filesystems, and host policies via
 ## Examples, CLI, and conformance tooling
 
 - `examples/gosling_cli.goose`: standalone CLI (`inspect`, `run`, `--jit`,
-  `--fuel`, `--max-pages`, `--arg`, `--env`, `--dir`, `--func`).
+  `--fuel`, `--export`, `-- args...`).
 - `examples/proxy_wasm_edge.goose`: zero-allocation-per-request Proxy-Wasm HTTP
   edge filter host running a real `clang -O2` `.wasm` module with `HostRouter`,
   `MemoryGrow` interception, and `OutOfFuel` DoS isolation.

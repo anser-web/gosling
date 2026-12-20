@@ -3,6 +3,10 @@
 Technical specification for integrating Gosling's WebAssembly virtual machine
 with Goose stackless coroutines.
 
+Status: Design proposal (unimplemented). Current execution uses the caller-driven
+Sans-IO `ExecState` / `step()` / `jit_step()` API in `wasm/state.goose` and
+`wasm/exec.goose`.
+
 ## 1. Context and problem statement
 
 Standard WebAssembly execution engines face a structural dilemma when running
@@ -149,12 +153,13 @@ coro fn execute_coro(vm: VM&, root_func_idx: u32) -> WasmWait resume WasmResume 
 
 ### 3.3 Zero allocation invariant across yields
 
-When `execute_coro` yields:
+When the proposed `execute_coro` (unimplemented) yields:
 
 1. State persistence: `vm.vs` (operand stack), `vm.cs` (call stack), and
    `vm.memory` (linear memory) reside in caller-provided buffers or pools
    outside the coroutine frame.
-2. Frame size: the `execute_coro` frame struct contains only:
+2. Frame size: the proposed `execute_coro` (unimplemented) frame struct would
+   contain only:
    - `vm: VM&` (pointer reference).
    - `root_func_idx: u32`.
    - Suspension label tag (e.g. `u16`).

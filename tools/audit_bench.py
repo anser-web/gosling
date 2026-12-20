@@ -41,10 +41,11 @@ def build_harness(tmp_dir: Path) -> Path:
     harness_src = ROOT / "tools" / "blackbox" / "harness.goose"
     env = os.environ.copy()
     cc_wrapper = ROOT / "tools" / ("gcc_noavx.cmd" if os.name == "nt" else "clutch_cc.sh")
-    if cc_wrapper.exists():
-        env.setdefault("GOOSE_CC", str(cc_wrapper))
-    elif os.name == "nt":
-        env.setdefault("GOOSE_CC", "gcc")
+    if not env.get("GOOSE_CC"):
+        if cc_wrapper.exists():
+            env["GOOSE_CC"] = str(cc_wrapper)
+        elif os.name == "nt":
+            env["GOOSE_CC"] = "gcc"
     cmd = ["goose", "build", "-O2", "-o", str(out_exe), str(harness_src)]
     print(f"[build] {' '.join(cmd)}", flush=True)
     proc = subprocess.run(cmd, cwd=str(ROOT), env=env, capture_output=True, text=True)

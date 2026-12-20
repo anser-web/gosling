@@ -54,6 +54,14 @@ fmt:
 fmt-check:
     goose format --check gosling.goose core wasm tests examples bench tools/blackbox/harness.goose
 
+# Regenerate docs/internals.md from source logbook annotations
+logbook:
+    python tools/logbook.py
+
+# Validate source logbook tags and verify docs/internals.md matches generated output
+logbook-check:
+    python tools/logbook.py --check
+
 # Check SPDX Apache-2.0 license headers
 license-check:
     python tools/licensing.py --check

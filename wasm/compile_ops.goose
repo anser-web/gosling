@@ -57,6 +57,8 @@ fn compile_memory_op(
             let _ = emit_ir(ir, st, IrInstr { op: IrOp.MemStoreIdx, r0: tag, r1: r_base, r2: r_val, imm: offset });
             return WasmError.Ok;
         }
+        // Invariant(peephole-add-fusion): Fuses a preceding I32AddImm into store-add only when !st.for_linking, offset == 0, lidx == ir.len - 1, and stored val_v.reg differs from base_v.reg.
+        // Cost: dropped memarg offsets, corrupted store values when value aliases address temp, or stale rewritten IR.
         var can_fuse_add = false;
         if !st.for_linking && offset == 0 && base_v.kind == VK_TEMP && lidx >= 0 && lidx < ir.len && lidx == ir.len - 1 {
             let prev_chk = ir[lidx];
@@ -213,6 +215,8 @@ fn compile_call(mod: Module&, st: CompState&, target_func: u32) -> WasmError {
         let r_cnt: i64 = ft.result_len;
         call_base = home_slot(st, arg_start);
         let cb_i: i64 = call_base;
+        // Defense(frame-window-bound): Checks call_base + max(p_cnt, r_cnt) <= MAX_FRAME_SLOTS before emitting argument moves into the 256-slot frame window.
+        // Cost: out-of-window register writes and broken BCE assumptions during callee argument or result marshaling.
         guard cb_i + max(p_cnt, r_cnt) <= MAX_FRAME_SLOTS else { return WasmError.ValidationFailed; }
         let arg_end = arg_start + p_cnt;
         guard arg_start >= 0 && arg_start <= arg_end && arg_end <= st.vstack.len else {
@@ -232,6 +236,8 @@ fn compile_call(mod: Module&, st: CompState&, target_func: u32) -> WasmError {
             let ci: i64 = callee_idx;
             guard ci >= 0 && ci < mod.funcs.len else { return WasmError.ValidationFailed; }
             let callee_total = p_cnt + mod.funcs[ci].total_locals;
+            // Invariant(ext-locals-threshold): Routes direct calls through CallExt when caller uses ext_locals or callee param plus local count exceeds 192.
+            // Cost: CallInternal would overflow the 256-slot frame window during expression evaluation inside large functions.
             let call_op = if st.ext_locals || callee_total > 192 { IrOp.CallExt } else { IrOp.CallInternal };
             let _ = emit_ir(mod.ir, st, IrInstr { op: call_op, r0: call_base, r1: fuel, imm: callee_idx, .. });
         }
@@ -550,6 +556,8 @@ fn compile_local_set_tee(
     }
     let k = l_idx as! u8;
     if !cur_dead(st) {
+        // Defense(local-tee-aliasing): Calls preserve_local before retargeting the preceding IR instruction destination to local k in place.
+        // Cost: clobbering a live earlier value stacked from local k before the tee executes.
         let preserved = preserve_local(mod.ir, mod.const64, st, k, st.vstack.len);
         let lidx = st.last_dst_ir;
         var fused_tee = false;
@@ -609,6 +617,8 @@ fn compile_const_or_ref(mod: Module&, st: CompState&, code: const u8[:], ip: i64
         },
         _ => {
             let f_idx, ok_f = decode_u32_leb(code, ip);
+            // Invariant(wasm-declared-funcs): Requires func_declared[f_idx] for ref.func operands and emits IrOp.RefFunc in linking mode instead of raw index constants.
+            // Cost: accepting undeclared function references rejected by W3C validation or stale function indices after module linking.
             guard ok_f && f_idx < st.total_funcs && f_idx < mod.func_declared.len
                 && mod.func_declared[f_idx as i64]
             else {

@@ -56,6 +56,8 @@ inline fn jit_emit_alu_ri32(c: u8[>..]&, rc: RegCache&, ext: u8, ins: IrInstr) {
         x64_alu_ri(c, false, ext, rd, imm);
     } else if ext == 0 {
         x64_lea_disp32(c, rd, p1, imm);
+    // Defense(int32-min-neg): Falls back to mov+sub when ext == 5 and imm equals INT32_MIN instead of negating imm for LEA displacement.
+    // Cost: signed 32-bit overflow abort in debug builds or wrong negated displacement.
     } else if ext == 5 && imm != -2147483647 - 1 {
         x64_lea_disp32(c, rd, p1, -imm);
     } else {
@@ -137,6 +139,8 @@ inline fn jit_emit_xmm_bin(c: u8[>..]&, rc: RegCache&, is_f64: bool, op: u8, ins
         x64_xmm_alu(c, is_f64, op, xd, x2);
     } else if xd == x2 && (op == 0x58 || op == 0x59) {
         x64_xmm_alu(c, is_f64, op, xd, x1);
+    // Defense(sse-noncomm-alias): Uses xmm0 scratch when SSE2 destination equals x2 on non-commutative ops (sub, div) because SSE2 overwrites its first operand.
+    // Cost: wrong operand order (x2 - x1 or x2 / x1) whenever the allocator aliases xd with x2.
     } else if xd == x2 {
         x64_xmm_mov_rr(c, 0, x1);
         x64_xmm_alu(c, is_f64, op, 0, x2);
@@ -219,6 +223,8 @@ fn jit_emit_mem_addr_check(b: JitBuilder&, rc: RegCache&, cur_pc: u32, r_base: u
         x64_mov_rr(c, false, RAX, rb); // zero-extended u32 base
     } else if wrap32 {
         x64_lea_disp32(c, RAX, rb, off as! i32); // 32-bit wrap, zero-extended into rax
+    // Defense(imm32-sign-ext): Loads offsets > 0x7FFFFFFF via mov rdx, off; add rax, rdx instead of add rax, imm32 so high-bit offsets stay unsigned.
+    // Cost: x86-64 imm32 sign extension turns large unsigned offsets into negative 64-bit addresses bypassing bounds checks.
     } else if off <= 0x7FFFFFFF {
         x64_mov_rr(c, false, RAX, rb);
         x64_alu_ri(c, true, 0, RAX, off as! i32);
@@ -231,6 +237,8 @@ fn jit_emit_mem_addr_check(b: JitBuilder&, rc: RegCache&, cur_pc: u32, r_base: u
         return;
     }
     let w8 = width as! u8;
+    // Invariant(mchk-block-cse): Reuses a basic-block memory bounds proof only for matching vreg, offset, wrap32 flag, and width <= rc.mchk_width.
+    // Cost: skipping a check after a narrower access or different wrap mode allows out-of-bounds reads or writes.
     if rc.mchk_valid && rc.mchk_vreg == r_base && rc.mchk_off == off && rc.mchk_wrap32 == wrap32 && w8 <= rc.mchk_width {
         return;
     }
@@ -571,6 +579,8 @@ fn jit_emit_float_and_conv(c: u8[>..]&, rc: RegCache&, ins: IrInstr, cpu_feats: 
         F32Unary => { return jit_emit_fp_unary(c, rc, false, ins, has_avx, has_sse41); },
         F64Unary => { return jit_emit_fp_unary(c, rc, true, ins, has_avx, has_sse41); },
         F32MinMax, F64MinMax => {
+            // Quirk(ieee754-minmax-nan): Delegates f32/f64 min and max to cold helpers instead of x86 minss/minsd, emitting only copysign inline.
+            // Cost: x86 minss/minsd return the second operand on NaN or -0.0 mismatches, violating Wasm IEEE-754 semantics.
             if ins.imm != FMM_COPYSIGN { return false; }
             let is_f64 = ins.op == IrOp.F64MinMax;
             let x1 = rc_get_xmm(c, rc, ins.r1, is_f64);

@@ -166,8 +166,11 @@ def main() -> int:
     ]
 
     if not all_test_files:
-        print(yellow(f"No test files matching '{args.pattern}' found in {tests_dir}."))
-        return 0
+        print(
+            red(f"ERROR: No test files matching '{args.pattern}' found in {tests_dir}."),
+            file=sys.stderr,
+        )
+        return 1
 
     # 3. Check-only mode
     if args.check_only:

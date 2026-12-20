@@ -139,10 +139,11 @@ UTF-8, endian, rotations, PRNG, clocks, LEB128, or IEEE-754 edge cases:
   `next_u64`.
 - `core/time/clock.goose`: `monotonic_now().nanos`, `wall_now_ns()`.
 - Public runtime lifecycle: `parse_module`, `jit_compile_module`, `jit_free`,
-  `instantiate`, `instantiate_with_globals`, `instantiate_with_host`,
-  `begin_export_call`, `step`, `jit_step`, `finish_export_call`, `call`,
-  `jit_call`, `snapshot_instance`, `restore_instance`, `fork_instance`,
-  `host_router_bind`, `host_router_resolve`, `vfs_add_dir`, `vfs_add_file`.
+  `instantiate`, `instantiate_with_globals`, `begin_export_call`, `step`,
+  `jit_step`, `finish_export_call`, `call`, `jit_call`, `snapshot_instance`,
+  `restore_instance`, `fork_instance`, `host_router_register`,
+  `host_router_register_typed`, `host_router_resolve`, `bind_module_imports`,
+  `vfs_add_preopen_dir`, `vfs_add_file`.
 
 ## Verified Goose language rules and compiler idioms
 
