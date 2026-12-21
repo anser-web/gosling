@@ -1,6 +1,7 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset=".github/assets/anser-mark-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset=".github/assets/anser-mark-light.svg">
     <img alt="gosling" src=".github/assets/anser-mark-light.svg" width="56">
   </picture>
 </p>
@@ -152,4 +153,6 @@ just license-check
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE). Copyright (c) 2026 The Anser Contributors. Originally created by Lemon4ksan (Komolov Arsenii).
+Apache License 2.0. See [LICENSE](LICENSE).
+
+Copyright (c) 2026 The Anser Contributors. Originally created by Lemon4ksan (Komolov Arsenii).
