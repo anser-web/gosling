@@ -1,9 +1,6 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset=".github/assets/anser-mark-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset=".github/assets/anser-mark-light.svg">
-    <img alt="gosling" src=".github/assets/anser-mark-light.svg" width="56">
-  </picture>
+  <img src=".github/assets/anser-mark-dark.svg#gh-dark-mode-only" alt="gosling" width="56">
+  <img src=".github/assets/anser-mark-light.svg#gh-light-mode-only" alt="gosling" width="56">
 </p>
 <h1 align="center">gosling</h1>
 <p align="center">
