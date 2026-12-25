@@ -22,20 +22,20 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
-HISS_VERSION = "v0.3.1"
+HISS_VERSION = "v0.4.1"
 HISS_RELEASE_BASE = f"https://github.com/Lemon4ksan/hiss/releases/download/{HISS_VERSION}"
 HISS_ASSETS: dict[str, tuple[str, str]] = {
     "linux-x64": (
         f"hiss-{HISS_VERSION}-linux-x64.tar.gz",
-        "83cd8ea2002ca86205ad1b65f957e5d876d208b7e51bd0bb7d07337f802c68c8",
+        "13ab498e275f7b3eec30b4f26a54d6011d1d4b281b8d31016f2bee5e65570baf",
     ),
     "macos-arm64": (
         f"hiss-{HISS_VERSION}-macos-arm64.tar.gz",
-        "6ef3613acdf96bdaa14ece3f1985b54132420cc70a0a18e08e2c2f9108be4350",
+        "1e09b785a8f0b7844fe92d5bb56ca5931cfbb06ea600f9da663fea5516a04077",
     ),
     "windows-x64": (
         f"hiss-{HISS_VERSION}-windows-x64.zip",
-        "5c3c14f9f06d9933e873e9a4cf5322a3c847051a4b0890fe369f2ccc21392be0",
+        "4f59db48324dc286951dc3f23a85db523b91550ee4bf76e8e275a5ca226ed5d6",
     ),
 }
 
@@ -59,6 +59,8 @@ TARGETS: list[tuple[str, str, str, list[str]]] = [
                     "rem_euclid_i64",
                     "div_euclid_i64",
                     "fast_mod_reduce_i32",
+                    "mul_wide_u64",
+                    "wymum",
                 ]
             ),
         ],
@@ -84,6 +86,15 @@ TARGETS: list[tuple[str, str, str, list[str]]] = [
                     "bswap64",
                     "read_le_*",
                     "read_be_*",
+                    "write_be_u16",
+                    "write_be_u32",
+                    "write_be_u64",
+                    "write_be_u16_at",
+                    "write_be_u32_at",
+                    "write_be_u64_at",
+                    "write_le_u16",
+                    "write_le_u32",
+                    "write_le_u64",
                 ]
             ),
         ],
@@ -102,7 +113,11 @@ TARGETS: list[tuple[str, str, str, list[str]]] = [
                     "new_xoroshiro64_star_star",
                     "new_xoroshiro64",
                     "next_star_u32",
+                    "next_u64",
+                    "w1rand_next",
                     "fast_range_biased_u32",
+                    "fast_range_biased_u64",
+                    "fast_range_unbiased_u64",
                 ]
             ),
         ],
@@ -117,13 +132,13 @@ TARGETS: list[tuple[str, str, str, list[str]]] = [
         "wasm/leb128.goose",
         "GoslingProofs.Gen.Leb128",
         "Leb128.lean",
-        ["--fn", "decode_*"],
+        ["--fn", "decode_*,encode_*"],
     ),
     (
         "wasm/decode.goose",
         "GoslingProofs.Gen.Decode",
         "Decode.lean",
-        ["--follow-imports", "--fn", "section_order_rank"],
+        ["--follow-imports", "--fn", "section_order_rank,parse_global_type"],
     ),
     (
         "wasm/types.goose",
@@ -158,26 +173,35 @@ TARGETS: list[tuple[str, str, str, list[str]]] = [
         [
             "--follow-imports",
             "--fn",
-            "wasm_div_rem_i32_s,wasm_div_rem_i64_s,trunc_status_to_trap,charge_fuel",
+            "wasm_div_rem_i32_s,wasm_div_rem_i64_s,trunc_status_to_trap,charge_fuel,"
+            "externref_get,externref_free",
         ],
     ),
     (
         "wasm/host.goose",
         "GoslingProofs.Gen.Host",
         "Host.lean",
-        ["--fn", "hash_host_route"],
+        ["--follow-imports", "--fn", "hash_host_route,host_lookup_handler"],
     ),
     (
         "wasm/module.goose",
         "GoslingProofs.Gen.Module",
         "Module.lean",
-        ["--fn", "hash_export_name"],
+        [
+            "--follow-imports",
+            "--fn",
+            "hash_export_name,decode_heap_type,decode_val_type_ext,parse_limits",
+        ],
     ),
     (
         "wasm/ir_builder.goose",
         "GoslingProofs.Gen.IrBuilder",
         "IrBuilder.lean",
-        ["--follow-imports", "--fn", "mem_natural_align_log2,ir_fuel_byte,decode_memarg"],
+        [
+            "--follow-imports",
+            "--fn",
+            "mem_natural_align_log2,ir_fuel_byte,decode_memarg,ctrl_branch_arity",
+        ],
     ),
     (
         "wasm/compile_simd.goose",
@@ -217,7 +241,21 @@ TARGETS: list[tuple[str, str, str, list[str]]] = [
         "wasm/linker.goose",
         "GoslingProofs.Gen.Linker",
         "Linker.lean",
-        ["--follow-imports", "--fn", "mem0_load_kind,mem0_store_kind,remap_ref_qual,map_u32"],
+        [
+            "--follow-imports",
+            "--fn",
+            ",".join(
+                [
+                    "mem0_load_kind",
+                    "mem0_store_kind",
+                    "remap_ref_qual",
+                    "map_u32",
+                    "linker_lookup_reg",
+                    "linker_find_module",
+                    "linker_find_mod_export",
+                ]
+            ),
+        ],
     ),
     (
         "wasm/jit.goose",
@@ -233,7 +271,19 @@ TARGETS: list[tuple[str, str, str, list[str]]] = [
         "wasm/jit_loop.goose",
         "GoslingProofs.Gen.JitLoop",
         "JitLoop.lean",
-        ["--follow-imports", "--fn", "jit_is_cond_branch_op,jit_mem_op_width"],
+        [
+            "--follow-imports",
+            "--fn",
+            ",".join(
+                [
+                    "jit_is_cond_branch_op",
+                    "jit_mem_op_width",
+                    "jit_plan_has_pinned_gpr",
+                    "jit_rearm_loop_rc",
+                    "jit_count_unpinned_in_op",
+                ]
+            ),
+        ],
     ),
     (
         "wasm/jit_regcache.goose",
@@ -253,6 +303,15 @@ TARGETS: list[tuple[str, str, str, list[str]]] = [
                     "rc_xmm_prot_bit",
                     "rc_store_xmm",
                     "rc_pick_slot",
+                    "rc_xmm_is_f64",
+                    "rc_find_gpr",
+                    "rc_find_xmm",
+                    "rc_invalidate_mchk",
+                    "rc_mark_gpr_dirty",
+                    "rc_pin_gpr",
+                    "rc_pin_xmm",
+                    "rc_clear_no_flush",
+                    "rc_flush_masks",
                 ]
             ),
         ],
@@ -334,6 +393,9 @@ TARGETS: list[tuple[str, str, str, list[str]]] = [
                     "wasi_sock_recv",
                     "wasi_sock_send",
                     "wasi_sock_shutdown",
+                    "new_wasi_context",
+                    "wasi_set_deterministic_rng",
+                    "wasi_proc_exit",
                 ]
             ),
         ],
@@ -342,7 +404,12 @@ TARGETS: list[tuple[str, str, str, list[str]]] = [
         "wasm/vfs.goose",
         "GoslingProofs.Gen.Vfs",
         "Vfs.lean",
-        ["--follow-imports", "--bounded-loops", "--fn", "vfs_validate_rel_path"],
+        [
+            "--follow-imports",
+            "--bounded-loops",
+            "--fn",
+            "vfs_validate_rel_path,vfs_check_iovs",
+        ],
     ),
     (
         "wasm/interp.goose",
@@ -355,6 +422,56 @@ TARGETS: list[tuple[str, str, str, list[str]]] = [
         "GoslingProofs.Gen.InterpCold",
         "InterpCold.lean",
         ["--follow-imports", "--fn", "charge_bulk_fuel,fail_exec"],
+    ),
+    (
+        "wasm/memory.goose",
+        "GoslingProofs.Gen.Memory",
+        "Memory.lean",
+        [
+            "--follow-imports",
+            "--fn",
+            ",".join(
+                [
+                    "memory_size",
+                    "check_bounds",
+                    "load_u8",
+                    "load_i8_s",
+                    "load_u16_le",
+                    "load_i16_s",
+                    "load_u32_le",
+                    "load_i32",
+                    "load_u64_le",
+                    "load_i64",
+                    "store_u8",
+                    "load_v128",
+                    "mem_load_by_kind",
+                ]
+            ),
+        ],
+    ),
+    (
+        "wasm/table.goose",
+        "GoslingProofs.Gen.Table",
+        "Table.lean",
+        ["--follow-imports", "--fn", "table_size,table_get_raw,table_get,table_set"],
+    ),
+    (
+        "wasm/stack.goose",
+        "GoslingProofs.Gen.Stack",
+        "Stack.lean",
+        ["--follow-imports", "--fn", "init_value_stack,init_control_stack"],
+    ),
+    (
+        "wasm/snapshot.goose",
+        "GoslingProofs.Gen.Snapshot",
+        "Snapshot.lean",
+        ["--follow-imports", "--fn", "clamp_table_limit,clamp_memory_limit"],
+    ),
+    (
+        "wasm/exec.goose",
+        "GoslingProofs.Gen.Exec",
+        "Exec.lean",
+        ["--follow-imports", "--fn", "jit_code_to_trap"],
     ),
 ]
 

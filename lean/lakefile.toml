@@ -4,7 +4,7 @@ defaultTargets = ["GoslingProofs"]
 [[require]]
 name = "hiss"
 git = "https://github.com/Lemon4ksan/hiss"
-rev = "v0.3.1"
+rev = "v0.4.1"
 subDir = "lean"
 
 [[lean_lib]]

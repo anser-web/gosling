@@ -108,11 +108,11 @@ See `examples/gosling_cli.goose` for `inspect` and `run --jit --fuel --export --
 
 ## Formal verification
 
-`lean/` holds Lean 4 (`v4.37.1`) proofs over 24 Goose modules translated with [`hiss v0.3.1`](https://github.com/Lemon4ksan/hiss) (`--strict`, plus `--bounded-loops` on `core/bytes/utf8.goose` and `wasm/vfs.goose`): 240 unique functions (276 parameterized `def`s), 11 proof modules, **383 theorems** (321 public, 62 private), zero `sorry`/`axiom`/`Mathlib`.
+`lean/` holds Lean 4 (`v4.37.1`) proofs over 29 Goose modules translated with [`hiss v0.4.1`](https://github.com/Lemon4ksan/hiss) (`--strict`, plus `--bounded-loops` on `core/bytes/utf8.goose` and `wasm/vfs.goose`): 309 unique functions (371 parameterized `def` declarations including 62 shared helpers across imports), 15 proof modules (`BitLemmas.lean` plus 14 `*Props.lean` files), and 513 theorems (404 public, 109 private), with zero `sorry`, `axiom`, `native_decide`, `admit`, `unsafe`, `implemented_by`, `extern`, or `Mathlib` imports.
 
 ```bash
 just lean-gen        # regenerate lean/GoslingProofs/Gen/*.lean
-just lean-gen-check  # verify committed Gen/*.lean match hiss v0.3.1
+just lean-gen-check  # verify committed Gen/*.lean match hiss v0.4.1
 just lean-proofs     # build GoslingProofs via lake
 ```
 
@@ -121,19 +121,25 @@ just lean-proofs     # build GoslingProofs via lake
 
 | Proof module | Generated models | Properties proved |
 | :--- | :--- | :--- |
-| `ArithmeticProps.lean` | `Arithmetic` | Saturating ops, checked `add`, Euclidean `div`/`rem`, `fast_mod_reduce_i32` |
-| `BitLemmas.lean` | `Hiss` bridge | Shared `BitVec` shift, mask, and cast lemmas |
-| `BitsRandomProps.lean` | `Bits`, `Random`, `Bytes` | Rotates, `is_pow2`, `bswap`, `splitmix64`, `xoroshiro64`, `fast_range_biased_u32`, `find_crlf` |
-| `CodecProps.lean` | `Leb128`, `Bits`, `Bytes`, `Decode`, `Types`, `Random` | LEB128 bounds, `next_pow2_u32`/`u64`, section order, valtype decoding, `new_wyrand` |
-| `CtProps.lean` | `Ct` | Constant-time comparisons, masks, selects, `min`/`max`, `ct_abs_i64`, `clamp` |
-| `InterpProps.lean` | `Interp`, `InterpCold`, `IrBuilder`, `Jit`, `Linker`, `Types` | `interp_const64`, `charge_bulk_fuel`, `fail_exec`, `func_type_equals`, `decode_memarg` |
-| `JitMetaProps.lean` | `IrBuilder`, `CompileSimd`, `Linker`, `Jit*` | Alignment/fuel bounds, SIMD lanes, register-cache picking, `x64_align_nops`, `x64_popcnt` |
-| `JitX64Props.lean` | `JitX64`, `JitEmit`, `JitRegcache` | REX/ModRM/SIB/VEX encoding, branch offsets, `jit_callee_zero_mask` |
-| `SimdProps.lean` | `SimdExec` | `v128` roundtrips, saturation, `swizzle`/`shuffle`, unary and binary lane ops |
-| `VfsProps.lean` | `Vfs`, `Bytes` | Path traversal/UTF-8 rejection, `is_pure_ascii`, `find_crlf`, `validate_utf8` |
-| `WasmRuntimeProps.lean` | `Types`, `State`, `Linker`, `Host`, `Module`, `Wasi` | Ref roundtrips, Wasm `div`/`rem` traps, fuel, hash separation, WASI syscall specs |
+| `ArithmeticProps.lean` | `Arithmetic` | Saturating `add`/`sub`/`mul`/`shl`, checked `add`, Euclidean `div`/`rem` (`div_zero`, range, identity), `fast_mod_reduce_i32` |
+| `BitLemmas.lean` | `Hiss` bridge | `BitVec` shift, mask, and cast lemmas shared across proofs |
+| `BitsRandomProps.lean` | `Bits`, `Random`, `Bytes` | Rotate roundtrips and mod bounds, `is_pow2`, `bswap` involutions and byte extraction, `splitmix64` seed step, nonzero `xoroshiro64` seeds, `next_star_u32` invariants, Lemire `fast_range_biased_u32`, `find_crlf` base cases and bounded-loop pair match |
+| `CodecProps.lean` | `Leb128`, `Bits`, `Bytes`, `Decode`, `Types`, `Random` | LEB128 bounds and overflow vectors, LE/BE `bswap` and 24-bit bounds, general `next_pow2_u32`/`next_pow2_u64` specs and clamping, `is_pure_ascii`/`validate_utf8` empty base cases, section order, valtype decoding, `new_wyrand` nonzero seed |
+| `CtProps.lean` | `Ct` | Constant-time zero/eq/lt/gt checks, masks, selects, `min`/`max`, `ct_abs_i64`, `clamp` bounds |
+| `InterpProps.lean` | `Interp`, `InterpCold`, `IrBuilder`, `Jit`, `Linker`, `Types` | `interp_const64` fast path and OOB zero, `charge_bulk_fuel` branches, `fail_exec` trap deactivation, `map_u32`, `jit_is_leader`/`jit_is_loop_head` defaults and agreement, `as_i32`/`u32`/`i64`/`u64` roundtrips, `func_type_equals`, `decode_memarg` validation and Memory64 flag |
+| `JitMetaProps.lean` | `IrBuilder`, `CompileSimd`, `Linker`, `Jit`, `JitLoop`, `JitRegcache`, `JitX64` | Natural alignment and IR fuel byte bounds, SIMD mem align/lanes, `mem0` load/store kind injectivity, JIT op predicates, register-cache GPR bit/phys and `rc_pick_slot` invariants, `x64_align_nops` and `x64_popcnt` helpers |
+| `JitX64Props.lean` | `JitX64`, `JitEmit`, `JitRegcache` | Little-endian emitters, REX/ModRM/SIB/VEX encoding, `mov`/`xmm_mov`/`vzeroupper`/`alu_ri`, branch displacement offsets, fast-CSP/frame/jmp-pc emitters, `jit_callee_zero_mask` conservative `0xFF` fallbacks, register-cache offsets and XMM bit invariants |
+| `Leb128RoundtripProps.lean` | `Leb128` | `encode_{u64,u32,i64,i32}_leb` length bounds, universal `decode_encode_u64_leb_roundtrip` and `decode_encode_u32_leb_roundtrip`, signed `i32`/`i64` boundary roundtrips |
+| `MemoryTableProps.lean` | `Memory`, `Table`, `Stack`, `Snapshot`, `Exec` | `memory_size`, `check_bounds` no-wrap, OOB load/store traps, `store_u8`/`load_u8` roundtrip and disjointness, `mem_load_by_kind` invalid trap, table bounds and `table_set`/`table_get` roundtrips, uninit trap, stack init, snapshot limit clamping, `jit_code_to_trap` |
+| `SimdProps.lean` | `SimdExec` | `v128` pack/get/set roundtrips, `i8`/`i16` saturation, lane8 ops, `all_true`/`bitmask`, `swizzle`/`shuffle`, unary and binary lane ops |
+| `VfsProps.lean` | `Vfs`, `Bytes` | `vfs_validate_rel_path` empty/length/slash/backslash guards, traversal/control-byte/invalid-UTF-8 rejections, valid path vectors, `is_pure_ascii`, `find_crlf`, and `validate_utf8` overlong/surrogate/4-byte/truncation checks |
+| `WasmRuntimeProps.lean` | `Types`, `State`, `Linker`, `Host`, `Module`, `Wasi` | Value/ref encoding roundtrips, signed Wasm `div`/`rem` trap and overflow specs, `trunc_status_to_trap`, fuel charging, `remap_ref_qual`, export/host hash domain separation, WASI `fd_close`/`fd_seek`/`poll_oneoff`/`sock_*` specs |
+| `Wave3JitBitsProps.lean` | `Bits`, `State`, `JitRegcache`, `JitLoop`, `Wasi` | `write_be`/`write_le` `u16`/`u32` and `write_be_u16_at` read roundtrips, `ExternRefTable` null/zero rejection and use-after-free/double-free prevention, `rc_invalidate_mchk`, `rc_pin`/`rc_find_gpr` roundtrip, `rc_clear_no_flush`, `jit_plan_has_pinned_gpr`, `new_wasi_context`, `wasi_proc_exit`, nonzero deterministic RNG |
+| `Wave3RuntimeProps.lean` | `Arithmetic`, `Random`, `Module`, `Decode`, `Host`, `Vfs`, `IrBuilder` | `mul_wide_u64` exactness/commutativity, `wymum` commutativity, `next_u64`/`w1rand_next` state advance, `fast_range_{biased,unbiased}_u64`, `parse_limits` rollback and Memory64/min>max guards, `decode_val_type_ext` rollback and concrete typing, `parse_global_type`, `host_lookup_handler`, `vfs_check_iovs`, `ctrl_branch_arity` |
 
-Fourteen remaining `wasm/*.goose` files wait on `hiss v0.4.0` features (mutable `Struct&` with slice/arena fields, mutable `u8[:]` writes, generic `<B>` append, `defer`, floating point, `mul_wide_u64`). No bugs turned up in the translated kernels. CI runs `python tools/verify_lean.py --check` and `leanprover/lean-action@v1` in `.github/workflows/lean.yml`.
+`tools/verify_lean.py` checks `HISS_BIN`, a local `bin/hiss`, or downloads the pinned `hiss v0.4.1` release archive after SHA-256 verification. In `--check` mode, it also rejects unexpected extra `*.lean` files in `lean/GoslingProofs/Gen/`. CI runs `python tools/verify_lean.py --check` and `leanprover/lean-action@v1` in `.github/workflows/lean.yml`.
+
+Scope limits in `hiss v0.4.1`: `core/bytes/utf8.goose` and `wasm/vfs.goose` translate with `--bounded-loops` and no `partial` loops. The decrementing `while` loop in `x64_align_nops` (`wasm/jit_x64.goose`) still lowers to `Lean.Loop.forIn`, so its proofs cover the non-power-of-two, `0`, `1`, and `3` alignment cases. `wasm/stack.goose:peek` is skipped because of same-arity overloading, and `.cap` calls on growable buffers remain skipped in `wasm/wasi.goose` and `wasm/linker.goose`. Remaining deferred modules include `wasm/validate.goose` (two mutable `Struct&` parameters), aliasing subslice writes (`write_le_*_at` in `wasm/memory.goose`), `f32`/`f64`, and the rest of the compiler, execution, instance, and scalar-op files. No bugs turned up in the translated kernels.
 
 </details>
 
@@ -147,7 +153,6 @@ just test
 just fmt-check
 just license-check
 ```
-
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).

@@ -25,6 +25,11 @@ import GoslingProofs.Gen.Wasi
 import GoslingProofs.Gen.Vfs
 import GoslingProofs.Gen.Interp
 import GoslingProofs.Gen.InterpCold
+import GoslingProofs.Gen.Memory
+import GoslingProofs.Gen.Table
+import GoslingProofs.Gen.Stack
+import GoslingProofs.Gen.Snapshot
+import GoslingProofs.Gen.Exec
 import GoslingProofs.CtProps
 import GoslingProofs.ArithmeticProps
 import GoslingProofs.BitsRandomProps
@@ -35,3 +40,7 @@ import GoslingProofs.InterpProps
 import GoslingProofs.SimdProps
 import GoslingProofs.JitX64Props
 import GoslingProofs.JitMetaProps
+import GoslingProofs.Leb128RoundtripProps
+import GoslingProofs.MemoryTableProps
+import GoslingProofs.Wave3RuntimeProps
+import GoslingProofs.Wave3JitBitsProps
