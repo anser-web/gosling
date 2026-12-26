@@ -21,6 +21,7 @@ import .jit_emit;
 import .jit_loop;
 import .jit_ops;
 import .jit_branch;
+import .jit_simd;
 
 extern fn native_jit_is_supported() -> i32 = "gosling_jit_is_supported";
 extern fn native_jit_abi() -> i32 = "gosling_jit_abi";
@@ -105,9 +106,10 @@ fn jit_build_leader_bits(ir: const IrInstr[:], mv: const JitModView&, bs: u64[:]
                 jit_mark_leader(lheads, ins.imm, n);
             }
         }
+        let is_cold = jit_is_cold_op(ins, cpu_feats) && !jit_simd_is_hot_op(ins, mv.const64, cpu_feats);
         if ins.op == IrOp.Br || ins.op == IrOp.BrTable || ins.op == IrOp.TrapUnreach
             || ins.op == IrOp.CallInternal || ins.op == IrOp.Ret0 || ins.op == IrOp.Ret1
-            || ins.op == IrOp.RetI32Add || ins.op == IrOp.RetN || jit_is_cold_op(ins, cpu_feats)
+            || ins.op == IrOp.RetI32Add || ins.op == IrOp.RetN || is_cold
         {
             jit_mark_leader(bs, pc + 1, n);
         }
@@ -215,14 +217,18 @@ fn jit_emit_ir_instr(
         jit_emit_return(b, cur_pc, ins, ret_gpr);
         return false;
     }
-    let handled = match jit_op_category(ins.op) {
-        JIT_CAT_BRANCH => jit_emit_branch_op(b, rc, pc_offsets, lp, ir, mv.br_tables, cur_pc, ins, cur_is_leader, next_is_leader),
-        JIT_CAT_MISC => jit_emit_misc_op(b, rc, mv.const64, cur_pc, ins),
-        JIT_CAT_MEM => jit_emit_mem_op(b, rc, cur_pc, ins),
-        JIT_CAT_I32 => jit_emit_i32_op(b, rc, cur_pc, ins),
-        JIT_CAT_I64 => jit_emit_i64_op(b, rc, mv.const64, cur_pc, ins),
-        JIT_CAT_FP => jit_emit_float_and_conv(b.code, rc, ins, b.cpu_feats),
-        _ => false,
+    let handled = if jit_simd_is_hot_op(ins, mv.const64, b.cpu_feats) {
+        jit_emit_simd_op(b, rc, mv.const64, cur_pc, ins)
+    } else {
+        match jit_op_category(ins.op) {
+            JIT_CAT_BRANCH => jit_emit_branch_op(b, rc, pc_offsets, lp, ir, mv.br_tables, cur_pc, ins, cur_is_leader, next_is_leader),
+            JIT_CAT_MISC => jit_emit_misc_op(b, rc, mv.const64, cur_pc, ins),
+            JIT_CAT_MEM => jit_emit_mem_op(b, rc, cur_pc, ins),
+            JIT_CAT_I32 => jit_emit_i32_op(b, rc, cur_pc, ins),
+            JIT_CAT_I64 => jit_emit_i64_op(b, rc, mv.const64, cur_pc, ins),
+            JIT_CAT_FP => jit_emit_float_and_conv(b.code, rc, ins, b.cpu_feats),
+            _ => false,
+        }
     };
     if !handled {
         rc_flush_all_and_clear(b.code, rc);
@@ -304,7 +310,7 @@ fn jit_compile_module(jit: JitModule&, mod: const Module&) -> bool {
     jit_build_leader_bits(ir, mv, lbits, lheads, cpu_feats);
 
     var b = JitBuilder { cpu_feats: cpu_feats, .. };
-    jit_emit_prologue(b, is_sysv);
+    jit_emit_prologue(b, is_sysv, mod.uses_v128);
 
     var rc = RegCache { .. };
     var lp = JitLoopPlan { .. };

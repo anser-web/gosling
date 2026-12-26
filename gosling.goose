@@ -49,5 +49,7 @@ import wasm.jit_emit;
 import wasm.jit_loop;
 import wasm.jit_branch;
 import wasm.jit_ops;
+import wasm.jit_simd;
 import wasm.jit;
+import wasm.streaming;
 import wasm.linker;

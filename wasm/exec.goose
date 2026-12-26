@@ -25,6 +25,7 @@ extern fn native_jit_run(
     consts:     const u64[:],
     br_targets: const u32[:],
     regs:       u64[:],
+    v128_hi:    u64[:],
     frames:     FastCallFrame[:],
     globals:    u64[:],
     mem:        u8[:],
@@ -541,9 +542,14 @@ fn step_exec(
         var status: u8 = RUN_DONE;
         if jit_code != 0 && jit_pc_table.len > 0 {
             var trap_code: i32 = 0;
+            let hi_slice: u64[:] = if mod.uses_v128 && bfp <= inst.v128_hi.len {
+                inst.v128_hi[bfp..]
+            } else {
+                inst.v128_hi[0..0]
+            };
             status = native_jit_run(
                 jit_code, jit_pc_table, consts_slice, mod.br_targets[..],
-                inst.regs[bfp..], inst.fast_frames[bcsp..], inst.globals[..],
+                inst.regs[bfp..], hi_slice, inst.fast_frames[bcsp..], inst.globals[..],
                 inst.mem.bytes[..],
                 exec.pc, exec.fp, exec.csp, exec.fuel,
                 if exec.fuel_on { 1 } else { 0 },
