@@ -15,6 +15,7 @@ import .ir_builder;
 import .compile_ctrl;
 import .compile_numeric;
 import .compile_simd;
+import .compile_atomics;
 
 fn compile_memory_op(
     ir:       IrInstr[>..<]&,
@@ -852,6 +853,7 @@ fn compile_non_ctrl_op(mod: Module&, st: CompState&, code: const u8[:], ip: i64&
         },
         OP_PREFIX_FC => { return compile_fc_op(mod, st, code, ip); },
         OP_PREFIX_FD => { return compile_fd_op(mod, st, code, ip); },
+        OP_PREFIX_FE => { return compile_fe_op(mod, st, code, ip); },
         _ => { return WasmError.ValidationFailed; },
     }
 }

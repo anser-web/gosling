@@ -46,6 +46,8 @@ inductive TrapCode where
   | IncompatibleImportType
   | UncaughtException
   | NullReference
+  | UnalignedAtomic
+  | ExpectedSharedMemory
   deriving DecidableEq, Repr, Inhabited
 
 def externref_get (t : ExternRefTable) (handle : UInt32) : Res (UInt64 × Bool) := do

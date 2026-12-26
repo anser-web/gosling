@@ -56,6 +56,8 @@ inductive TrapCode where
   | IncompatibleImportType
   | UncaughtException
   | NullReference
+  | UnalignedAtomic
+  | ExpectedSharedMemory
   deriving DecidableEq, Repr, Inhabited
 
 def table_size (t : Table) : UInt32 := Id.run do

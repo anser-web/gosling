@@ -121,6 +121,7 @@ struct ExtMemDesc {
     pages:          u32  = 0,
     max_pages:      u32  = 256,
     has_max:        bool = false,
+    is_shared:      bool = false,
     hard_max_pages: u32  = 256,
     byte_off:       i64  = 0,
     byte_length:    u64  = 0,
@@ -442,6 +443,7 @@ fn inst_init_ext_memory(
     max_pages:      u32,
     has_max:        bool,
     hard_max_pages: u32,
+    is_shared:      bool = false,
 ) -> bool {
     let cap_pages = min(hard_max_pages, WASM_MAX_32BIT_PAGES);
     guard ei >= 0 && ei < 12 && min_pages <= cap_pages && (!has_max || min_pages <= max_pages) else {
@@ -463,6 +465,7 @@ fn inst_init_ext_memory(
         pages:          min_pages,
         max_pages:      eff_max,
         has_max:        has_max,
+        is_shared:      is_shared,
         hard_max_pages: cap_pages,
         byte_off:       off,
         byte_length:    total_bytes,
@@ -477,13 +480,14 @@ inline fn inst_init_memory(
     max_pages:      u32,
     has_max:        bool,
     hard_max_pages: u32,
+    is_shared:      bool = false,
 ) -> bool {
     return match mem_idx {
-        0 => init_memory(inst.mem, min_pages, max_pages, has_max, hard_max_pages),
-        1 => init_memory(inst.mem1, min_pages, max_pages, has_max, hard_max_pages),
-        2 => init_memory(inst.mem2, min_pages, max_pages, has_max, hard_max_pages),
-        3 => init_memory(inst.mem3, min_pages, max_pages, has_max, hard_max_pages),
-        _ => inst_init_ext_memory(inst, (mem_idx as i64) - 4, min_pages, max_pages, has_max, hard_max_pages),
+        0 => init_memory(inst.mem, min_pages, max_pages, has_max, hard_max_pages, is_shared),
+        1 => init_memory(inst.mem1, min_pages, max_pages, has_max, hard_max_pages, is_shared),
+        2 => init_memory(inst.mem2, min_pages, max_pages, has_max, hard_max_pages, is_shared),
+        3 => init_memory(inst.mem3, min_pages, max_pages, has_max, hard_max_pages, is_shared),
+        _ => inst_init_ext_memory(inst, (mem_idx as i64) - 4, min_pages, max_pages, has_max, hard_max_pages, is_shared),
     };
 }
 

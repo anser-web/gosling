@@ -70,7 +70,9 @@ fn instantiate_with_globals(
             guard m.min64 <= limits.max_memory_pages && m.min64 < 0xFFFFFFFF else {
                 return TrapCode.MemoryOutOfBounds;
             }
-            guard inst_init_memory(inst, mi as! u32, m.min, m.max, m.has_max, limits.max_memory_pages) else {
+            guard inst_init_memory(
+                inst, mi as! u32, m.min, m.max, m.has_max, limits.max_memory_pages, m.is_shared,
+            ) else {
                 return TrapCode.MemoryOutOfBounds;
             }
         } else {

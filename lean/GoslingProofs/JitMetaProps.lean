@@ -207,7 +207,7 @@ def irOpToLoop : Gen.Jit.IrOp → Gen.JitLoop.IrOp
   | .MemStoreIdx => .MemStoreIdx | .MemLoad64 => .MemLoad64 | .MemStore64 => .MemStore64
   | .MemorySizeIdx => .MemorySizeIdx | .MemoryGrowIdx => .MemoryGrowIdx
   | .MemoryGrow64 => .MemoryGrow64 | .LocalGetExt => .LocalGetExt
-  | .LocalSetExt => .LocalSetExt | .CallExt => .CallExt
+  | .LocalSetExt => .LocalSetExt | .CallExt => .CallExt | .AtomicOp => .AtomicOp
 
 theorem jit_cond_branch_implies_branch_cat (op : Gen.Jit.IrOp) :
     Gen.JitLoop.jit_is_cond_branch_op (irOpToLoop op) = true →

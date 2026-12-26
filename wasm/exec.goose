@@ -14,6 +14,7 @@ import .module;
 import .state;
 import .simd_exec;
 import .interp_cold;
+import .atomics;
 import .interp;
 
 const ZERO_CONSTS256: u64[256] = default<u64[256]>();
@@ -756,6 +757,10 @@ fn step_exec(
             MemLoad64, MemStore64 => {
                 let tr_m = exec_cold_mem64(inst, mod, abs_fp, ins);
                 guard tr_m == TrapCode.None else { return fail_exec(exec, tr_m); }
+            },
+            AtomicOp => {
+                let tr_a = exec_cold_atomic(inst, mod, abs_fp, ins);
+                guard tr_a == TrapCode.None else { return fail_exec(exec, tr_a); }
             },
             TableGet => {
                 guard abs_fp >= 0 && abs_fp <= f_end && f_end <= inst.regs.len else {

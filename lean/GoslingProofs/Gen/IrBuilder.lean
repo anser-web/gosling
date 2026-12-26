@@ -82,6 +82,7 @@ structure Limits where
   max64 : UInt64 := 0
   has_max : Bool := false
   is_mem64 : Bool := false
+  is_shared : Bool := false
   deriving DecidableEq, Repr, Inhabited
 
 structure MemoryType where
