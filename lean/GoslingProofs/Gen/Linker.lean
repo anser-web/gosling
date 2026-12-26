@@ -315,6 +315,7 @@ inductive IrOp where
   | LocalGetExt
   | LocalSetExt
   | CallExt
+  | AtomicOp
   deriving DecidableEq, Repr, Inhabited
 
 def hash_export_name (name : Array UInt8) : UInt32 := Id.run do

@@ -307,6 +307,7 @@ enum IrOp {
     LocalGetExt,
     LocalSetExt,
     CallExt,
+    AtomicOp,
 }
 
 // 8-byte fixed-width register-machine instruction (single 64-bit load, 8 ops per cache line).

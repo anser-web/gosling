@@ -277,6 +277,7 @@ inductive IrOp where
   | LocalGetExt
   | LocalSetExt
   | CallExt
+  | AtomicOp
   deriving DecidableEq, Repr, Inhabited
 
 structure IrInstr where

@@ -281,6 +281,7 @@ inductive IrOp where
   | LocalGetExt
   | LocalSetExt
   | CallExt
+  | AtomicOp
   deriving DecidableEq, Repr, Inhabited
 
 structure IrInstr where
@@ -299,7 +300,7 @@ def jit_is_leader (bits : Array UInt64) (pc : Int64) : Res Bool := do
 
 def jit_is_cold_op (ins : IrInstr) (cpu_feats : Int32) : Bool := Id.run do
   return (match ins.op with
-  | IrOp.CallImport | IrOp.CallIndirect | IrOp.ReturnCall | IrOp.ReturnCallIndirect | IrOp.CallRef | IrOp.ReturnCallRef | IrOp.RefAsNonNull | IrOp.Throw | IrOp.ThrowRef | IrOp.CallExt | IrOp.MovV128 | IrOp.MemoryGrow | IrOp.MemoryGrowIdx | IrOp.MemoryGrow64 | IrOp.MemorySizeIdx | IrOp.MemLoadIdx | IrOp.MemStoreIdx | IrOp.MemLoad64 | IrOp.MemStore64 | IrOp.ConvCold | IrOp.TableGet | IrOp.TableSet | IrOp.BulkOp | IrOp.WideArith | IrOp.V128Load | IrOp.V128Store | IrOp.V128Const | IrOp.SimdMem | IrOp.SimdOp | IrOp.SimdShuffle | IrOp.SimdBitselect | IrOp.SimdTernary | IrOp.SelectV128 | IrOp.GlobalGetV128 | IrOp.GlobalSetV128 | IrOp.RetV128 | IrOp.LocalGetExt | IrOp.LocalSetExt => true
+  | IrOp.CallImport | IrOp.CallIndirect | IrOp.ReturnCall | IrOp.ReturnCallIndirect | IrOp.CallRef | IrOp.ReturnCallRef | IrOp.RefAsNonNull | IrOp.Throw | IrOp.ThrowRef | IrOp.CallExt | IrOp.MovV128 | IrOp.MemoryGrow | IrOp.MemoryGrowIdx | IrOp.MemoryGrow64 | IrOp.MemorySizeIdx | IrOp.MemLoadIdx | IrOp.MemStoreIdx | IrOp.MemLoad64 | IrOp.MemStore64 | IrOp.ConvCold | IrOp.TableGet | IrOp.TableSet | IrOp.BulkOp | IrOp.WideArith | IrOp.V128Load | IrOp.V128Store | IrOp.V128Const | IrOp.SimdMem | IrOp.SimdOp | IrOp.SimdShuffle | IrOp.SimdBitselect | IrOp.SimdTernary | IrOp.SelectV128 | IrOp.GlobalGetV128 | IrOp.GlobalSetV128 | IrOp.RetV128 | IrOp.LocalGetExt | IrOp.LocalSetExt | IrOp.AtomicOp => true
   | IrOp.I32Popcnt | IrOp.I64Popcnt => (cpu_feats &&& CPU_FEAT_POPCNT) == 0
   | IrOp.F32Unary | IrOp.F64Unary => (ins.imm > FOP_SQRT) || ((((cpu_feats &&& CPU_FEAT_SSE41) == 0) && (ins.imm > FOP_NEG)) && (ins.imm < FOP_SQRT))
   | IrOp.F32MinMax | IrOp.F64MinMax => ins.imm != FMM_COPYSIGN

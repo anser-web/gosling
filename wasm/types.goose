@@ -72,12 +72,13 @@ struct SandboxLimits {
 }
 
 struct Limits {
-    min:      u32  = 0,
-    max:      u32  = 0,
-    min64:    u64  = 0,
-    max64:    u64  = 0,
-    has_max:  bool = false,
-    is_mem64: bool = false,
+    min:       u32  = 0,
+    max:       u32  = 0,
+    min64:     u64  = 0,
+    max64:     u64  = 0,
+    has_max:   bool = false,
+    is_mem64:  bool = false,
+    is_shared: bool = false,
 }
 
 struct MemoryType {
@@ -477,6 +478,8 @@ enum TrapCode {
     IncompatibleImportType,
     UncaughtException,
     NullReference,
+    UnalignedAtomic,
+    ExpectedSharedMemory,
 }
 
 fn trap_code_name(t: TrapCode) -> const u8[:] {
@@ -510,6 +513,8 @@ fn trap_code_name(t: TrapCode) -> const u8[:] {
         IncompatibleImportType => "incompatible import type",
         UncaughtException => "uncaught exception",
         NullReference => "null reference",
+        UnalignedAtomic => "unaligned atomic",
+        ExpectedSharedMemory => "expected shared memory",
     };
 }
 

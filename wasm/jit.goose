@@ -69,7 +69,7 @@ inline fn jit_is_cold_op(ins: IrInstr, cpu_feats: i32) -> bool {
         ConvCold, TableGet, TableSet, BulkOp, WideArith,
         V128Load, V128Store, V128Const, SimdMem, SimdOp, SimdShuffle, SimdBitselect, SimdTernary,
         SelectV128, GlobalGetV128, GlobalSetV128, RetV128,
-        LocalGetExt, LocalSetExt => true,
+        LocalGetExt, LocalSetExt, AtomicOp => true,
         I32Popcnt, I64Popcnt => (cpu_feats & CPU_FEAT_POPCNT) == 0,
         F32Unary, F64Unary => ins.imm > FOP_SQRT || ((cpu_feats & CPU_FEAT_SSE41) == 0 && ins.imm > FOP_NEG && ins.imm < FOP_SQRT),
         F32MinMax, F64MinMax => ins.imm != FMM_COPYSIGN,
