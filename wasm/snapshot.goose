@@ -46,6 +46,7 @@ fn copy_memory_state(dst: Memory&, src: const Memory&) {
     dst.pages = src.pages;
     dst.max_pages = src.max_pages;
     dst.has_max = src.has_max;
+    dst.is_shared = src.is_shared;
     dst.hard_max_pages = src.hard_max_pages;
     dst.byte_length = src.byte_length;
     let n = src.bytes.len;

@@ -102,7 +102,7 @@ fn parse_table_entry(mod: Module&, data: const u8[:], cursor: i64&, allow_init: 
 }
 
 fn parse_memory_entry(mod: Module&, data: const u8[:], cursor: i64&) -> WasmError {
-    let limits, ok_lim = parse_limits(data, cursor, true);
+    let limits, ok_lim = parse_limits(data, cursor, true, true);
     guard ok_lim else { return WasmError.InvalidCodeBody; }
     if limits.is_mem64 {
         guard limits.min64 <= 0x1000000000000 && (!limits.has_max || limits.max64 <= 0x1000000000000) else {

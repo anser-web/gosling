@@ -189,7 +189,7 @@ fn linker_register_host_memory(
         if lim.max64 == 0 && lim.max > 0 { lim.max64 = lim.max; }
     }
     guard inst_init_memory(
-        inst, idx, lim.min, lim.max, lim.has_max, linker.limits.max_memory_pages,
+        inst, idx, lim.min, lim.max, lim.has_max, linker.limits.max_memory_pages, lim.is_shared,
     ) else {
         return 0, false;
     }
@@ -441,7 +441,11 @@ fn linker_resolve_imports(
                 let mi: i64 = found.store_index;
                 guard mi >= 0 && mi < mod.memories.len else { return TrapCode.IncompatibleImportType; }
                 let exp_mt = mod.memories[mi];
-                guard exp_mt.limits.is_mem64 == imp.limits.is_mem64 else { return TrapCode.IncompatibleImportType; }
+                guard exp_mt.limits.is_mem64 == imp.limits.is_mem64
+                    && exp_mt.limits.is_shared == imp.limits.is_shared
+                else {
+                    return TrapCode.IncompatibleImportType;
+                }
                 let cur_pg: u64 = inst_memory_size(inst, found.store_index);
                 guard cur_pg >= imp.limits.min64 else { return TrapCode.IncompatibleImportType; }
                 if imp.limits.has_max {
@@ -704,6 +708,14 @@ fn remap_ir_instr(
             ins.imm += const64_base;
         },
         BulkOp => { ins.imm = remap_bulk_imm(ins.imm, mem_map, tbl_map, data_seg_base, elem_seg_base); },
+        AtomicOp => {
+            let sub = ins.imm >> 24;
+            if sub != OP_FE_ATOMIC_FENCE {
+                let dm = map_u32(mem_map, (ins.imm >> 20) & 0xF);
+                let cidx = (ins.imm & 0x000FFFFF) + const64_base;
+                ins.imm = (sub << 24) | ((dm & 0xF) << 20) | (cidx & 0x000FFFFF);
+            }
+        },
         Const64, I64MulConst, F64AddConst, F64SubConst, F64MulConst, F64CmpConst, V128Const, SimdShuffle => {
             ins.imm += const64_base;
         },
@@ -976,7 +988,7 @@ fn linker_instantiate(
             return -1, TrapCode.MemoryOutOfBounds;
         }
         guard inst_init_memory(
-            inst, dst_mi, m.limits.min, m.limits.max, m.limits.has_max, linker.limits.max_memory_pages,
+            inst, dst_mi, m.limits.min, m.limits.max, m.limits.has_max, linker.limits.max_memory_pages, m.limits.is_shared,
         ) else {
             return -1, TrapCode.MemoryOutOfBounds;
         }

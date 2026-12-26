@@ -28,6 +28,7 @@ structure Limits where
   max64 : UInt64 := 0
   has_max : Bool := false
   is_mem64 : Bool := false
+  is_shared : Bool := false
   deriving DecidableEq, Repr, Inhabited
 
 def hash_export_name (name : Array UInt8) : UInt32 := Id.run do
@@ -252,7 +253,7 @@ def decode_u64_leb (data : Array UInt8) (cursor : Int64) : Res (UInt64 × Bool �
   cursor := _h0
   return (_h1, _h2, cursor)
 
-def parse_limits (data : Array UInt8) (cursor : Int64) (allow_mem64 : Bool) : Res (Limits × Bool × Int64) := do
+def parse_limits (data : Array UInt8) (cursor : Int64) (allow_mem64 : Bool) (allow_shared : Bool) : Res (Limits × Bool × Int64) := do
   let mut cursor := cursor
   let saved_cursor := cursor
   let mut ok := false
@@ -265,7 +266,7 @@ def parse_limits (data : Array UInt8) (cursor : Int64) (allow_mem64 : Bool) : Re
     return (_h0, _h1, cursor)
   let flag := (← Hiss.get data pos)
   cursor := pos + 1
-  if (flag == 0x00) || (flag == 0x01) then
+  if ((flag == 0x00) || (flag == 0x01)) || (allow_shared && (flag == 0x03)) then
     let (min_val, ok_min, _h2) ← decode_u32_leb data cursor
     cursor := _h2
     if !(ok_min) then
@@ -274,7 +275,7 @@ def parse_limits (data : Array UInt8) (cursor : Int64) (allow_mem64 : Bool) : Re
       if !ok then
         cursor := saved_cursor
       return (_h3, _h4, cursor)
-    if flag == 0x01 then
+    if (flag == 0x01) || (flag == 0x03) then
       let (max_val, ok_max, _h5) ← decode_u32_leb data cursor
       cursor := _h5
       if !(ok_max && (min_val <= max_val)) then
@@ -284,7 +285,7 @@ def parse_limits (data : Array UInt8) (cursor : Int64) (allow_mem64 : Bool) : Re
           cursor := saved_cursor
         return (_h6, _h7, cursor)
       ok := true
-      let _h8 := ({ min := min_val, max := max_val, min64 := (Hiss.cast min_val : UInt64), max64 := (Hiss.cast max_val : UInt64), has_max := true, is_mem64 := false } : Limits)
+      let _h8 := ({ min := min_val, max := max_val, min64 := (Hiss.cast min_val : UInt64), max64 := (Hiss.cast max_val : UInt64), has_max := true, is_mem64 := false, is_shared := flag == 0x03 } : Limits)
       let _h9 := true
       if !ok then
         cursor := saved_cursor
@@ -295,7 +296,7 @@ def parse_limits (data : Array UInt8) (cursor : Int64) (allow_mem64 : Bool) : Re
     if !ok then
       cursor := saved_cursor
     return (_h10, _h11, cursor)
-  if allow_mem64 && ((flag == 0x04) || (flag == 0x05)) then
+  if allow_mem64 && (((flag == 0x04) || (flag == 0x05)) || (allow_shared && (flag == 0x07))) then
     let (min64, ok_min, _h12) ← decode_u64_leb data cursor
     cursor := _h12
     if !(ok_min) then
@@ -305,7 +306,7 @@ def parse_limits (data : Array UInt8) (cursor : Int64) (allow_mem64 : Bool) : Re
         cursor := saved_cursor
       return (_h13, _h14, cursor)
     let min32 := (Hiss.cast (Hiss.min min64 0xFFFFFFFF) : UInt32)
-    if flag == 0x05 then
+    if (flag == 0x05) || (flag == 0x07) then
       let (max64, ok_max, _h15) ← decode_u64_leb data cursor
       cursor := _h15
       if !(ok_max && (min64 <= max64)) then
@@ -316,7 +317,7 @@ def parse_limits (data : Array UInt8) (cursor : Int64) (allow_mem64 : Bool) : Re
         return (_h16, _h17, cursor)
       let max32 := (Hiss.cast (Hiss.min max64 0xFFFFFFFF) : UInt32)
       ok := true
-      let _h18 := ({ min := min32, max := max32, min64 := min64, max64 := max64, has_max := true, is_mem64 := true } : Limits)
+      let _h18 := ({ min := min32, max := max32, min64 := min64, max64 := max64, has_max := true, is_mem64 := true, is_shared := flag == 0x07 } : Limits)
       let _h19 := true
       if !ok then
         cursor := saved_cursor

@@ -13,6 +13,7 @@ structure Memory where
   pages : UInt32 := 0
   max_pages : UInt32 := 256
   has_max : Bool := false
+  is_shared : Bool := false
   hard_max_pages : UInt32 := 256
   byte_length : UInt64 := 0
   bytes : Array UInt8 := (#[] : Array UInt8)

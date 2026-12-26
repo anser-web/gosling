@@ -307,9 +307,14 @@ checkfree fn ref_type_matches(
     return val_type_matches_slices(mod.types[..], mod.type_vals[..], mod.type_quals[..], act_vt, act_rq, exp_vt, exp_rq);
 }
 
-// Parses Wasm limits (0x00/0x01 32-bit; 0x04/0x05 Memory64 when `allow_mem64` is true).
+// Parses Wasm limits (0x00/0x01 32-bit; 0x03 shared 32-bit; 0x04/0x05 Memory64; 0x07 shared Memory64).
 // Rolls back `cursor` on error.
-fn parse_limits(data: const u8[:], cursor: i64&, allow_mem64: bool = false) -> Limits, bool {
+fn parse_limits(
+    data:         const u8[:],
+    cursor:       i64&,
+    allow_mem64:  bool = false,
+    allow_shared: bool = false,
+) -> Limits, bool {
     let saved_cursor = cursor;
     var ok = false;
     defer if !ok { cursor = saved_cursor; };
@@ -319,28 +324,34 @@ fn parse_limits(data: const u8[:], cursor: i64&, allow_mem64: bool = false) -> L
     let flag = data[pos];
     cursor = pos + 1;
 
-    if flag == 0x00 || flag == 0x01 {
+    if flag == 0x00 || flag == 0x01 || (allow_shared && flag == 0x03) {
         let min_val, ok_min = decode_u32_leb(data, cursor);
         guard ok_min else { return Limits { .. }, false; }
-        if flag == 0x01 {
+        if flag == 0x01 || flag == 0x03 {
             let max_val, ok_max = decode_u32_leb(data, cursor);
             guard ok_max && min_val <= max_val else { return Limits { .. }, false; }
             ok = true;
-            return Limits { min: min_val, max: max_val, min64: min_val, max64: max_val, has_max: true, is_mem64: false }, true;
+            return Limits {
+                min:     min_val, max: max_val, min64: min_val, max64: max_val,
+                has_max: true, is_mem64: false, is_shared: flag == 0x03,
+            }, true;
         }
         ok = true;
         return Limits { min: min_val, max: 0, min64: min_val, max64: 0, has_max: false, is_mem64: false }, true;
     }
-    if allow_mem64 && (flag == 0x04 || flag == 0x05) {
+    if allow_mem64 && (flag == 0x04 || flag == 0x05 || (allow_shared && flag == 0x07)) {
         let min64, ok_min = decode_u64_leb(data, cursor);
         guard ok_min else { return Limits { .. }, false; }
         let min32 = min(min64, 0xFFFFFFFF) as! u32;
-        if flag == 0x05 {
+        if flag == 0x05 || flag == 0x07 {
             let max64, ok_max = decode_u64_leb(data, cursor);
             guard ok_max && min64 <= max64 else { return Limits { .. }, false; }
             let max32 = min(max64, 0xFFFFFFFF) as! u32;
             ok = true;
-            return Limits { min: min32, max: max32, min64: min64, max64: max64, has_max: true, is_mem64: true }, true;
+            return Limits {
+                min:     min32, max: max32, min64: min64, max64: max64,
+                has_max: true, is_mem64: true, is_shared: flag == 0x07,
+            }, true;
         }
         ok = true;
         return Limits { min: min32, max: 0, min64: min64, max64: 0, has_max: false, is_mem64: true }, true;

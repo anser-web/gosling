@@ -14,6 +14,9 @@
 #include <stdio.h>
 #include <math.h>
 #include <limits.h>
+#if !defined(__GNUC__) && !defined(__clang__)
+#include <stdatomic.h>
+#endif
 
 #if defined(_MSC_VER)
 #include <intrin.h>
@@ -547,3 +550,134 @@ int32_t gosling_os_random(gosling_bytes_rw dst) {
     return 0;
 }
 #endif
+
+// ---- WebAssembly Threads & Atomics (0xFE) seq_cst primitives ----------------
+
+void gosling_atomic_fence(void) {
+#if defined(__GNUC__) || defined(__clang__)
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#else
+    atomic_thread_fence(memory_order_seq_cst);
+#endif
+}
+
+#if defined(__GNUC__) || defined(__clang__)
+#define GOSLING_ATOMIC_EXEC_TYPED(T, PTR, GRP, VAL1, VAL2, OUT)                                    \
+    do {                                                                                           \
+        T *p_ = (T *)(PTR);                                                                        \
+        T v1_ = (T)(VAL1);                                                                         \
+        T v2_ = (T)(VAL2);                                                                         \
+        switch (GRP) {                                                                             \
+            case 0: *(OUT) = (uint64_t)__atomic_load_n(p_, __ATOMIC_SEQ_CST); break;               \
+            case 1: __atomic_store_n(p_, v1_, __ATOMIC_SEQ_CST); *(OUT) = 0; break;                \
+            case 2: *(OUT) = (uint64_t)__atomic_fetch_add(p_, v1_, __ATOMIC_SEQ_CST); break;       \
+            case 3: *(OUT) = (uint64_t)__atomic_fetch_sub(p_, v1_, __ATOMIC_SEQ_CST); break;       \
+            case 4: *(OUT) = (uint64_t)__atomic_fetch_and(p_, v1_, __ATOMIC_SEQ_CST); break;       \
+            case 5: *(OUT) = (uint64_t)__atomic_fetch_or(p_, v1_, __ATOMIC_SEQ_CST); break;        \
+            case 6: *(OUT) = (uint64_t)__atomic_fetch_xor(p_, v1_, __ATOMIC_SEQ_CST); break;       \
+            case 7: *(OUT) = (uint64_t)__atomic_exchange_n(p_, v1_, __ATOMIC_SEQ_CST); break;      \
+            case 8: {                                                                              \
+                T exp_ = v1_;                                                                      \
+                (void)__atomic_compare_exchange_n(                                                 \
+                    p_, &exp_, v2_, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);                    \
+                *(OUT) = (uint64_t)exp_;                                                           \
+                break;                                                                             \
+            }                                                                                      \
+            default: return -1;                                                                    \
+        }                                                                                          \
+    } while (0)
+#else
+#define GOSLING_ATOMIC_EXEC_TYPED(T, PTR, GRP, VAL1, VAL2, OUT)                                    \
+    do {                                                                                           \
+        _Atomic T *p_ = (_Atomic T *)(PTR);                                                        \
+        T v1_ = (T)(VAL1);                                                                         \
+        T v2_ = (T)(VAL2);                                                                         \
+        switch (GRP) {                                                                             \
+            case 0: *(OUT) = (uint64_t)atomic_load_explicit(p_, memory_order_seq_cst); break;      \
+            case 1: atomic_store_explicit(p_, v1_, memory_order_seq_cst); *(OUT) = 0; break;       \
+            case 2:                                                                                \
+                *(OUT) = (uint64_t)atomic_fetch_add_explicit(p_, v1_, memory_order_seq_cst);       \
+                break;                                                                             \
+            case 3:                                                                                \
+                *(OUT) = (uint64_t)atomic_fetch_sub_explicit(p_, v1_, memory_order_seq_cst);       \
+                break;                                                                             \
+            case 4:                                                                                \
+                *(OUT) = (uint64_t)atomic_fetch_and_explicit(p_, v1_, memory_order_seq_cst);       \
+                break;                                                                             \
+            case 5:                                                                                \
+                *(OUT) = (uint64_t)atomic_fetch_or_explicit(p_, v1_, memory_order_seq_cst);        \
+                break;                                                                             \
+            case 6:                                                                                \
+                *(OUT) = (uint64_t)atomic_fetch_xor_explicit(p_, v1_, memory_order_seq_cst);       \
+                break;                                                                             \
+            case 7:                                                                                \
+                *(OUT) = (uint64_t)atomic_exchange_explicit(p_, v1_, memory_order_seq_cst);        \
+                break;                                                                             \
+            case 8: {                                                                              \
+                T exp_ = v1_;                                                                      \
+                (void)atomic_compare_exchange_strong_explicit(                                     \
+                    p_, &exp_, v2_, memory_order_seq_cst, memory_order_seq_cst);                   \
+                *(OUT) = (uint64_t)exp_;                                                           \
+                break;                                                                             \
+            }                                                                                      \
+            default: return -1;                                                                    \
+        }                                                                                          \
+    } while (0)
+#endif
+
+static int gosling_atomic_dispatch(
+    uint8_t *ptr, uint32_t grp, uint64_t width, uint64_t val1, uint64_t val2, uint64_t *out) {
+    switch (width) {
+        case 1: GOSLING_ATOMIC_EXEC_TYPED(uint8_t, ptr, grp, val1, val2, out); return 0;
+        case 2: GOSLING_ATOMIC_EXEC_TYPED(uint16_t, ptr, grp, val1, val2, out); return 0;
+        case 4: GOSLING_ATOMIC_EXEC_TYPED(uint32_t, ptr, grp, val1, val2, out); return 0;
+        case 8: GOSLING_ATOMIC_EXEC_TYPED(uint64_t, ptr, grp, val1, val2, out); return 0;
+        default: return -1;
+    }
+}
+
+// Executes a Wasm atomic load/store/rmw/cmpxchg (sub_op 0x10..0x4E) with seq_cst ordering.
+// out_trap: 0 = ok, 1 = MemoryOutOfBounds, 2 = UnalignedAtomic, 3 = unsupported.
+uint64_t gosling_atomic_rmw(
+    gosling_bytes_rw mem,
+    int64_t byte_off,
+    int64_t byte_len,
+    uint64_t ea,
+    uint32_t sub_op,
+    uint64_t val1,
+    uint64_t val2,
+    int32_t *out_trap) {
+    *out_trap = 0;
+    if (sub_op < 0x10U || sub_op > 0x4EU) {
+        *out_trap = 3;
+        return 0;
+    }
+    if (!mem.data || mem.len < 0 || byte_off < 0 || byte_len < 0
+        || byte_off > mem.len || byte_len > mem.len - byte_off) {
+        *out_trap = 1;
+        return 0;
+    }
+    uint32_t rel = sub_op - 0x10U;
+    uint32_t grp = rel / 7U;
+    uint32_t k = rel % 7U;
+    uint64_t width = (k == 1U) ? 8ULL : (k == 0U || k == 6U) ? 4ULL : (k == 3U || k == 5U) ? 2ULL : 1ULL;
+    if (ea > (uint64_t)byte_len || width > (uint64_t)byte_len - ea) {
+        *out_trap = 1;
+        return 0;
+    }
+    if ((ea & (width - 1ULL)) != 0ULL) {
+        *out_trap = 2;
+        return 0;
+    }
+    uint8_t *ptr = mem.data + (size_t)byte_off + (size_t)ea;
+    if (((uintptr_t)ptr & (uintptr_t)(width - 1ULL)) != 0U) {
+        *out_trap = 2;
+        return 0;
+    }
+    uint64_t out = 0;
+    if (gosling_atomic_dispatch(ptr, grp, width, val1, val2, &out) != 0) {
+        *out_trap = 3;
+        return 0;
+    }
+    return out;
+}

@@ -33,6 +33,8 @@ inductive TrapCode where
   | IncompatibleImportType
   | UncaughtException
   | NullReference
+  | UnalignedAtomic
+  | ExpectedSharedMemory
   deriving DecidableEq, Repr, Inhabited
 
 def jit_code_to_trap (code : Int32) : TrapCode := Id.run do

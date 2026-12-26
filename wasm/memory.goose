@@ -17,6 +17,7 @@ struct Memory {
     pages:          u32     = 0,
     max_pages:      u32     = 256,
     has_max:        bool    = false,
+    is_shared:      bool    = false,
     hard_max_pages: u32     = 256,
     byte_length:    u64     = 0,
     bytes:          u8[>..] = [],
@@ -34,7 +35,8 @@ fn init_memory(
     min_pages:      u32,
     max_pages_in:   u32,
     has_max_in:     bool,
-    hard_max_pages: u32 = 256,
+    hard_max_pages: u32  = 256,
+    is_shared_in:   bool = false,
 ) -> bool {
     let cap_pages = min(hard_max_pages, WASM_MAX_32BIT_PAGES);
     guard min_pages <= cap_pages else { return false; }
@@ -45,6 +47,7 @@ fn init_memory(
     mem.pages = min_pages;
     mem.max_pages = eff_max;
     mem.has_max = has_max_in;
+    mem.is_shared = is_shared_in;
     mem.hard_max_pages = cap_pages;
     mem.byte_length = total_bytes;
     let target_len = total_bytes as i64;

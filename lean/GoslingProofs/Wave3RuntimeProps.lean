@@ -122,16 +122,18 @@ theorem fast_range_unbiased_u64_le_one (rng : Gen.Random.WyRand) (range : UInt64
 
 -- wasm/module.goose (`defer` rollback decoders)
 
-theorem parse_limits_oob_rollback (data : Array UInt8) (cursor : Int64) (allow_mem64 : Bool)
+theorem parse_limits_oob_rollback (data : Array UInt8) (cursor : Int64)
+    (allow_mem64 allow_shared : Bool)
     (h : cursor < 0 ∨ Hiss.len data ≤ cursor) :
-    Gen.Module.parse_limits data cursor allow_mem64 = .ok ({}, false, cursor) := by
+    Gen.Module.parse_limits data cursor allow_mem64 allow_shared = .ok ({}, false, cursor) := by
   unfold Gen.Module.parse_limits
   rw [ite_eq_left (by simp [h])]; rfl
 
 theorem parse_limits_rejects_mem64_when_disabled (data : Array UInt8) (cursor : Int64)
+    (allow_shared : Bool)
     (hpos : 0 ≤ cursor.toInt) (hlt : cursor.toInt.toNat < data.size) (hsz : data.size < 2 ^ 63)
     (hflag : data[cursor.toInt.toNat]'hlt = 0x04 ∨ data[cursor.toInt.toNat]'hlt = 0x05) :
-    Gen.Module.parse_limits data cursor false = .ok ({}, false, cursor) := by
+    Gen.Module.parse_limits data cursor false allow_shared = .ok ({}, false, cursor) := by
   unfold Gen.Module.parse_limits
   have hlen := len_toInt data hsz
   have hge0 : cursor ≥ 0 := Int64.le_iff_toInt_le.mpr (by change (0 : Int) ≤ cursor.toInt; omega)
@@ -143,18 +145,21 @@ theorem parse_limits_rejects_mem64_when_disabled (data : Array UInt8) (cursor : 
   · rw [h4]; dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
     simp only [show ((0x04 : UInt8) == 0x00) = false by decide,
       show ((0x04 : UInt8) == 0x01) = false by decide,
-      Bool.or_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte, Bool.not_false]
+      show ((0x04 : UInt8) == 0x03) = false by decide,
+      Bool.or_false, Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte, Bool.not_false]
   · rw [h5]; dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
     simp only [show ((0x05 : UInt8) == 0x00) = false by decide,
       show ((0x05 : UInt8) == 0x01) = false by decide,
-      Bool.or_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte, Bool.not_false]
+      show ((0x05 : UInt8) == 0x03) = false by decide,
+      Bool.or_false, Bool.and_false, Bool.false_and, Bool.false_eq_true, ↓reduceIte, Bool.not_false]
 
 theorem parse_limits_rejects_invalid_flag_rollback (data : Array UInt8) (cursor : Int64)
-    (allow_mem64 : Bool)
+    (allow_mem64 allow_shared : Bool)
     (hpos : 0 ≤ cursor.toInt) (hlt : cursor.toInt.toNat < data.size) (hsz : data.size < 2 ^ 63)
     (hflag : data[cursor.toInt.toNat]'hlt ≠ 0x00 ∧ data[cursor.toInt.toNat]'hlt ≠ 0x01 ∧
-      data[cursor.toInt.toNat]'hlt ≠ 0x04 ∧ data[cursor.toInt.toNat]'hlt ≠ 0x05) :
-    Gen.Module.parse_limits data cursor allow_mem64 = .ok ({}, false, cursor) := by
+      data[cursor.toInt.toNat]'hlt ≠ 0x03 ∧ data[cursor.toInt.toNat]'hlt ≠ 0x04 ∧
+      data[cursor.toInt.toNat]'hlt ≠ 0x05 ∧ data[cursor.toInt.toNat]'hlt ≠ 0x07) :
+    Gen.Module.parse_limits data cursor allow_mem64 allow_shared = .ok ({}, false, cursor) := by
   unfold Gen.Module.parse_limits
   have hlen := len_toInt data hsz
   have hge0 : cursor ≥ 0 := Int64.le_iff_toInt_le.mpr (by change (0 : Int) ≤ cursor.toInt; omega)
@@ -163,18 +168,20 @@ theorem parse_limits_rejects_invalid_flag_rollback (data : Array UInt8) (cursor 
   dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
   rw [Hiss.get_of_bounds data cursor hpos hlt]
   dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
-  obtain ⟨h0, h1, h4, h5⟩ := hflag
+  obtain ⟨h0, h1, h3, h4, h5, h7⟩ := hflag
   have hb0 : (data[cursor.toInt.toNat]'hlt == 0x00) = false := beq_eq_false_iff_ne.mpr h0
   have hb1 : (data[cursor.toInt.toNat]'hlt == 0x01) = false := beq_eq_false_iff_ne.mpr h1
+  have hb3 : (data[cursor.toInt.toNat]'hlt == 0x03) = false := beq_eq_false_iff_ne.mpr h3
   have hb4 : (data[cursor.toInt.toNat]'hlt == 0x04) = false := beq_eq_false_iff_ne.mpr h4
   have hb5 : (data[cursor.toInt.toNat]'hlt == 0x05) = false := beq_eq_false_iff_ne.mpr h5
-  simp only [hb0, hb1, hb4, hb5, Bool.or_false, Bool.and_false, Bool.false_eq_true, ↓reduceIte,
-    Bool.not_false]
+  have hb7 : (data[cursor.toInt.toNat]'hlt == 0x07) = false := beq_eq_false_iff_ne.mpr h7
+  simp only [hb0, hb1, hb3, hb4, hb5, hb7, Bool.or_false, Bool.and_false, Bool.false_eq_true,
+    ↓reduceIte, Bool.not_false]
 
 theorem parse_limits_u32_no_max_single (min_b : UInt8) (h : min_b.toNat < 128) :
-    Gen.Module.parse_limits #[0x00, min_b] 0 false =
+    Gen.Module.parse_limits #[0x00, min_b] 0 false false =
       .ok ({ min := Hiss.cast min_b, max := 0, min64 := Hiss.cast min_b, max64 := 0,
-             has_max := false, is_mem64 := false }, true, 2) := by
+             has_max := false, is_mem64 := false, is_shared := false }, true, 2) := by
   unfold Gen.Module.parse_limits Gen.Module.decode_u32_leb Gen.Module.decode_uleb
   have h80 : min_b &&& 0x80 = 0 := by
     apply UInt8.toBitVec_inj.mp
@@ -208,26 +215,41 @@ theorem parse_limits_u32_no_max_single (min_b : UInt8) (h : min_b.toNat < 128) :
   dsimp only [Bind.bind, Except.bind, Pure.pure, Except.pure]
   simp only [h80, BEq.rfl, Bool.not_true, Bool.false_eq_true, ↓reduceIte,
     show ((0x00 : UInt8) == 0x01) = false by decide,
+    show ((0x00 : UInt8) == 0x03) = false by decide,
+    Bool.or_false,
     show (1 : Int64) + 1 = 2 by decide, hcu32, hcu64]
 
 theorem parse_limits_u32_rejects_min_gt_max_rollback :
-    Gen.Module.parse_limits #[0x01, 5, 4] 0 false = .ok ({}, false, 0) := by
+    Gen.Module.parse_limits #[0x01, 5, 4] 0 false false = .ok ({}, false, 0) := by
   decide
 
 theorem parse_limits_u32_with_max_valid :
-    Gen.Module.parse_limits #[0x01, 2, 8] 0 false =
-      .ok ({ min := 2, max := 8, min64 := 2, max64 := 8, has_max := true, is_mem64 := false },
+    Gen.Module.parse_limits #[0x01, 2, 8] 0 false false =
+      .ok ({ min := 2, max := 8, min64 := 2, max64 := 8, has_max := true, is_mem64 := false,
+             is_shared := false },
            true, 3) := by
   decide
 
+theorem parse_limits_shared_with_max_valid :
+    Gen.Module.parse_limits #[0x03, 1, 4] 0 false true =
+      .ok ({ min := 1, max := 4, min64 := 1, max64 := 4, has_max := true, is_mem64 := false,
+             is_shared := true },
+           true, 3) := by
+  decide
+
+theorem parse_limits_shared_rejects_no_max_rollback :
+    Gen.Module.parse_limits #[0x02, 1] 0 false true = .ok ({}, false, 0) := by
+  decide
+
 theorem parse_limits_mem64_with_max_valid :
-    Gen.Module.parse_limits #[0x05, 1, 10] 0 true =
-      .ok ({ min := 1, max := 10, min64 := 1, max64 := 10, has_max := true, is_mem64 := true },
+    Gen.Module.parse_limits #[0x05, 1, 10] 0 true false =
+      .ok ({ min := 1, max := 10, min64 := 1, max64 := 10, has_max := true, is_mem64 := true,
+             is_shared := false },
            true, 3) := by
   decide
 
 theorem parse_limits_mem64_rejects_min_gt_max_rollback :
-    Gen.Module.parse_limits #[0x05, 10, 9] 0 true = .ok ({}, false, 0) := by
+    Gen.Module.parse_limits #[0x05, 10, 9] 0 true false = .ok ({}, false, 0) := by
   decide
 
 theorem decode_val_type_ext_oob_rollback (data : Array UInt8) (cursor num_types : Int64)

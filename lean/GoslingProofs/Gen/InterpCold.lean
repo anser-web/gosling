@@ -52,6 +52,8 @@ inductive TrapCode where
   | IncompatibleImportType
   | UncaughtException
   | NullReference
+  | UnalignedAtomic
+  | ExpectedSharedMemory
   deriving DecidableEq, Repr, Inhabited
 
 inductive StepKind where
