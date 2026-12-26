@@ -72,6 +72,8 @@ typedef struct {
     int64_t   out_status;     // +144
     uint64_t  saved_rsp;      // +152 (host rsp at prologue; unwinds native call frames)
     uint64_t  rsp_limit;      // +160 (saved_rsp - 8192; bounds native call recursion depth)
+    uint64_t *v128_hi;        // +168 (NULL unless v128_hi_len >= regs_len)
+    int64_t   v128_hi_len;    // +176
 } GoslingJitCtx;
 
 typedef void (*gosling_jit_entry_fn)(GoslingJitCtx *ctx);
@@ -95,9 +97,10 @@ int32_t gosling_jit_abi(void) {
 }
 
 // Returns bitmask of verified host x86-64 ISA extensions:
-//   bit 0 (1): SSE4.1 (`roundsd`/`roundss`)
+//   bit 0 (1): SSE4.1 (`roundsd`/`roundss`, `pmulld`, `pmin*`/`pmax*`)
 //   bit 1 (2): POPCNT (`popcnt`)
 //   bit 2 (4): AVX    (3-operand VEX scalar FP, verified via OSXSAVE + XGETBV)
+//   bit 3 (8): SSSE3  (`pshufb`, `pabsb`/`pabsw`/`pabsd`)
 int32_t gosling_jit_cpu_features(void) {
 #if defined(__x86_64__) || defined(_M_AMD64)
     uint32_t eax = 0, ebx = 0, ecx = 0, edx = 0;
@@ -110,6 +113,7 @@ int32_t gosling_jit_cpu_features(void) {
     (void)eax; (void)ebx; (void)edx;
 #endif
     int32_t feats = 0;
+    if (ecx & (1U << 9))  { feats |= 8; } // SSSE3
     if (ecx & (1U << 19)) { feats |= 1; } // SSE4.1
     if (ecx & (1U << 23)) { feats |= 2; } // POPCNT
     if ((ecx & (1U << 27)) && (ecx & (1U << 28))) {
@@ -200,6 +204,7 @@ uint8_t gosling_jit_run(
     gosling_jit_u64_ro consts,
     gosling_jit_u32_ro br_targets,
     gosling_jit_u64_rw regs,
+    gosling_jit_u64_rw v128_hi,
     gosling_jit_frames_rw frames,
     gosling_jit_u64_rw globals,
     gosling_jit_bytes_rw mem,
@@ -241,6 +246,15 @@ uint8_t gosling_jit_run(
     ctx.out_status = 0;
     ctx.saved_rsp = 0;
     ctx.rsp_limit = 0;
+    // Defense(v128-hi-bounds): Only exposes ctx.v128_hi when v128_hi covers all regs.len slots so JIT frames never read or write past v128_hi.
+    // Cost: out-of-bounds native heap access or crash if a caller passes a shorter or empty v128_hi slice on a SIMD module.
+    if (v128_hi.data && v128_hi.len >= regs.len) {
+        ctx.v128_hi = v128_hi.data;
+        ctx.v128_hi_len = v128_hi.len;
+    } else {
+        ctx.v128_hi = NULL;
+        ctx.v128_hi_len = 0;
+    }
 
     gosling_jit_entry_fn entry;
     uintptr_t addr = (uintptr_t)code_base;
@@ -255,7 +269,7 @@ uint8_t gosling_jit_run(
     return (uint8_t)ctx.out_status;
 #else
     (void)code_base; (void)pc_table; (void)consts; (void)br_targets;
-    (void)regs; (void)frames; (void)globals; (void)mem;
+    (void)regs; (void)v128_hi; (void)frames; (void)globals; (void)mem;
     (void)pc; (void)fp; (void)csp; (void)fuel; (void)fuel_on;
     *out_trap = 1;
     return 1;

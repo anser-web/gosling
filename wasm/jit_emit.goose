@@ -41,6 +41,8 @@ const CTX_OUT_TRAP:    i32 = 136;
 const CTX_OUT_STATUS:  i32 = 144;
 const CTX_SAVED_RSP:   i32 = 152;
 const CTX_CSP_LIMIT:   i32 = 160; // min(frames_len, base_csp + 512) -> single-cmp call guard!
+const CTX_V128_HI:     i32 = 168;
+const CTX_V128_HI_LEN: i32 = 176;
 
 // Cap native host stack recursion at 512 frames (8 KiB); deeper calls flush lazily to ctx.frames.
 const JIT_MAX_NATIVE_DEPTH: i32 = 512;
@@ -60,6 +62,7 @@ const JIT_TRAP_GLOB:     u32 = 8;
 const CPU_FEAT_SSE41:  i32 = 1;
 const CPU_FEAT_POPCNT: i32 = 2;
 const CPU_FEAT_AVX:    i32 = 4;
+const CPU_FEAT_SSSE3:  i32 = 8;
 
 // Sentinel fixup targets patched to shared out-of-line runtime stubs.
 const JIT_FIXUP_EXIT:      u32 = 0xFFFFFFFF;
@@ -185,7 +188,7 @@ inline fn jit_emit_update_fast_csp_limit(c: u8[>..]&) {
 }
 
 // Emits ABI-compliant entry prologue at offset 0 (saves Win64 RSI/RDI/XMM6..XMM9, pushes sentinel ret1).
-fn jit_emit_prologue(b: JitBuilder&, is_sysv: bool) {
+fn jit_emit_prologue(b: JitBuilder&, is_sysv: bool, uses_v128: bool = false) {
     let c .= b.code;
     x64_push(c, RBX);
     x64_push(c, RBP);
@@ -231,6 +234,18 @@ fn jit_emit_prologue(b: JitBuilder&, is_sysv: bool) {
     let fuel_ok = x64_jcc_rel32(c, CC_NE);
     x64_mov_ri64(c, R15, 0x7FFFFFFFFFFFFFFF);
     patch_rel32(c, fuel_ok, c.len);
+
+    if uses_v128 {
+        x64_load_disp(c, true, RAX, RBX, CTX_V128_HI);
+        x64_test_rr(c, true, RAX, RAX);
+        let hi_ok = x64_jcc_rel32(c, CC_NE);
+        x64_load_disp(c, true, RAX, RBX, CTX_PC);
+        x64_mov_ri32(c, RCX, JIT_TRAP_NONE);
+        x64_mov_ri32(c, RDX, RUN_COLD);
+        let bail_d = x64_jmp_rel32(c);
+        jit_add_pc_fixup(b, bail_d, JIT_FIXUP_EXIT);
+        patch_rel32(c, hi_ok, c.len);
+    }
 
     x64_load_disp(c, true, RAX, RBX, CTX_PC);
     x64_load_disp(c, true, RDX, RBX, CTX_PC_TABLE);

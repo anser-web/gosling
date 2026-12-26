@@ -3,6 +3,8 @@ import Hiss
 open Hiss
 namespace GoslingProofs.Gen.JitX64
 
+def RAX : UInt8 := 0
+
 def emit_u32_le (c : Array UInt8) (v : UInt32) : Array UInt8 := Id.run do
   let mut c := c
   c := c.push ((Hiss.cast (v &&& 0xFF) : UInt8))
@@ -909,6 +911,210 @@ def x64_vex_ucomi_mem (c : Array UInt8) (is_f64 : Bool) (a : UInt8) (base : UInt
   c := c.push (0x2E)
   let _h0 := emit_modrm_disp c a base disp
   c := _h0
+  return c
+
+def x64_movdqu_load_sib (c : Array UInt8) (xmm : UInt8) (base : UInt8) (idx : UInt8) : Array UInt8 := Id.run do
+  let mut c := c
+  c := c.push (0xF3)
+  let _h0 := emit_rex c false xmm idx base
+  c := _h0
+  c := c.push (0x0F)
+  c := c.push (0x6F)
+  let _h1 := emit_modrm_sib c xmm base idx 0
+  c := _h1
+  return c
+
+def x64_movdqu_store_sib (c : Array UInt8) (base : UInt8) (idx : UInt8) (xmm : UInt8) : Array UInt8 := Id.run do
+  let mut c := c
+  c := c.push (0xF3)
+  let _h0 := emit_rex c false xmm idx base
+  c := _h0
+  c := c.push (0x0F)
+  c := c.push (0x7F)
+  let _h1 := emit_modrm_sib c xmm base idx 0
+  c := _h1
+  return c
+
+def x64_movhpd_load_disp (c : Array UInt8) (xmm : UInt8) (base : UInt8) (disp : Int32) : Array UInt8 := Id.run do
+  let mut c := c
+  c := c.push (0x66)
+  let _h0 := emit_rex c false xmm 0 base
+  c := _h0
+  c := c.push (0x0F)
+  c := c.push (0x16)
+  let _h1 := emit_modrm_disp c xmm base disp
+  c := _h1
+  return c
+
+def x64_movlpd_store_disp (c : Array UInt8) (base : UInt8) (disp : Int32) (xmm : UInt8) : Array UInt8 := Id.run do
+  let mut c := c
+  c := c.push (0x66)
+  let _h0 := emit_rex c false xmm 0 base
+  c := _h0
+  c := c.push (0x0F)
+  c := c.push (0x13)
+  let _h1 := emit_modrm_disp c xmm base disp
+  c := _h1
+  return c
+
+def x64_movhpd_store_disp (c : Array UInt8) (base : UInt8) (disp : Int32) (xmm : UInt8) : Array UInt8 := Id.run do
+  let mut c := c
+  c := c.push (0x66)
+  let _h0 := emit_rex c false xmm 0 base
+  c := _h0
+  c := c.push (0x0F)
+  c := c.push (0x17)
+  let _h1 := emit_modrm_disp c xmm base disp
+  c := _h1
+  return c
+
+def x64_movd_to_xmm (c : Array UInt8) (w : Bool) (xmm : UInt8) (gpr : UInt8) : Array UInt8 := Id.run do
+  let mut c := c
+  c := c.push (0x66)
+  let _h0 := emit_rex c w xmm 0 gpr
+  c := _h0
+  c := c.push (0x0F)
+  c := c.push (0x6E)
+  let _h1 := emit_modrm_reg c xmm gpr
+  c := _h1
+  return c
+
+def x64_movd_from_xmm (c : Array UInt8) (w : Bool) (gpr : UInt8) (xmm : UInt8) : Array UInt8 := Id.run do
+  let mut c := c
+  c := c.push (0x66)
+  let _h0 := emit_rex c w xmm 0 gpr
+  c := _h0
+  c := c.push (0x0F)
+  c := c.push (0x7E)
+  let _h1 := emit_modrm_reg c xmm gpr
+  c := _h1
+  return c
+
+def x64_xmm_op_rr (c : Array UInt8) (op : UInt8) (dst : UInt8) (src : UInt8) : Array UInt8 := Id.run do
+  let mut c := c
+  c := c.push (0x66)
+  let _h0 := emit_rex c false dst 0 src
+  c := _h0
+  c := c.push (0x0F)
+  c := c.push (op)
+  let _h1 := emit_modrm_reg c dst src
+  c := _h1
+  return c
+
+def x64_xmm_packed_fp (c : Array UInt8) (is_f64 : Bool) (op : UInt8) (dst : UInt8) (src : UInt8) : Array UInt8 := Id.run do
+  let mut c := c
+  if is_f64 then
+    c := c.push (0x66)
+  let _h0 := emit_rex c false dst 0 src
+  c := _h0
+  c := c.push (0x0F)
+  c := c.push (op)
+  let _h1 := emit_modrm_reg c dst src
+  c := _h1
+  return c
+
+def x64_xmm_cmp_fp (c : Array UInt8) (is_f64 : Bool) (dst : UInt8) (src : UInt8) (pred : UInt8) : Array UInt8 := Id.run do
+  let mut c := c
+  if is_f64 then
+    c := c.push (0x66)
+  let _h0 := emit_rex c false dst 0 src
+  c := _h0
+  c := c.push (0x0F)
+  c := c.push (0xC2)
+  let _h1 := emit_modrm_reg c dst src
+  c := _h1
+  c := c.push (pred)
+  return c
+
+def x64_xmm_pshufd (c : Array UInt8) (dst : UInt8) (src : UInt8) (imm : UInt8) : Array UInt8 := Id.run do
+  let mut c := c
+  c := c.push (0x66)
+  let _h0 := emit_rex c false dst 0 src
+  c := _h0
+  c := c.push (0x0F)
+  c := c.push (0x70)
+  let _h1 := emit_modrm_reg c dst src
+  c := _h1
+  c := c.push (imm)
+  return c
+
+def x64_xmm_pshuflw (c : Array UInt8) (dst : UInt8) (src : UInt8) (imm : UInt8) : Array UInt8 := Id.run do
+  let mut c := c
+  c := c.push (0xF2)
+  let _h0 := emit_rex c false dst 0 src
+  c := _h0
+  c := c.push (0x0F)
+  c := c.push (0x70)
+  let _h1 := emit_modrm_reg c dst src
+  c := _h1
+  c := c.push (imm)
+  return c
+
+def x64_xmm_psrad_imm (c : Array UInt8) (xmm : UInt8) (imm : UInt8) : Array UInt8 := Id.run do
+  let mut c := c
+  c := c.push (0x66)
+  let _h0 := emit_rex c false 0 0 xmm
+  c := _h0
+  c := c.push (0x0F)
+  c := c.push (0x72)
+  let _h1 := emit_modrm_reg c 4 xmm
+  c := _h1
+  c := c.push (imm)
+  return c
+
+def x64_xmm_pmovmskb (c : Array UInt8) (gpr : UInt8) (xmm : UInt8) : Array UInt8 := Id.run do
+  let mut c := c
+  c := c.push (0x66)
+  let _h0 := emit_rex c false gpr 0 xmm
+  c := _h0
+  c := c.push (0x0F)
+  c := c.push (0xD7)
+  let _h1 := emit_modrm_reg c gpr xmm
+  c := _h1
+  return c
+
+def x64_xmm_movmsk (c : Array UInt8) (is_f64 : Bool) (gpr : UInt8) (xmm : UInt8) : Array UInt8 := Id.run do
+  let mut c := c
+  if is_f64 then
+    c := c.push (0x66)
+  let _h0 := emit_rex c false gpr 0 xmm
+  c := _h0
+  c := c.push (0x0F)
+  c := c.push (0x50)
+  let _h1 := emit_modrm_reg c gpr xmm
+  c := _h1
+  return c
+
+def x64_xmm_op38_rr (c : Array UInt8) (op38 : UInt8) (dst : UInt8) (src : UInt8) : Array UInt8 := Id.run do
+  let mut c := c
+  c := c.push (0x66)
+  let _h0 := emit_rex c false dst 0 src
+  c := _h0
+  c := c.push (0x0F)
+  c := c.push (0x38)
+  c := c.push (op38)
+  let _h1 := emit_modrm_reg c dst src
+  c := _h1
+  return c
+
+def x64_xmm_splat_imm32 (c : Array UInt8) (xmm : UInt8) (imm : UInt32) : Array UInt8 := Id.run do
+  let mut c := c
+  let _h0 := x64_mov_ri32 c RAX imm
+  c := _h0
+  let _h1 := x64_movd_to_xmm c false xmm RAX
+  c := _h1
+  let _h2 := x64_xmm_pshufd c xmm xmm 0
+  c := _h2
+  return c
+
+def x64_xmm_splat_imm64 (c : Array UInt8) (xmm : UInt8) (imm : UInt64) : Array UInt8 := Id.run do
+  let mut c := c
+  let _h0 := x64_mov_ri64 c RAX imm
+  c := _h0
+  let _h1 := x64_movd_to_xmm c true xmm RAX
+  c := _h1
+  let _h2 := x64_xmm_pshufd c xmm xmm 0x44
+  c := _h2
   return c
 
 end GoslingProofs.Gen.JitX64

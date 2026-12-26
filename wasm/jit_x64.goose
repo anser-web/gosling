@@ -677,3 +677,153 @@ inline fn x64_vex_ucomi_mem(c: u8[>..]&, is_f64: bool, a: u8, base: u8, disp: i3
     c.push(0x2E);
     emit_modrm_disp(c, a, base, disp);
 }
+
+// ---- SSE2 / SSSE3 / SSE4.1 128-bit vector instructions (`xmm0..xmm5`) ------
+
+// `movdqu xmm, [base + idx]` (128-bit unaligned indexed load)
+inline fn x64_movdqu_load_sib(c: u8[>..]&, xmm: u8, base: u8, idx: u8) {
+    c.push(0xF3);
+    emit_rex(c, false, xmm, idx, base);
+    c.push(0x0F); c.push(0x6F);
+    emit_modrm_sib(c, xmm, base, idx, 0);
+}
+
+// `movdqu [base + idx], xmm` (128-bit unaligned indexed store)
+inline fn x64_movdqu_store_sib(c: u8[>..]&, base: u8, idx: u8, xmm: u8) {
+    c.push(0xF3);
+    emit_rex(c, false, xmm, idx, base);
+    c.push(0x0F); c.push(0x7F);
+    emit_modrm_sib(c, xmm, base, idx, 0);
+}
+
+// `movhpd xmm, [base + disp]` (loads upper 64 bits; preserves bits 0..63)
+inline fn x64_movhpd_load_disp(c: u8[>..]&, xmm: u8, base: u8, disp: i32) {
+    c.push(0x66);
+    emit_rex(c, false, xmm, 0, base);
+    c.push(0x0F); c.push(0x16);
+    emit_modrm_disp(c, xmm, base, disp);
+}
+
+// `movlpd [base + disp], xmm` (stores lower 64 bits)
+inline fn x64_movlpd_store_disp(c: u8[>..]&, base: u8, disp: i32, xmm: u8) {
+    c.push(0x66);
+    emit_rex(c, false, xmm, 0, base);
+    c.push(0x0F); c.push(0x13);
+    emit_modrm_disp(c, xmm, base, disp);
+}
+
+// `movhpd [base + disp], xmm` (stores upper 64 bits)
+inline fn x64_movhpd_store_disp(c: u8[>..]&, base: u8, disp: i32, xmm: u8) {
+    c.push(0x66);
+    emit_rex(c, false, xmm, 0, base);
+    c.push(0x0F); c.push(0x17);
+    emit_modrm_disp(c, xmm, base, disp);
+}
+
+// `movd`/`movq xmm, gpr` (zero-extends to 128 bits)
+inline fn x64_movd_to_xmm(c: u8[>..]&, w: bool, xmm: u8, gpr: u8) {
+    c.push(0x66);
+    emit_rex(c, w, xmm, 0, gpr);
+    c.push(0x0F); c.push(0x6E);
+    emit_modrm_reg(c, xmm, gpr);
+}
+
+// `movd`/`movq gpr, xmm` (extracts low 32/64 bits; `w=false` zero-extends into 64-bit GPR)
+inline fn x64_movd_from_xmm(c: u8[>..]&, w: bool, gpr: u8, xmm: u8) {
+    c.push(0x66);
+    emit_rex(c, w, xmm, 0, gpr);
+    c.push(0x0F); c.push(0x7E);
+    emit_modrm_reg(c, xmm, gpr);
+}
+
+// `66 0F <op> dst, src` (SSE2 packed integer/bitwise/compare ops: padd*, psub*, pmullw, pmuludq,
+// pminub/pmaxub/pminsw/pmaxsw, paddusb, packsswb, pand/pandn/por/pxor, pcmpeq*, pcmpgt*, punpck*)
+inline fn x64_xmm_op_rr(c: u8[>..]&, op: u8, dst: u8, src: u8) {
+    c.push(0x66);
+    emit_rex(c, false, dst, 0, src);
+    c.push(0x0F); c.push(op);
+    emit_modrm_reg(c, dst, src);
+}
+
+// Packed `f32x4` (`is_f64=false`) or `f64x2` (`is_f64=true`) op:
+// 0x51 sqrt, 0x54 and, 0x55 andn, 0x56 or, 0x57 xor, 0x58 add, 0x59 mul, 0x5C sub, 0x5D min, 0x5E div, 0x5F max
+inline fn x64_xmm_packed_fp(c: u8[>..]&, is_f64: bool, op: u8, dst: u8, src: u8) {
+    if is_f64 { c.push(0x66); }
+    emit_rex(c, false, dst, 0, src);
+    c.push(0x0F); c.push(op);
+    emit_modrm_reg(c, dst, src);
+}
+
+// `cmpps`/`cmppd dst, src, pred` (0=eq, 1=lt, 2=le, 3=unord, 4=neq)
+inline fn x64_xmm_cmp_fp(c: u8[>..]&, is_f64: bool, dst: u8, src: u8, pred: u8) {
+    if is_f64 { c.push(0x66); }
+    emit_rex(c, false, dst, 0, src);
+    c.push(0x0F); c.push(0xC2);
+    emit_modrm_reg(c, dst, src);
+    c.push(pred);
+}
+
+// `pshufd dst, src, imm8`
+inline fn x64_xmm_pshufd(c: u8[>..]&, dst: u8, src: u8, imm: u8) {
+    c.push(0x66);
+    emit_rex(c, false, dst, 0, src);
+    c.push(0x0F); c.push(0x70);
+    emit_modrm_reg(c, dst, src);
+    c.push(imm);
+}
+
+// `pshuflw dst, src, imm8`
+inline fn x64_xmm_pshuflw(c: u8[>..]&, dst: u8, src: u8, imm: u8) {
+    c.push(0xF2);
+    emit_rex(c, false, dst, 0, src);
+    c.push(0x0F); c.push(0x70);
+    emit_modrm_reg(c, dst, src);
+    c.push(imm);
+}
+
+// `psrad xmm, imm8` (arithmetic shift right of 32-bit lanes)
+inline fn x64_xmm_psrad_imm(c: u8[>..]&, xmm: u8, imm: u8) {
+    c.push(0x66);
+    emit_rex(c, false, 0, 0, xmm);
+    c.push(0x0F); c.push(0x72);
+    emit_modrm_reg(c, 4, xmm);
+    c.push(imm);
+}
+
+// `pmovmskb gpr, xmm` (extracts 16 byte sign bits into low 16 bits of gpr, zero-extended)
+inline fn x64_xmm_pmovmskb(c: u8[>..]&, gpr: u8, xmm: u8) {
+    c.push(0x66);
+    emit_rex(c, false, gpr, 0, xmm);
+    c.push(0x0F); c.push(0xD7);
+    emit_modrm_reg(c, gpr, xmm);
+}
+
+// `movmskps`/`movmskpd gpr, xmm`
+inline fn x64_xmm_movmsk(c: u8[>..]&, is_f64: bool, gpr: u8, xmm: u8) {
+    if is_f64 { c.push(0x66); }
+    emit_rex(c, false, gpr, 0, xmm);
+    c.push(0x0F); c.push(0x50);
+    emit_modrm_reg(c, gpr, xmm);
+}
+
+// `66 0F 38 <op38> dst, src` (SSSE3: 0x00 pshufb, 0x1C..1E pabs*; SSE4.1: 0x29 pcmpeqq, 0x38..3F pmin/max, 0x40 pmulld)
+inline fn x64_xmm_op38_rr(c: u8[>..]&, op38: u8, dst: u8, src: u8) {
+    c.push(0x66);
+    emit_rex(c, false, dst, 0, src);
+    c.push(0x0F); c.push(0x38); c.push(op38);
+    emit_modrm_reg(c, dst, src);
+}
+
+// Loads a repeated 32-bit immediate across all 4 lanes of `xmm` (clobbers `rax`).
+inline fn x64_xmm_splat_imm32(c: u8[>..]&, xmm: u8, imm: u32) {
+    x64_mov_ri32(c, RAX, imm);
+    x64_movd_to_xmm(c, false, xmm, RAX);
+    x64_xmm_pshufd(c, xmm, xmm, 0);
+}
+
+// Loads a repeated 64-bit immediate across both lanes of `xmm` (clobbers `rax`).
+inline fn x64_xmm_splat_imm64(c: u8[>..]&, xmm: u8, imm: u64) {
+    x64_mov_ri64(c, RAX, imm);
+    x64_movd_to_xmm(c, true, xmm, RAX);
+    x64_xmm_pshufd(c, xmm, xmm, 0x44);
+}
