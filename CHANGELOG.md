@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.0](https://github.com/anser-web/gosling/compare/v0.2.0...v0.3.0) (2026-12-26)
+
+
+### Features
+
+* **jit,stream:** lower hot v128 SIMD ops to XMM and add streaming compiler ([#12](https://github.com/anser-web/gosling/issues/12)) ([f55f93d](https://github.com/anser-web/gosling/commit/f55f93d50eba17f7f368ef0d88adac14c91d0077))
+* **threads:** add shared memory limits and 0xFE atomics opcodes ([#11](https://github.com/anser-web/gosling/issues/11)) ([797985a](https://github.com/anser-web/gosling/commit/797985a23d72b2a100a2762051ffdad0e95e1129))
+
 ## [0.2.0](https://github.com/anser-web/gosling/compare/v0.1.0...v0.2.0) (2026-12-25)
 
 
